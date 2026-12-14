@@ -31,13 +31,13 @@
 **反目标（技术上做到了也算失败）**
 - 成品 HTML 依赖 CDN、外部字体或 JS 才能正确显示。
 - 笔记正文存在数据库里、磁盘上只剩缓存。
-- 管理员能悄悄读别人的笔记（v1 不做"管理员查看全部笔记"）。
+- 管理员能悄悄读别人的笔记：不提供"浏览他人笔记"的界面；若采用邀请口令，管理员也拿不到用户密码。
 
 ## 3. 约束
 
 - 语言 Go（用户指定），HTML 落盘（用户指定），源与成品分离（用户已确认）。
 - mermaid **在保存时**由服务器无头 Chrome 渲染成内联 SVG（方案 A，用户已确认）。已验证：rocai_server 上 Playwright 的 `chrome-headless-shell` 149 可被 `ubuntu` 账号执行（整目录拷出、`chmod -R a+rX` 后用 `--dump-dom` 输出正常）。
-- 部署目标：rocai_server（45.145.229.23）的 `ubuntu` 账号，无 sudo；Go 需自行下载到 `/home/ubuntu/go`；chromium 放 `/opt/notebook/chrome`（root 拷入并放开读权限）。
+- 部署目标：rocai_server（45.145.229.23）的 `ubuntu` 账号，无 sudo；Go 需自行下载到 `/home/ubuntu/go`；chromium 放 `/opt/notebook/chrome`（root 拷入并放开读权限）。**root 的密钥登录是可用的**：`/opt` 安装、二进制投放、chromium 拷贝都由 root 做，只有服务进程以 ubuntu 运行。§4 里 `/tmp` 下那次 chromium 只是可行性实验，不作为部署依赖。
 - 两台机器当前都没有 Go；VPS 上 ubuntu 的系统 node 是 v12（不用于构建，前端产物本地构建后提交/嵌入）。
 - 单机、个人/小团队规模（预期 <10 用户、<5000 篇笔记）。
 
@@ -79,6 +79,7 @@ users(id TEXT PK, username TEXT UNIQUE, pass_hash TEXT, role TEXT,  -- admin|use
 sessions(id TEXT PK, user_id, created_at, expires_at, ua TEXT)
 notes(id TEXT PK, user_id, title, created_at, updated_at, revision INTEGER,
       status TEXT,        -- queued|rendering|ready|failed
+      deleted_at INTEGER, -- 软删除；非空即进回收站
       status_msg TEXT, size_bytes INTEGER, has_mermaid INTEGER)
 notes_fts(note_id, title, body)   -- FTS5（不可用则退化为 LIKE 查询）
 ```
@@ -105,17 +106,26 @@ notes_fts(note_id, title, body)   -- FTS5（不可用则退化为 LIKE 查询）
 5. 生成 `index.html`：`<!doctype html>` + 内嵌约 4KB 的 `<style>`（排版/表格/代码/图片/打印样式）+ 正文，CSP：`default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; base-uri 'none'; object-src 'none'`——**仍然没有 script-src**。
 6. 原子写回，状态 `ready`；失败则 `failed` + 原因，**保留上一版成品**并标记 stale。
 
-**降级**：chromium 缺失/崩溃时，mermaid 块输出为 `<pre class="mermaid-src">` 原文 + 页面顶部一条"图表未生成"的提示，笔记本身仍然可读、可保存；后台重试由 `notebook render --stale` 手动触发。
+**降级**（两种情形，不要混）：
+- **还没有可用成品**（新建或首版失败）：生成一份降级成品，mermaid 块退化为 `<pre class="mermaid-src">` 原文 + 顶部一行"图表未生成"提示，保证笔记可读。
+- **已有上一版成品**：旧成品原样保留，不覆盖；DB 记 `failed` + 原因，编辑页徽标显示失败，`/n/{id}` 继续返回旧文件（此时"陈旧"是明确的失败态，而非正常窗口）。
+- 重试：编辑页的"重新生成"按钮，或 `notebook render --stale`。
 
 **查看**：`GET /n/{id}` 直接 `http.ServeFile` 返回 `index.html`（不经模板、不加任何包装），所以线上看到的就是磁盘上那份文件；`assets/` 同源直出（改 `Content-Type`、禁目录列举）。
 
+**陈旧窗口是接受的**：自动保存后成品要等渲染完成（0.5–1.5s），这段时间 `/n/{id}` 返回的是旧成品。理由：看成品的人只有作者本人，而作者此刻正看着编辑器里的新内容；硬要同步就得把保存拖到 1.5s。为此产品页不复用缓存（`Cache-Control: no-cache`，编辑页跳转时带 `?v=<revision>`），避免浏览器拿旧缓存。
+
 **上传**：`POST /api/notes/{id}/assets`，multipart，单文件 ≤10MB，白名单 png/jpeg/webp/gif，按内容嗅探而非扩展名，文件名 `<sha256 前 16>-<slug>.<ext>`，同哈希去重；返回 markdown 片段 `![](assets/xxx.png)` 由前端插入。
+
+**删除 = 软删除**：`DELETE /api/notes/{id}` 只是 `deleted_at = now()`，目录移到 `data/trash/`，列表与搜索默认过滤；`/trash` 页可恢复（移回原 user 目录）或彻底删除。30 天后自动清理（启动时扫描），也可 `notebook purge --older-than 0` 立刻清。理由：没有版本历史时，笔记目录是唯一副本，误删不可逆的代价太大。
+
+**下载**：`GET /api/notes/{id}/bundle.zip` 返回 `index.html + assets/ + note.md + meta.json`，供"发给不能登录的人"。仍不发公开链接（反目标）。
 
 ## 8. 前端
 
 - **无需 Node 的运行期**：源码在 `web/`，用 esbuild 打包成 `web/dist`（CodeMirror 6 + markdown-it + mermaid + 少量原生 JS），构建产物提交进仓库，Go `//go:embed web/dist` 打进二进制。
 - 页面：`/login`、`/`（笔记列表 + 搜索）、`/edit/{id}`（左 CodeMirror 写、右实时预览）、`/n/{id}`（成品，可直接给外部看）、`/admin/users`。
-- 预览区用 markdown-it + mermaid.js 客户端渲染，CSS 与成品**共用同一个样式源**（`web/src/note.css`，构建时同时内联进成品），做到"预览 = 成品"。
+- 预览走服务端 `POST /api/preview`，复用 goldmark + chroma 这同一条管线（不碰 chromium），延迟约 30ms，从根上避免"两套 markdown 引擎慢慢漂移"；mermaid 块在预览里由客户端 mermaid.js 渲染，版本与主题与烘焙时**完全一致**，接受像素级差异。CSS 与成品共用同一个样式源（`web/src/note.css`，构建时同时内联进成品）。
 - 编辑器：自动保存、⌘S、字数、渲染状态徽标（rendering/ready/failed）、图片拖拽上传与粘贴上传。
 
 ## 9. 安全
