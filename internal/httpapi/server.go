@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"net/http"
+	"strings"
 
 	"notebook/internal/auth"
 	"notebook/internal/config"
@@ -37,6 +38,10 @@ func New(cfg config.Config, deps Deps) *Server {
 	mux.Handle("/api/login", s.withOriginCheck(s.withSession(http.HandlerFunc(s.handleLogin))))
 	mux.Handle("/api/logout", s.withOriginCheck(s.withSession(auth.RequireUser(http.HandlerFunc(s.handleLogout)))))
 	mux.Handle("/api/me", s.withOriginCheck(s.withSession(auth.RequireUser(http.HandlerFunc(s.handleMe)))))
+	mux.Handle("/api/notes", s.withOriginCheck(s.withSession(auth.RequireUser(http.HandlerFunc(s.handleNotes)))))
+	mux.Handle("/api/notes/{id}", s.withOriginCheck(s.withSession(auth.RequireUser(http.HandlerFunc(s.handleNote)))))
+	mux.Handle("/api/notes/{id}/fork", s.withOriginCheck(s.withSession(auth.RequireUser(http.HandlerFunc(s.handleFork)))))
+	mux.Handle("/api/notes/{id}/restore", s.withOriginCheck(s.withSession(auth.RequireUser(http.HandlerFunc(s.handleRestore)))))
 	mux.Handle("/", http.HandlerFunc(handleShell))
 
 	s.handler = mux
@@ -94,6 +99,20 @@ func requireMethod(w http.ResponseWriter, r *http.Request, method string) bool {
 		return true
 	}
 	w.Header().Set("Allow", method)
+	writeError(w, http.StatusMethodNotAllowed, "method_not_allowed", "method not allowed")
+	return false
+}
+
+// requireMethods is requireMethod for routes that answer several methods. It
+// advertises exactly the methods it accepts, so a 405 from /api/notes/{id}
+// lists GET, PUT and DELETE in that order.
+func requireMethods(w http.ResponseWriter, r *http.Request, allowed ...string) bool {
+	for _, method := range allowed {
+		if r.Method == method {
+			return true
+		}
+	}
+	w.Header().Set("Allow", strings.Join(allowed, ", "))
 	writeError(w, http.StatusMethodNotAllowed, "method_not_allowed", "method not allowed")
 	return false
 }

@@ -27,6 +27,9 @@ type testEnv struct {
 	S    *httpapi.Server
 	HTTP *httptest.Server
 	DB   *store.DB
+	// Dir is the data directory (cfg.DataDir) the server writes the note tree
+	// under. Tests read note.md from it directly to prove the file is truth.
+	Dir string
 }
 
 // newTestServer opens a migrated database in a temp dir and builds the full
@@ -51,7 +54,7 @@ func newTestServer(t *testing.T) *testEnv {
 			t.Errorf("close db: %v", err)
 		}
 	})
-	return &testEnv{T: t, S: srv, HTTP: hs, DB: db}
+	return &testEnv{T: t, S: srv, HTTP: hs, DB: db, Dir: dir}
 }
 
 // newUser inserts an account with a real argon2id hash and returns it.

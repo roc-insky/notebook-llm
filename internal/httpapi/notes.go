@@ -1,0 +1,700 @@
+package httpapi
+
+// Note routes. The invariant, stated once and enforced everywhere below:
+// note.md is the truth and the SQLite row is a disposable index.
+//
+// Every mutation therefore writes the file first — note.WriteAtomic is the
+// single commit point and the caller bumps Revision and UpdatedAt before
+// calling it — and only then upserts the derived row from the document that
+// was actually written. An index failure is logged, never returned: the write
+// already succeeded, and "notebook reindex" rebuilds the row from the file.
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"log/slog"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"notebook/internal/auth"
+	"notebook/internal/note"
+	"notebook/internal/store"
+)
+
+const (
+	// noteFileName is the single file that holds a note.
+	noteFileName = "note.md"
+	// noteAssetsDir holds the note's images and attachments, copied on fork.
+	noteAssetsDir = "assets"
+	// forkTitleSuffix is appended to the source title, per the plan.
+	forkTitleSuffix = " (副本)"
+	// untitledNote is the create default when the client omits a title.
+	untitledNote = "未命名"
+	// maxNoteTitleRunes bounds a title in characters, not bytes.
+	maxNoteTitleRunes = 200
+	// notesRequestLimit leaves room for JSON escaping around a 2 MiB body. The
+	// exact limit is checked on the decoded body, so an oversized note gets a
+	// 413 instead of a truncated-JSON 400.
+	notesRequestLimit = 4*note.MaxBodyBytes + (1 << 16)
+	// notesDefaultLimit and notesMaxLimit bound the list page size.
+	notesDefaultLimit = 50
+	notesMaxLimit     = 200
+)
+
+// notePayload is the full note representation: create, get, update, restore and
+// fork all return it, so a client never has to guess which fields changed.
+type notePayload struct {
+	ID         string     `json:"id"`
+	Title      string     `json:"title"`
+	Body       string     `json:"body"`
+	Revision   int        `json:"revision"`
+	CreatedAt  time.Time  `json:"createdAt"`
+	UpdatedAt  time.Time  `json:"updatedAt"`
+	DeletedAt  *time.Time `json:"deletedAt"`
+	SizeBytes  int64      `json:"sizeBytes"`
+	HasMermaid bool       `json:"hasMermaid"`
+}
+
+// noteListItem is one row of GET /api/notes. It omits the body on purpose: a
+// page of 200 notes must not load 400 MiB of text.
+type noteListItem struct {
+	ID         string    `json:"id"`
+	Title      string    `json:"title"`
+	UpdatedAt  time.Time `json:"updatedAt"`
+	Revision   int       `json:"revision"`
+	SizeBytes  int64     `json:"sizeBytes"`
+	HasMermaid bool      `json:"hasMermaid"`
+}
+
+type noteListResponse struct {
+	Items []noteListItem `json:"items"`
+}
+
+// createNoteRequest uses pointers so an omitted title is distinguishable from
+// an explicitly empty one: omitted means "give me the default", empty is a 400.
+type createNoteRequest struct {
+	Title *string `json:"title"`
+	Body  *string `json:"body"`
+}
+
+// updateNoteRequest mirrors createNoteRequest and adds the revision the client
+// believes it is editing.
+type updateNoteRequest struct {
+	Revision *int    `json:"revision"`
+	Title    *string `json:"title"`
+	Body     *string `json:"body"`
+}
+
+// handleNotes serves /api/notes.
+func (s *Server) handleNotes(w http.ResponseWriter, r *http.Request) {
+	u, ok := auth.UserFrom(r.Context())
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "unauthorized", "authentication required")
+		return
+	}
+	if !requireMethods(w, r, http.MethodGet, http.MethodPost) {
+		return
+	}
+	if r.Method == http.MethodPost {
+		s.createNote(w, r, u)
+		return
+	}
+	s.listNotes(w, r, u)
+}
+
+// handleNote serves /api/notes/{id}.
+func (s *Server) handleNote(w http.ResponseWriter, r *http.Request) {
+	u, ok := auth.UserFrom(r.Context())
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "unauthorized", "authentication required")
+		return
+	}
+	if !requireMethods(w, r, http.MethodGet, http.MethodPut, http.MethodDelete) {
+		return
+	}
+	switch r.Method {
+	case http.MethodGet:
+		s.getNote(w, r, u)
+	case http.MethodPut:
+		s.updateNote(w, r, u)
+	default:
+		s.deleteNote(w, r, u)
+	}
+}
+
+func (s *Server) createNote(w http.ResponseWriter, r *http.Request, u auth.User) {
+	var req createNoteRequest
+	if !decodeNoteRequest(w, r, &req) {
+		return
+	}
+	title, err := requestedTitle(req.Title, untitledNote)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_title", err.Error())
+		return
+	}
+	body := ""
+	if req.Body != nil {
+		body = *req.Body
+	}
+	if !checkNoteBody(w, body) {
+		return
+	}
+
+	now := time.Now().UTC()
+	id := note.NewID()
+	path, ok := s.notePath(w, u.ID, id)
+	if !ok {
+		return
+	}
+	doc := note.Doc{
+		Front: note.Front{
+			ID:        id,
+			Title:     title,
+			Owner:     u.ID,
+			CreatedAt: now,
+			UpdatedAt: now,
+			Revision:  1,
+		},
+		Body: body,
+	}
+
+	written, err := note.WriteAtomic(path, doc)
+	if err != nil {
+		slog.Error("write new note", "note", id, "user", u.ID, "error", err)
+		writeError(w, http.StatusInternalServerError, "internal_error", "internal error")
+		return
+	}
+	s.indexNote(r.Context(), written)
+	writeNoteJSON(w, http.StatusCreated, newNotePayload(written))
+}
+
+func (s *Server) listNotes(w http.ResponseWriter, r *http.Request, u auth.User) {
+	limit, ok := parseListLimit(w, r)
+	if !ok {
+		return
+	}
+	query := r.URL.Query().Get("q")
+
+	rows, err := s.db.ListNotes(r.Context(), u.ID, query, limit)
+	if err != nil {
+		slog.Error("list notes", "user", u.ID, "error", err)
+		writeError(w, http.StatusInternalServerError, "internal_error", "internal error")
+		return
+	}
+	items := make([]noteListItem, 0, len(rows))
+	for _, n := range rows {
+		items = append(items, noteListItem{
+			ID:         n.ID,
+			Title:      n.Title,
+			UpdatedAt:  n.UpdatedAt,
+			Revision:   n.Revision,
+			SizeBytes:  n.SizeBytes,
+			HasMermaid: n.HasMermaid,
+		})
+	}
+	writeNoteJSON(w, http.StatusOK, noteListResponse{Items: items})
+}
+
+func (s *Server) getNote(w http.ResponseWriter, r *http.Request, u auth.User) {
+	doc, _, ok := s.resolveNote(w, r, u)
+	if !ok {
+		return
+	}
+	writeNoteJSON(w, http.StatusOK, newNotePayload(doc))
+}
+
+func (s *Server) updateNote(w http.ResponseWriter, r *http.Request, u auth.User) {
+	doc, path, ok := s.resolveNote(w, r, u)
+	if !ok {
+		return
+	}
+
+	var req updateNoteRequest
+	if !decodeNoteRequest(w, r, &req) {
+		return
+	}
+
+	expected, force := updatePrecondition(r, req.Revision)
+	if expected == nil && !force {
+		writeError(w, http.StatusBadRequest, "revision_required", "update requires the current revision in the body")
+		return
+	}
+
+	current := doc.Front.Revision
+	stale := expected == nil || *expected != current
+	if stale && !force {
+		writeRevisionConflict(w, doc)
+		return
+	}
+
+	title, err := requestedTitle(req.Title, doc.Front.Title)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_title", err.Error())
+		return
+	}
+	body := doc.Body
+	if req.Body != nil {
+		body = *req.Body
+	}
+	if !checkNoteBody(w, body) {
+		return
+	}
+
+	now := time.Now().UTC()
+	if stale {
+		// A forced overwrite replaces a revision the client does not hold.
+		// Keep the version being replaced beside it as note.conflict-<unix>.md
+		// before the atomic rename can destroy it.
+		if _, err := note.BackupConflict(path, now); err != nil {
+			slog.Error("back up conflicting note", "note", doc.Front.ID, "error", err)
+			writeError(w, http.StatusInternalServerError, "internal_error", "internal error")
+			return
+		}
+	}
+
+	next := doc
+	next.Front.Title = title
+	next.Front.Revision = current + 1
+	next.Front.UpdatedAt = now
+	next.Body = body
+
+	written, err := note.WriteAtomic(path, next)
+	if err != nil {
+		slog.Error("write note", "note", doc.Front.ID, "error", err)
+		writeError(w, http.StatusInternalServerError, "internal_error", "internal error")
+		return
+	}
+	s.indexNote(r.Context(), written)
+	writeNoteJSON(w, http.StatusOK, newNotePayload(written))
+}
+
+func (s *Server) deleteNote(w http.ResponseWriter, r *http.Request, u auth.User) {
+	doc, path, ok := s.resolveNote(w, r, u)
+	if !ok {
+		return
+	}
+	if doc.Front.DeletedAt != nil {
+		// Already in the trash: deleting is idempotent and must not bump the
+		// revision again.
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+
+	now := time.Now().UTC()
+	next := doc
+	next.Front.Revision = doc.Front.Revision + 1
+	next.Front.UpdatedAt = now
+	deleted := now
+	next.Front.DeletedAt = &deleted
+
+	written, err := note.WriteAtomic(path, next)
+	if err != nil {
+		slog.Error("delete note", "note", doc.Front.ID, "error", err)
+		writeError(w, http.StatusInternalServerError, "internal_error", "internal error")
+		return
+	}
+	s.indexNote(r.Context(), written)
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// handleRestore serves POST /api/notes/{id}/restore. Deleting is soft in this
+// task, so restoring is just clearing deletedAt; Task 10 owns the physical
+// trash move and needs no HTTP change here.
+func (s *Server) handleRestore(w http.ResponseWriter, r *http.Request) {
+	if !requireMethods(w, r, http.MethodPost) {
+		return
+	}
+	u, ok := auth.UserFrom(r.Context())
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "unauthorized", "authentication required")
+		return
+	}
+	doc, path, ok := s.resolveNote(w, r, u)
+	if !ok {
+		return
+	}
+	if doc.Front.DeletedAt == nil {
+		writeError(w, http.StatusConflict, "not_deleted", "note is not deleted")
+		return
+	}
+
+	now := time.Now().UTC()
+	next := doc
+	next.Front.Revision = doc.Front.Revision + 1
+	next.Front.UpdatedAt = now
+	next.Front.DeletedAt = nil
+
+	written, err := note.WriteAtomic(path, next)
+	if err != nil {
+		slog.Error("restore note", "note", doc.Front.ID, "error", err)
+		writeError(w, http.StatusInternalServerError, "internal_error", "internal error")
+		return
+	}
+	s.indexNote(r.Context(), written)
+	writeNoteJSON(w, http.StatusCreated, newNotePayload(written))
+}
+
+// handleFork serves POST /api/notes/{id}/fork. It deliberately takes no revision
+// precondition: the point of a fork is that a client holding stale content can
+// still save its own copy. The new note is owned by the caller, copies the body
+// and the assets directory, and starts at revision 1 with a fresh ULID.
+func (s *Server) handleFork(w http.ResponseWriter, r *http.Request) {
+	if !requireMethods(w, r, http.MethodPost) {
+		return
+	}
+	u, ok := auth.UserFrom(r.Context())
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "unauthorized", "authentication required")
+		return
+	}
+	doc, path, ok := s.resolveNote(w, r, u)
+	if !ok {
+		return
+	}
+	if doc.Front.DeletedAt != nil {
+		writeError(w, http.StatusNotFound, "not_found", "note not found")
+		return
+	}
+
+	newID := note.NewID()
+	dstPath, ok := s.notePath(w, u.ID, newID)
+	if !ok {
+		return
+	}
+	dstDir := filepath.Dir(dstPath)
+
+	if err := copyNoteAssets(filepath.Dir(path), dstDir); err != nil {
+		slog.Error("fork note assets", "note", doc.Front.ID, "fork", newID, "error", err)
+		_ = os.RemoveAll(dstDir)
+		writeError(w, http.StatusInternalServerError, "internal_error", "internal error")
+		return
+	}
+
+	now := time.Now().UTC()
+	fork := note.Doc{
+		Front: note.Front{
+			ID:        newID,
+			Title:     forkTitle(doc.Front.Title),
+			Owner:     u.ID,
+			CreatedAt: now,
+			UpdatedAt: now,
+			Revision:  1,
+		},
+		Body: doc.Body,
+	}
+
+	written, err := note.WriteAtomic(dstPath, fork)
+	if err != nil {
+		slog.Error("write forked note", "note", doc.Front.ID, "fork", newID, "error", err)
+		_ = os.RemoveAll(dstDir)
+		writeError(w, http.StatusInternalServerError, "internal_error", "internal error")
+		return
+	}
+	s.indexNote(r.Context(), written)
+	writeNoteJSON(w, http.StatusCreated, newNotePayload(written))
+}
+
+// resolveNote maps the {id} path segment to a document the caller may act on.
+//
+// The id is validated before it is used to build a path. Ownership is checked
+// against the index row when there is one, and against the front matter when
+// the row is missing (a lost index must not hide content); either mismatch is
+// a 404, never a 403, so the API does not confirm that someone else's note
+// exists. The returned document comes from disk, so its revision is the truth.
+func (s *Server) resolveNote(w http.ResponseWriter, r *http.Request, u auth.User) (note.Doc, string, bool) {
+	id := r.PathValue("id")
+	if !note.ValidULID(id) {
+		writeError(w, http.StatusNotFound, "not_found", "note not found")
+		return note.Doc{}, "", false
+	}
+	if s.db == nil {
+		writeError(w, http.StatusInternalServerError, "internal_error", "internal error")
+		return note.Doc{}, "", false
+	}
+
+	row, err := s.db.NoteByID(r.Context(), id)
+	switch {
+	case err == nil && row.UserID != u.ID:
+		writeError(w, http.StatusNotFound, "not_found", "note not found")
+		return note.Doc{}, "", false
+	case err != nil && !errors.Is(err, store.ErrNotFound):
+		slog.Error("resolve note", "note", id, "error", err)
+		writeError(w, http.StatusInternalServerError, "internal_error", "internal error")
+		return note.Doc{}, "", false
+	}
+
+	path, ok := s.notePath(w, u.ID, id)
+	if !ok {
+		return note.Doc{}, "", false
+	}
+	doc, err := note.Read(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		writeError(w, http.StatusNotFound, "not_found", "note not found")
+		return note.Doc{}, "", false
+	}
+	if err != nil {
+		slog.Error("read note", "note", id, "error", err)
+		writeError(w, http.StatusInternalServerError, "internal_error", "internal error")
+		return note.Doc{}, "", false
+	}
+	if doc.Front.ID != id {
+		slog.Error("note file does not match its path", "note", id, "front_id", doc.Front.ID)
+		writeError(w, http.StatusInternalServerError, "internal_error", "internal error")
+		return note.Doc{}, "", false
+	}
+	if doc.Front.Owner != u.ID {
+		writeError(w, http.StatusNotFound, "not_found", "note not found")
+		return note.Doc{}, "", false
+	}
+	return doc, path, true
+}
+
+// notePath returns <dataDir>/notes/<userID>/<id>/note.md.
+func (s *Server) notePath(w http.ResponseWriter, ownerID, id string) (string, bool) {
+	dir, err := note.NoteDir(s.cfg.DataDir, ownerID, id)
+	if err != nil {
+		slog.Error("build note path", "note", id, "error", err)
+		writeError(w, http.StatusInternalServerError, "internal_error", "internal error")
+		return "", false
+	}
+	return filepath.Join(dir, noteFileName), true
+}
+
+// indexNote upserts the row derived from doc. It is best effort on purpose: the
+// file is the truth, so a failed index write costs a stale row until reindex,
+// not the user's content.
+func (s *Server) indexNote(ctx context.Context, doc note.Doc) {
+	if s.db == nil {
+		return
+	}
+	// Do not let a client disconnect cancel the index write after the file has
+	// already been committed; otherwise a dropped request leaves a fine file
+	// and a missing row for no reason.
+	ctx = context.WithoutCancel(ctx)
+	err := s.db.UpsertNote(ctx, store.Note{
+		ID:         doc.Front.ID,
+		UserID:     doc.Front.Owner,
+		Title:      doc.Front.Title,
+		CreatedAt:  doc.Front.CreatedAt,
+		UpdatedAt:  doc.Front.UpdatedAt,
+		Revision:   doc.Front.Revision,
+		BodyText:   doc.Body,
+		DeletedAt:  doc.Front.DeletedAt,
+		SizeBytes:  int64(len(doc.Body)),
+		HasMermaid: hasMermaidFence(doc.Body),
+	})
+	if err != nil {
+		slog.Error("note index update failed; reindex rebuilds it",
+			"note", doc.Front.ID, "revision", doc.Front.Revision, "error", err)
+	}
+}
+
+// decodeNoteRequest decodes exactly one JSON object into dst. An oversized
+// request body is a 413; anything else that is not one JSON object is a 400.
+func decodeNoteRequest(w http.ResponseWriter, r *http.Request, dst any) bool {
+	r.Body = http.MaxBytesReader(w, r.Body, notesRequestLimit)
+	dec := json.NewDecoder(r.Body)
+	if err := dec.Decode(dst); err != nil {
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) {
+			writeError(w, http.StatusRequestEntityTooLarge, "body_too_large", "note body exceeds 2 MiB")
+			return false
+		}
+		writeError(w, http.StatusBadRequest, "invalid_json", "request body must be a JSON object")
+		return false
+	}
+	if err := dec.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
+		writeError(w, http.StatusBadRequest, "invalid_json", "request body must be a single JSON object")
+		return false
+	}
+	return true
+}
+
+// requestedTitle validates a client-supplied title. nil means "keep what is
+// there" (current); a title is trimmed and must be 1..200 runes. Titles are
+// labels only: they are never slugified and never appear in a path.
+func requestedTitle(raw *string, current string) (string, error) {
+	if raw == nil {
+		return current, nil
+	}
+	title := strings.TrimSpace(*raw)
+	if title == "" {
+		return "", errors.New("title must not be empty")
+	}
+	if utf8.RuneCountInString(title) > maxNoteTitleRunes {
+		return "", fmt.Errorf("title must be at most %d characters", maxNoteTitleRunes)
+	}
+	return title, nil
+}
+
+// checkNoteBody enforces the 2 MiB body cap and writes the 413 envelope.
+func checkNoteBody(w http.ResponseWriter, body string) bool {
+	if len(body) <= note.MaxBodyBytes {
+		return true
+	}
+	writeError(w, http.StatusRequestEntityTooLarge, "body_too_large", "note body exceeds 2 MiB")
+	return false
+}
+
+// updatePrecondition reads the two revision channels: the JSON body's
+// "revision" (the primary contract) and the If-Match header (compatibility;
+// quoted ETag or bare number, "*" meaning force). ?force=1 is the explicit
+// overwrite switch. A force without an expected revision always backs up.
+func updatePrecondition(r *http.Request, revision *int) (expected *int, force bool) {
+	if revision != nil {
+		v := *revision
+		expected = &v
+	}
+	if im := strings.TrimSpace(r.Header.Get("If-Match")); im != "" {
+		im = strings.Trim(im, "\"")
+		if im == "*" {
+			force = true
+		} else if expected == nil {
+			if n, err := strconv.Atoi(im); err == nil {
+				expected = &n
+			}
+		}
+	}
+	switch strings.ToLower(strings.TrimSpace(r.URL.Query().Get("force"))) {
+	case "1", "true", "yes", "on":
+		force = true
+	}
+	return expected, force
+}
+
+// writeRevisionConflict emits the 412 body the editor expects: the current
+// revision and title travel with it, so showing the conflict banner needs no
+// second request.
+func writeRevisionConflict(w http.ResponseWriter, doc note.Doc) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.WriteHeader(http.StatusPreconditionFailed)
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"error":           "revision conflict",
+		"currentRevision": doc.Front.Revision,
+		"title":           doc.Front.Title,
+	})
+}
+
+// parseListLimit reads ?limit=, defaulting to 50 and capping at 200. A
+// non-positive or non-numeric limit is a client error, not a silent fallback.
+func parseListLimit(w http.ResponseWriter, r *http.Request) (int, bool) {
+	raw := strings.TrimSpace(r.URL.Query().Get("limit"))
+	if raw == "" {
+		return notesDefaultLimit, true
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil || n < 1 {
+		writeError(w, http.StatusBadRequest, "invalid_limit", "limit must be a positive integer")
+		return 0, false
+	}
+	if n > notesMaxLimit {
+		n = notesMaxLimit
+	}
+	return n, true
+}
+
+// forkTitle appends the copy suffix, truncating the base so the result still
+// fits the 200-rune title limit.
+func forkTitle(title string) string {
+	title = strings.TrimSpace(title)
+	if title == "" {
+		title = untitledNote
+	}
+	runes := []rune(title)
+	if max := maxNoteTitleRunes - utf8.RuneCountInString(forkTitleSuffix); len(runes) > max {
+		runes = runes[:max]
+	}
+	return string(runes) + forkTitleSuffix
+}
+
+// copyNoteAssets copies <srcDir>/assets into <dstDir>/assets. A source without
+// an assets directory is normal and not an error; anything that is not a
+// regular file is refused rather than followed, so a fork cannot copy through a
+// symlink to somewhere else.
+func copyNoteAssets(srcDir, dstDir string) error {
+	src := filepath.Join(srcDir, noteAssetsDir)
+	info, err := os.Stat(src)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("stat assets: %w", err)
+	}
+	if !info.IsDir() {
+		return fmt.Errorf("assets path %s is not a directory", src)
+	}
+
+	dst := filepath.Join(dstDir, noteAssetsDir)
+	return filepath.WalkDir(src, func(p string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		rel, err := filepath.Rel(src, p)
+		if err != nil {
+			return err
+		}
+		target := filepath.Join(dst, rel)
+		if d.IsDir() {
+			return os.MkdirAll(target, 0o700)
+		}
+		if !d.Type().IsRegular() {
+			return fmt.Errorf("asset %s is not a regular file", p)
+		}
+		data, err := os.ReadFile(p)
+		if err != nil {
+			return err
+		}
+		return os.WriteFile(target, data, 0o600)
+	})
+}
+
+// hasMermaidFence reports whether body contains a mermaid fenced code block,
+// which is what the index's has_mermaid flag feeds to the list UI.
+func hasMermaidFence(body string) bool {
+	for _, line := range strings.Split(body, "\n") {
+		line = strings.TrimSuffix(line, "\r")
+		trimmed := strings.TrimLeft(line, " ")
+		if len(line)-len(trimmed) > 3 {
+			continue
+		}
+		if strings.HasPrefix(trimmed, "```mermaid") || strings.HasPrefix(trimmed, "~~~mermaid") {
+			return true
+		}
+	}
+	return false
+}
+
+func newNotePayload(doc note.Doc) notePayload {
+	return notePayload{
+		ID:         doc.Front.ID,
+		Title:      doc.Front.Title,
+		Body:       doc.Body,
+		Revision:   doc.Front.Revision,
+		CreatedAt:  doc.Front.CreatedAt,
+		UpdatedAt:  doc.Front.UpdatedAt,
+		DeletedAt:  doc.Front.DeletedAt,
+		SizeBytes:  int64(len(doc.Body)),
+		HasMermaid: hasMermaidFence(doc.Body),
+	}
+}
+
+// writeNoteJSON writes a note response. Note payloads are per-user content and
+// are never cacheable by a shared cache.
+func writeNoteJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}
