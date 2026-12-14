@@ -219,7 +219,16 @@ func (s *Server) getNote(w http.ResponseWriter, r *http.Request, u auth.User) {
 }
 
 func (s *Server) updateNote(w http.ResponseWriter, r *http.Request, u auth.User) {
-	unlock := s.lockNote(r.PathValue("id"))
+	// Decode before locking: the upload body is the slow part, so a stalled
+	// client must not pin this note against every other writer.
+	var req updateNoteRequest
+	if !decodeNoteRequest(w, r, &req) {
+		return
+	}
+	unlock, ok := s.lockNoteRequest(w, r)
+	if !ok {
+		return
+	}
 	defer unlock()
 
 	doc, path, ok := s.resolveNote(w, r, u)
@@ -228,11 +237,6 @@ func (s *Server) updateNote(w http.ResponseWriter, r *http.Request, u auth.User)
 	}
 	if doc.Front.DeletedAt != nil {
 		writeError(w, http.StatusNotFound, "not_found", "note not found")
-		return
-	}
-
-	var req updateNoteRequest
-	if !decodeNoteRequest(w, r, &req) {
 		return
 	}
 
@@ -291,7 +295,10 @@ func (s *Server) updateNote(w http.ResponseWriter, r *http.Request, u auth.User)
 }
 
 func (s *Server) deleteNote(w http.ResponseWriter, r *http.Request, u auth.User) {
-	unlock := s.lockNote(r.PathValue("id"))
+	unlock, ok := s.lockNoteRequest(w, r)
+	if !ok {
+		return
+	}
 	defer unlock()
 
 	doc, path, ok := s.resolveNote(w, r, u)
@@ -334,7 +341,10 @@ func (s *Server) handleRestore(w http.ResponseWriter, r *http.Request) {
 	if !requireMethods(w, r, http.MethodPost) {
 		return
 	}
-	unlock := s.lockNote(r.PathValue("id"))
+	unlock, ok := s.lockNoteRequest(w, r)
+	if !ok {
+		return
+	}
 	defer unlock()
 
 	doc, path, ok := s.resolveNote(w, r, u)
@@ -377,7 +387,10 @@ func (s *Server) handleFork(w http.ResponseWriter, r *http.Request) {
 	if !requireMethods(w, r, http.MethodPost) {
 		return
 	}
-	unlock := s.lockNote(r.PathValue("id"))
+	unlock, ok := s.lockNoteRequest(w, r)
+	if !ok {
+		return
+	}
 	defer unlock()
 
 	doc, path, ok := s.resolveNote(w, r, u)
@@ -425,6 +438,29 @@ func (s *Server) handleFork(w http.ResponseWriter, r *http.Request) {
 	}
 	s.indexNote(r.Context(), written)
 	writeNoteJSON(w, http.StatusCreated, newNotePayload(written))
+}
+
+// noteLockKey returns the canonical ULID in the request path, if any. The lock
+// map is keyed by this, never by the raw path segment: a client must not be
+// able to mint lock entries with arbitrary or arbitrarily long ids, and the
+// canonical spelling is the only one that resolves.
+func noteLockKey(r *http.Request) (string, bool) {
+	id := r.PathValue("id")
+	if !note.ValidULID(id) || id != strings.ToUpper(id) {
+		return "", false
+	}
+	return id, true
+}
+
+// lockNoteRequest takes the write lock for the note in the path. An unusable id
+// gets the same 404 resolveNote emits, so the lock map never sees it.
+func (s *Server) lockNoteRequest(w http.ResponseWriter, r *http.Request) (func(), bool) {
+	id, ok := noteLockKey(r)
+	if !ok {
+		writeError(w, http.StatusNotFound, "not_found", "note not found")
+		return nil, false
+	}
+	return s.lockNote(id), true
 }
 
 // resolveNote maps the {id} path segment to a document the caller may act on.
