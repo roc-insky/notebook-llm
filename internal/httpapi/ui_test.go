@@ -68,6 +68,42 @@ func TestLoginPageIsAnonymous(t *testing.T) {
 	}
 }
 
+// Chrome serializes the Origin header of a form POST as the literal "null"
+// when the document was served with Referrer-Policy: no-referrer, and the
+// origin check rejects "null". A no-referrer app shell therefore locks every
+// real browser out of its own login form while curl and the httptest suite
+// keep working, because they set Origin by hand.
+func TestFormPagesKeepUsableOrigin(t *testing.T) {
+	e := newTestServer(t)
+	u := e.newUser("alice", "correct horse", "")
+
+	login := serve(e, newRequest(e, http.MethodGet, "/login"))
+	if got := login.Header().Get("Referrer-Policy"); got != "same-origin" {
+		t.Fatalf("login Referrer-Policy = %q, want same-origin", got)
+	}
+	for _, target := range []string{"/", "/account"} {
+		rec := serveAs(e, u, http.MethodGet, target)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s: status = %d, want 200", target, rec.Code)
+		}
+		if got := rec.Header().Get("Referrer-Policy"); got != "same-origin" {
+			t.Fatalf("GET %s: Referrer-Policy = %q, want same-origin", target, got)
+		}
+	}
+
+	// The value Chrome sends under no-referrer must stay rejected: relaxing the
+	// check instead of the policy would re-open CSRF for sandboxed documents.
+	form := url.Values{"username": {"alice"}, "password": {"correct horse"}}
+	req := newRequest(e, http.MethodPost, "/login", form.Encode())
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("Origin", "null")
+	req.Header.Set("Sec-Fetch-Site", "same-origin")
+	rec := serve(e, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("Origin: null status = %d, want 403", rec.Code)
+	}
+}
+
 func TestLoginSubmitFormRedirects(t *testing.T) {
 	e := newTestServer(t)
 	u := e.newUser("alice", "correct horse", "")

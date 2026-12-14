@@ -3,6 +3,7 @@ package httpapi_test
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"net/http"
 	"testing"
 )
@@ -55,13 +56,13 @@ func TestRenderEndpointRequeuesOwnerOnly(t *testing.T) {
 		t.Fatalf("other user POST changed status to %q", status)
 	}
 
-	// Only POST is accepted.
-	rec = serveAs(e, alice, http.MethodGet, target)
+	// Only GET and POST are accepted; anything else advertises both.
+	rec = serveAs(e, alice, http.MethodPut, target, "{}")
 	if rec.Code != http.StatusMethodNotAllowed {
-		t.Fatalf("GET = %d, want 405", rec.Code)
+		t.Fatalf("PUT = %d, want 405", rec.Code)
 	}
-	if got := rec.Header().Get("Allow"); got != http.MethodPost {
-		t.Fatalf("Allow = %q, want POST", got)
+	if got := rec.Header().Get("Allow"); got != "GET, POST" {
+		t.Fatalf("Allow = %q, want GET, POST", got)
 	}
 
 	// The owner's POST requeues and clears the stale error.
@@ -100,3 +101,80 @@ func TestRenderEndpointRequeuesOwnerOnly(t *testing.T) {
 		t.Fatalf("deleted note POST = %d, want 404", rec.Code)
 	}
 }
+
+// TestRenderStatusReportsEffectiveState covers GET /api/notes/{id}/render, the
+// poll the editor runs after a save so the badge stops lying about "待更新".
+func TestRenderStatusReportsEffectiveState(t *testing.T) {
+	e := newTestServer(t)
+	alice := e.newUser("alice", "correct horse", "")
+	bob := e.newUser("bob", "correct horse", "")
+	created := e.createNote(alice, "标题", "正文")
+	target := "/api/notes/" + created.ID + "/render"
+
+	type payload struct {
+		Revision         int    `json:"revision"`
+		RenderedRevision int    `json:"renderedRevision"`
+		Status           string `json:"status"`
+		Error            string `json:"error"`
+	}
+	read := func() payload {
+		t.Helper()
+		rec := serveAs(e, alice, http.MethodGet, target)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET status = %d, want 200 (%s)", rec.Code, rec.Body.String())
+		}
+		var p payload
+		if err := json.Unmarshal(rec.Body.Bytes(), &p); err != nil {
+			t.Fatalf("decode status: %v (%s)", err, rec.Body.String())
+		}
+		return p
+	}
+
+	// A fresh note is queued and has never been rendered.
+	if got := read(); got.Status != "queued" || got.RenderedRevision != -1 || got.Revision != 1 {
+		t.Fatalf("fresh note status = %+v, want queued/-1/1", got)
+	}
+
+	// The worker finished the current revision: the artifact is trustworthy.
+	if _, err := e.DB.Exec(context.Background(),
+		"UPDATE notes SET render_status = 'ready', rendered_revision = 1 WHERE id = ?", created.ID); err != nil {
+		t.Fatalf("mark ready: %v", err)
+	}
+	if got := read(); got.Status != "ready" || got.RenderedRevision != 1 {
+		t.Fatalf("ready status = %+v, want ready/1", got)
+	}
+
+	// A save on top of a ready row leaves the row stale until the worker runs;
+	// reporting "ready" here would tell the editor the old artifact is current.
+	// Reproduce the race where the file moved to revision 2 but the index still
+	// claims the old artifact is current.
+	rec := serveAs(e, alice, http.MethodPut, "/api/notes/"+created.ID, `{"revision":1,"title":"标题","body":"改过的正文"}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("save = %d, want 200 (%s)", rec.Code, rec.Body.String())
+	}
+	if _, err := e.DB.Exec(context.Background(),
+		"UPDATE notes SET render_status = 'ready', rendered_revision = 1 WHERE id = ?", created.ID); err != nil {
+		t.Fatalf("mark stale ready: %v", err)
+	}
+	if got := read(); got.Status != "queued" || got.Revision != 2 || got.RenderedRevision != 1 {
+		t.Fatalf("stale status = %+v, want queued rev 2 rendered 1", got)
+	}
+
+	// Failures surface their message so the badge can explain itself.
+	if _, err := e.DB.Exec(context.Background(),
+		"UPDATE notes SET render_status = 'failed', render_error = 'chromium crashed' WHERE id = ?", created.ID); err != nil {
+		t.Fatalf("mark failed: %v", err)
+	}
+	if got := read(); got.Status != "failed" || got.Error != "chromium crashed" {
+		t.Fatalf("failed status = %+v", got)
+	}
+
+	// Owner-only: another user learns nothing, anonymous callers get 401.
+	if rec := serveAs(e, bob, http.MethodGet, target); rec.Code != http.StatusNotFound {
+		t.Fatalf("other user GET = %d, want 404", rec.Code)
+	}
+	if rec := serve(e, newRequest(e, http.MethodGet, target)); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("anonymous GET = %d, want 401", rec.Code)
+	}
+}
+

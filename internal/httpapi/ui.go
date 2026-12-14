@@ -154,7 +154,12 @@ func writePage(w http.ResponseWriter, status int, name, csp string, data any) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Cache-Control", "no-store")
-	w.Header().Set("Referrer-Policy", "no-referrer")
+	// Chrome serializes the Origin header of a form POST as the literal
+	// "null" when the document was served with Referrer-Policy: no-referrer,
+	// and CheckOrigin rejects "null". A no-referrer app shell therefore makes
+	// login impossible in a real browser while every curl-based test passes.
+	// same-origin still keeps the path out of cross-site requests.
+	w.Header().Set("Referrer-Policy", "same-origin")
 	w.Header().Set("Content-Security-Policy", csp)
 	w.WriteHeader(status)
 	_, _ = buf.WriteTo(w)

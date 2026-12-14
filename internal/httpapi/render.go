@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"encoding/json"
 	"errors"
 	"log/slog"
 	"net/http"
@@ -21,10 +22,72 @@ func (s *Server) handleRender(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusUnauthorized, "unauthorized", "authentication required")
 		return
 	}
-	if !requireMethod(w, r, http.MethodPost) {
+
+	switch r.Method {
+	case http.MethodGet:
+		s.handleRenderStatus(w, r, u)
+	case http.MethodPost:
+		s.handleRenderQueue(w, r, u)
+	default:
+		w.Header().Set("Allow", "GET, POST")
+		writeError(w, http.StatusMethodNotAllowed, "method_not_allowed", "method not allowed")
+	}
+}
+
+// renderStatus is the editor's poll target after a save: it answers whether the
+// artifact on disk still matches the note, without re-reading the body.
+type renderStatus struct {
+	Revision         int    `json:"revision"`
+	RenderedRevision int    `json:"renderedRevision"`
+	Status           string `json:"status"`
+	Error            string `json:"error"`
+}
+
+// handleRenderStatus serves GET /api/notes/{id}/render. The reported status is
+// the effective one: a row still marked ready whose rendered_revision trails the
+// file is reported as queued, because the artifact on disk is exactly one
+// revision behind and the worker has work to do.
+func (s *Server) handleRenderStatus(w http.ResponseWriter, r *http.Request, u auth.User) {
+	doc, _, ok := s.resolveNote(w, r, u)
+	if !ok {
+		return
+	}
+	if doc.Front.DeletedAt != nil {
+		writeError(w, http.StatusNotFound, "not_found", "note not found")
 		return
 	}
 
+	state, err := s.db.RenderStateByID(r.Context(), doc.Front.ID)
+	if err != nil {
+		slog.Error("read render state", "note", doc.Front.ID, "error", err)
+		writeError(w, http.StatusInternalServerError, "internal_error", "internal error")
+		return
+	}
+
+	status := state.Status
+	if status == "" {
+		status = "queued"
+	}
+	if status == "ready" && state.RenderedRevision < doc.Front.Revision {
+		status = "queued"
+	}
+
+	body := renderStatus{
+		Revision:         doc.Front.Revision,
+		RenderedRevision: state.RenderedRevision,
+		Status:           status,
+		Error:            state.RenderError,
+	}
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	_ = json.NewEncoder(w).Encode(body)
+}
+
+// handleRenderQueue serves POST /api/notes/{id}/render: the only manual retry
+// for a failed render. The worker owns the render columns; this handler only
+// moves a failed row back to queued, which the worker's DB poll then picks up.
+func (s *Server) handleRenderQueue(w http.ResponseWriter, r *http.Request, u auth.User) {
 	doc, _, ok := s.resolveNote(w, r, u)
 	if !ok {
 		return

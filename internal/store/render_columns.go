@@ -2,6 +2,8 @@ package store
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"fmt"
 	"time"
 )
@@ -42,3 +44,36 @@ func (db *DB) SyncRevisionFromFile(ctx context.Context, id string, oldRevision, 
 	}
 	return affected > 0, nil
 }
+
+// RenderState is the render state of one note, as the editor polls it after a
+// save. RenderedRevision is -1 when no artifact has ever been built.
+type RenderState struct {
+	Status           string
+	RenderedRevision int
+	RenderError      string
+}
+
+// RenderStateByID reads the render columns for one note. A missing row returns
+// ErrNotFound so the caller can answer 404 rather than inventing "queued".
+func (db *DB) RenderStateByID(ctx context.Context, id string) (RenderState, error) {
+	var (
+		status   string
+		rendered sql.NullInt64
+		message  sql.NullString
+	)
+	err := db.QueryRowContext(ctx,
+		"SELECT render_status, rendered_revision, render_error FROM notes WHERE id = ?", id).
+		Scan(&status, &rendered, &message)
+	if errors.Is(err, sql.ErrNoRows) {
+		return RenderState{}, ErrNotFound
+	}
+	if err != nil {
+		return RenderState{}, fmt.Errorf("store: render state %q: %w", id, err)
+	}
+	state := RenderState{Status: status, RenderedRevision: -1, RenderError: message.String}
+	if rendered.Valid {
+		state.RenderedRevision = int(rendered.Int64)
+	}
+	return state, nil
+}
+

@@ -169,6 +169,62 @@ function start(root: HTMLElement) {
     badge.textContent = labels[status] ?? "待更新";
   };
 
+  // 保存之后成品还在队列里，徽标不能一直停在「待更新」：轮询渲染状态，
+  // 直到就绪、失败，或者用户又改了（新的一次保存会重新开始）。
+  let statusPoll: number | undefined;
+  let statusAttempts = 0;
+
+  const stopRenderPoll = () => {
+    if (statusPoll !== undefined) {
+      clearTimeout(statusPoll);
+      statusPoll = undefined;
+    }
+  };
+
+  const pollRenderStatus = () => {
+    stopRenderPoll();
+    statusAttempts = 0;
+    const tick = async () => {
+      if (dirty || conflict) return;
+      statusAttempts += 1;
+      try {
+        const res = await fetch(`/api/notes/${encodeURIComponent(noteId)}/render`, {
+          credentials: "same-origin",
+        });
+        if (res.ok) {
+          const data = (await res.json()) as {
+            status?: unknown;
+            revision?: unknown;
+            error?: unknown;
+          };
+          const status = typeof data.status === "string" ? data.status : "queued";
+          const sameRevision = typeof data.revision === "number" ? data.revision === revision : true;
+          if (status === "ready" && sameRevision) {
+            setBadge("ready");
+            stopRenderPoll();
+            return;
+          }
+          if (status === "failed") {
+            setBadge("failed");
+            if (badge) badge.title = typeof data.error === "string" ? data.error : "";
+            stopRenderPoll();
+            return;
+          }
+        }
+      } catch {
+        // 网络抖一下就再试一次，不打断保存流程。
+      }
+      if (statusAttempts >= 30) {
+        stopRenderPoll();
+        return;
+      }
+      statusPoll = window.setTimeout(() => {
+        void tick();
+      }, 2000);
+    };
+    void tick();
+  };
+
   const syncTitle = () => {
     document.title = `${titleInput.value.trim() || "未命名"} · 笔记`;
   };
@@ -261,6 +317,7 @@ function start(root: HTMLElement) {
       clearDraft();
       hideConflict();
       setBadge("queued");
+      pollRenderStatus();
       setState("saved", `已保存 ${clock()}`);
       if (dirty) scheduleSave();
       void refreshPreview(true);
