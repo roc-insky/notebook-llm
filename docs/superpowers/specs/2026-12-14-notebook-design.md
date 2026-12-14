@@ -86,10 +86,12 @@ sessions(id TEXT PK, user_id, created_at, expires_at, ua TEXT)
 audit_log(id, actor_id, action, target_id, at)  -- reset_password|disable|delete
 -- 以下是派生索引：整表可删，reindex 从 note.md 的 front-matter 重建
 notes(id TEXT PK, user_id, title, created_at, updated_at, revision INTEGER,
-      status TEXT,        -- queued|rendering|ready|failed
-      deleted_at INTEGER, -- 软删除；非空即进回收站
-      status_msg TEXT, size_bytes INTEGER, has_mermaid INTEGER)
-notes_fts(note_id, title, body)   -- FTS5（不可用则退化为 LIKE 查询）
+      body_text TEXT,            -- 正文纯文本，搜索用（派生）
+      rendered_revision INTEGER, -- 成品对应的 revision；NULL 表示还没有成品
+      render_status TEXT,        -- queued|rendering|ready|failed
+      render_error TEXT, render_started_at INTEGER,
+      deleted_at INTEGER,        -- 软删除；非空即进回收站
+      size_bytes INTEGER, has_mermaid INTEGER)
 ```
 
 **`note.md` 的 front-matter（唯一真相）**：
@@ -101,6 +103,7 @@ owner: 01J...            # userID
 createdAt: 2026-12-14T09:00:00Z
 updatedAt: 2026-12-14T10:12:00Z
 revision: 7
+deletedAt: null          # 非空即在回收站
 ---
 ```
 
@@ -115,38 +118,69 @@ revision: 7
 **保存**：编辑器 800ms 防抖自动保存 + ⌘S 立即保存。
 `PUT /api/notes/{id}` 带 `If-Match: revision`：在内存里拼出新 front-matter + 正文 → 写临时文件 → `fsync` → `rename` 覆盖 `note.md`。**这一步是唯一提交点**，到这一刻保存才算成功；之后异步更新 meta.json、DB 索引并入渲染队列（同一篇的排队任务合并，只跑最新版本）→ 返回新 revision。
 - 崩溃语义：rename 成功即保存成功。之后的索引更新丢了，重启由 `notebook reindex` 从 front-matter 补回，正文不丢、revision 不回退。
-- revision 不匹配返回 409，前端当前只提示"别处改过"（逃生口在评审 D4/#12，v3 补）。
+- 冲突：`If-Match` 不匹配返回 **412**（标准 ETag 语义，响应体带 `currentRevision`），前端按 412 处理，不当成 409。
+- 逃生口（必须有，否则输掉的那份会消失）：412 时前端把 buffer 存进 `localStorage`（键 `draft:<id>`，带 baseRevision），横幅给两个动作——**用我的覆盖**（`PUT` 带 `If-Match: *`，服务端覆盖前先把旧内容复制到同目录 `note.conflict-<ts>.md`，30 天后由 purge 清）或**另存为副本**（`POST /api/notes/{id}/fork` 建新笔记并跳过去）。两条路都不会让用户的编辑蒸发。
 
-**渲染 worker**（单 goroutine 串行，简单、够用）：
-1. goldmark 解析 markdown（`WithUnsafe(false)`，raw HTML 一律转义；GFM 表格/任务列表/脚注/删除线全开）。
-2. 抽出 ```mermaid 块，替换成占位 `<div data-mermaid="k">`。
-3. 收集全部 mermaid 源码，起**一个** chromedp 会话加载本地 mermaid.min.js，一次性渲染所有图，取回每个 SVG（超时 10s，单图失败只影响该图）。
-4. chroma 代码高亮（class-based，CSS 内联在成品里）。
-5. 生成 `index.html`：`<!doctype html>` + 内嵌约 4KB 的 `<style>`（排版/表格/代码/图片/打印样式）+ 正文，CSP：`default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; base-uri 'none'; object-src 'none'`——**仍然没有 script-src**。
-6. 原子写回，状态 `ready`；失败则 `failed` + 原因，**保留上一版成品**并标记 stale。
+**渲染 worker**（单 goroutine，队列就存在 DB 里，不是内存）：
+1. 取任务：`SELECT id, revision FROM notes WHERE render_status='queued' ORDER BY updated_at LIMIT 1`，置 `rendering` + `render_started_at`。启动时把所有 `rendering` 重置成 `queued`（进程被 kill 留下的），所以重启不会卡死。
+2. goldmark 解析：GFM + `extension.Footnote`；raw HTML 不放开（`WithUnsafe()` 不开，默认丢弃并留注释）。mermaid 块在 AST 层抽成占位节点；chroma 走 goldmark-highlighting 扩展（`WithClasses(true)`），高亮器跳过 `language-mermaid`。
+3. 一个 chromedp 会话渲染全部 mermaid → SVG（超时 10s，单图失败只影响该图），取回的 SVG 过消毒白名单。
+4. 生成 `index.html`：`<!doctype html>` + 内嵌约 4KB `<style>` + 正文，CSP `default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; base-uri 'none'; object-src 'none'; form-action 'none'`——仍然没有 `script-src`。
+5. **CAS 写回**：写盘前重读当前 revision，若 `current_revision != rev_at_start`，丢弃这次结果、状态置回 `queued` 重跑；绝不把旧内容标成 `ready`。写盘同样走 临时文件 + fsync + rename。
+6. 成功：`rendered_revision = rev_at_start`；`render_status = (rendered_revision == revision) ? 'ready' : 'queued'`（后者是已经又过期了，继续排）。
 
-**降级**（两种情形，不要混）：
-- **还没有可用成品**（新建或首版失败）：生成一份降级成品，mermaid 块退化为 `<pre class="mermaid-src">` 原文 + 顶部一行"图表未生成"提示，保证笔记可读。
-- **已有上一版成品**：旧成品原样保留，不覆盖；DB 记 `failed` + 原因，编辑页徽标显示失败，`/n/{id}` 继续返回旧文件（此时"陈旧"是明确的失败态，而非正常窗口）。
-- 重试：编辑页的"重新生成"按钮，或 `notebook render --stale`。
+**成品永远存在**：新建笔记时立刻写一份零 JS 占位 `index.html`（标题 + "正文生成中"），所以 `/n/{id}/` 第一秒就有东西可看，`bundle.zip` 也不会 404。
+
+**降级分两层**：
+- 单张 mermaid 失败 → 该图退化成 `<pre class="mermaid-src">` 原文 + 顶部一行提示，整页照常生成（内容是新的，只是图缺）。
+- 整页生成失败（磁盘错、渲染器 panic）→ 保留旧成品、`render_status='failed'` + `render_error`，`/n/{id}/` 继续返回旧文件。重试：编辑页"重新生成"，或 `notebook render --stale`（定义：`rendered_revision < revision OR render_status='failed'`）。
 
 **查看**：`GET /n/{id}/` 直接 `http.ServeFile` 返回 `index.html`（不经模板、不加任何包装），所以线上看到的就是磁盘上那份文件。不带斜杠的 `/n/{id}` **301** 到带斜杠的形态——成品里的 `assets/x.png` 是相对路径，否则会解析成 `/n/assets/x.png` 而 404。
 
 **鉴权**：`/n/{id}/` 与 `/n/{id}/assets/*` 都要求登录且 `note.owner == session.userID`，不匹配一律 **404**（不是 403，避免探测 id 是否存在）。要给不能登录的人看，唯一出口是 `bundle.zip`。
 
-**陈旧窗口是接受的**：自动保存后成品要等渲染完成（0.5–1.5s），这段时间 `/n/{id}` 返回的是旧成品。理由：看成品的人只有作者本人，而作者此刻正看着编辑器里的新内容；硬要同步就得把保存拖到 1.5s。为此产品页不复用缓存（`Cache-Control: no-cache`，编辑页跳转时带 `?v=<revision>`），避免浏览器拿旧缓存。
+**陈旧窗口是接受的**：自动保存后成品要等渲染完成（0.5–1.5s），这段时间 `/n/{id}/` 返回的是 `rendered_revision < revision` 的旧成品，编辑页徽标显示"待更新"。理由：看成品的人只有作者本人，而作者此刻正看着编辑器里的新内容；硬要同步就得把保存拖到 1.5s。为此产品页不复用缓存（`Cache-Control: no-cache`，跳转带 `?v=<rendered_revision>`）。
 
 **上传**：`POST /api/notes/{id}/assets`，multipart，单文件 ≤10MB，白名单 png/jpeg/webp/gif，按内容嗅探而非扩展名，文件名 `<sha256 前 16>-<slug>.<ext>`，同哈希去重；返回 markdown 片段 `![](assets/xxx.png)` 由前端插入。
 
-**删除 = 软删除**：`DELETE /api/notes/{id}` 只是 `deleted_at = now()`，目录移到 `data/trash/`，列表与搜索默认过滤；`/trash` 页可恢复（移回原 user 目录）或彻底删除。30 天后自动清理（启动时扫描），也可 `notebook purge --older-than 0` 立刻清。理由：没有版本历史时，笔记目录是唯一副本，误删不可逆的代价太大。
+**删除 = 软删除**：front-matter 写 `deletedAt`（同样 临时文件 + fsync + rename），目录移到 `data/trash/<userID>/<noteID>/`（保留两级，否则 DB 丢了不知道还给谁）；列表与搜索按 `deletedAt` 过滤。恢复：按 front-matter 的 `owner` 移回原处，目标已存在则 409。30 天后按 `deletedAt` 清理（启动扫描），也可 `notebook purge --older-than 0`。理由：没有版本历史时，笔记目录是唯一副本。
 
 **下载**：`GET /api/notes/{id}/bundle.zip` 返回 `index.html + assets/ + note.md + meta.json`，供"发给不能登录的人"。仍不发公开链接（反目标）。
 
+### API 表
+
+除 `/api/login` 外都要求登录；所有非 GET 校验 `Origin` + `X-Requested-With`。错误统一 `{"error":{"code":"...","message":"..."}}`，非 owner 一律 404。
+
+| 方法 | 路径 | 请求 | 响应 | 错误 |
+|---|---|---|---|---|
+| POST | /api/login | {username,password} | 204 + Set-Cookie | 401, 429 |
+| POST | /api/logout | — | 204 | 401 |
+| GET | /api/me | — | {id,username,role} | 401 |
+| POST | /api/password | {old,new} | 204 | 400, 401 |
+| GET | /api/notes?q=&cursor=&limit= | — | {items:[{id,title,updatedAt,revision,renderedRevision,status}],next} | — |
+| POST | /api/notes | {title?} | 201 {id,revision} | — |
+| GET | /api/notes/{id} | — | {id,title,body,revision,updatedAt,status} | 404 |
+| PUT | /api/notes/{id} | {title?,body} + `If-Match` | {id,revision,status} | 412(带 currentRevision), 413, 404 |
+| DELETE | /api/notes/{id} | — | 204 | 404 |
+| POST | /api/notes/{id}/restore | — | 201 | 404, 409 |
+| POST | /api/notes/{id}/fork | — | 201 {id} | 404 |
+| POST | /api/notes/{id}/render | — | 202 | 404 |
+| POST | /api/notes/{id}/assets | multipart: file | {markdown,url} | 413, 415 |
+| GET | /api/notes/{id}/assets/{name} | — | 字节流 | 404 |
+| GET | /api/notes/{id}/bundle.zip | — | zip | 404, 409 render_pending |
+| POST | /api/preview | {body} | {html} | 413 |
+| GET | /api/admin/users | — | {items} | 403 |
+| POST | /api/admin/users | {username,role} | 201 {id,tempPassword} | 403, 409 |
+| PATCH | /api/admin/users/{id} | {disabled?,role?,resetPassword?} | 200 {tempPassword?} | 403 |
+| GET | /api/audit?limit= | — | {items} | 403 |
+
+**搜索**：v1 用 `body_text LIKE '%q%'`（5000 篇 × 几 KB 是毫秒级）。不用 FTS5——它的默认 tokenizer 把整段中文当一个 token，`MATCH '架构'` 搜不到；要让中文可搜得靠 trigram（≥3 字）或外部分词，v1 不值得。规模真的上去再换。
+
 ## 8. 前端
 
-- **无需 Node 的运行期**：源码在 `web/`，用 esbuild 打包成 `web/dist`（CodeMirror 6 + markdown-it + mermaid + 少量原生 JS），构建产物提交进仓库，Go `//go:embed web/dist` 打进二进制。
+- **无需 Node 的运行期**：源码在 `web/`，用 esbuild 打包成 `web/dist`（CodeMirror 6 + mermaid + 少量原生 JS），构建产物提交进仓库，Go `//go:embed web/dist` 打进二进制。
 - 页面：`/login`、`/`（笔记列表 + 搜索）、`/edit/{id}`（左 CodeMirror 写、右实时预览）、`/n/{id}`（成品，可直接给外部看）、`/admin/users`。
-- 预览走服务端 `POST /api/preview`，复用 goldmark + chroma 这同一条管线（不碰 chromium），延迟约 30ms，从根上避免"两套 markdown 引擎慢慢漂移"；mermaid 块在预览里由客户端 mermaid.js 渲染，版本与主题与烘焙时**完全一致**，接受像素级差异。CSS 与成品共用同一个样式源（`web/src/note.css`，构建时同时内联进成品）。
+- 预览走服务端 `POST /api/preview`，复用 goldmark + chroma 同一条管线（不碰 chromium），从根上避免"两套 markdown 引擎慢慢漂移"；返回的 HTML 放进 `iframe sandbox`（不带脚本），**不用 innerHTML**。mermaid 块在预览里由客户端 mermaid.js 渲染，版本与主题与烘焙时一致。CSS 与成品共用同一个样式源（`web/src/note.css`，构建时同时内联进成品）。
 - 编辑器：自动保存、⌘S、字数、渲染状态徽标（rendering/ready/failed）、图片拖拽上传与粘贴上传。
 
 ## 9. 安全
@@ -183,6 +217,8 @@ revision: 7
 | 磁盘写满 | 写前置检查 + 明确 500 文案；旧成品保留 |
 | 崩在 rename 之后、索引更新之前 | 重启后 reindex 以 front-matter 为准补齐，正文不丢、revision 不回退 |
 | 超过 24h 没有成功备份 | 登录页横幅提示；`notebook backup --now` 可手动补 |
+| 渲染结果已过期（CAS 失败） | 丢弃并重新入队；绝不把旧 revision 标成 ready |
+| 进程在渲染中被 kill | 启动时把 `rendering` 重置为 `queued`，5 秒内自动恢复 |
 | 数据库损坏 | `reindex` 从 `meta.json` 与目录重建；users/sessions 需备份 |
 | 两个人同时编辑同一篇 | revision 冲突 409，前端提示刷新（不做合并） |
 
@@ -192,6 +228,9 @@ revision: 7
 - 集成：`httptest` 跑完整"建号→登录→建笔记→保存→取成品"，断言磁盘上出现的文件与 HTML 结构；mermaid 渲染用假渲染器（接口注入）避免测试依赖 chromium。
 - 集成：A 登录后访问 B 的 `/n/{id}/` 与 assets 必须 404；未登录访问 `/n/{id}/` 跳登录。
 - 集成：模拟"rename 成功后进程被杀"→ 重启 reindex → 正文是最新的、revision 正确。
+- 集成：渲染中途保存新版本 → 旧结果被丢弃、最终成品对应最新 revision。
+- 集成：412 → fork 出新笔记 → 两篇内容都在；`If-Match: *` 覆盖前生成了 `.conflict-<ts>.md`。
+- 集成：删除 → 目录到 `data/trash/<uid>/<id>` → 恢复回原位；DB 清空后 reindex 仍能认出回收站。
 - 集成：backup → 清空 data → restore → reindex → 笔记数量与内容一致。
 - 手动 smoke：真实 chromium 渲一张 flowchart 与一张 sequence，检查 SVG 内联、file:// 打开正常。
 
@@ -199,7 +238,7 @@ revision: 7
 
 - **M1 骨架**：Go 模块、embed、SQLite 迁移、登录/登出/会话、`-init-admin`、**note.md front-matter 与单一提交点**、`/n/{id}/` 的鉴权。
 - **M2 笔记**：列表、编辑页（CodeMirror + 预览）、保存/409、上传。
-- **M3 渲染管线**：goldmark + chroma + chromedp + 成品生成 + 降级；查看页。
+- **M3 渲染管线**：goldmark + chroma + chromedp + 成品生成 + 占位页 + CAS 写回 + 降级；查看页。
 - **M4 管理**：用户管理页、搜索、reindex 命令。
 - **M5 部署与备份**：VPS 装 Go、拷 chromium、systemd user、SSH 隧道联调、`notebook backup` + timer + 一次真实 restore 演练。
 
