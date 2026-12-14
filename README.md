@@ -5,7 +5,7 @@
 - 登录、多用户、每人只能看到自己的笔记；管理员在 `/admin/users` 建号、重置密码、停用账号。
 - 编辑器左写 Markdown、右实时预览（≥1024px 分栏，更窄时上下堆叠或切换）。
 - 成品页支持标题、表格、代码高亮（Chroma）、脚注、图片，以及保存时由无头 Chrome 渲染成内联 SVG 的 Mermaid 图。
-- 保存是原子写：`note.md` 用临时文件 + fsync + rename 落盘，`data/` 里就是真相；SQLite 只是一份可以 `reindex` 重建的索引。
+- 保存是原子写：`note.md` 用临时文件 + fsync + rename 落盘，`data/` 里的正文与成品就是真相；`notebook.db` 存账号、会话、审计和**可重建的**笔记索引。
 
 ## 快速开始
 
@@ -19,23 +19,23 @@ go build -o notebook ./cmd/notebook
 
 浏览器打开 <http://127.0.0.1:8087>，用上面的账号登录，第一件事去「账号」页改密码。
 
-Mermaid 渲染需要一个 `chrome-headless-shell` 可执行文件，用 `-chromium PATH` 指定；找不到时服务照常启动，只是 Mermaid 图会留占位符。
+Mermaid 渲染需要一个 `chrome-headless-shell` 可执行文件，用 `-chromium PATH` 指定。找不到时服务照常启动，不含 Mermaid 的笔记照常渲染；含 Mermaid 的页会**整页渲染失败**（旧成品保留），编辑器里显示「图表失败」并给出「重试生成」。
 
 ## 数据目录
 
 ```
 data/
-  notebook.db                      # 索引：users / sessions / notes / audit_log（可重建）
+  notebook.db                      # users / sessions / audit_log + 笔记索引（笔记可重建，账号不行）
   notes/<userID>/<noteID>/
     note.md                        # 唯一真相：front-matter + 正文
     index.html                     # 渲染成品（零 JS，内联 CSS 与 SVG）
-    assets/                        # 上传的图片，文件名是内容哈希
+    assets/                        # 上传的图片，文件名是 sha256 前 16 位 + slug + 真实扩展名
   trash/<userID>/<noteID>/         # 回收站，同一套结构
   backups/<UTC 时间戳>/             # notebook backup 的快照
   notebook.lock                    # 数据目录 flock，保证同一时刻只有一个进程
 ```
 
-`note.md` 的 front-matter 携带 `id`、`title`、`owner`、`createdAt`、`updatedAt`、`revision`、`deletedAt`。改标题、恢复、删除都会写这里，数据库和 `index.html` 都从它派生——所以数据库丢了不影响笔记。
+`note.md` 的 front-matter 携带 `id`、`title`、`owner`、`createdAt`、`updatedAt`、`revision`、`deletedAt`。改标题、恢复、删除都会写这里，数据库和 `index.html` 都从它派生——所以数据库丢了，笔记本身不受影响；但 users/sessions/audit_log 只存在 DB 里，只能靠备份（`reindex` 不重建账号）。
 
 ## 命令行
 
@@ -43,13 +43,13 @@ data/
 | --- | --- |
 | `notebook serve` | 起 HTTP 服务与渲染 worker（默认动词） |
 | `notebook user add\|list\|reset-password\|disable\|enable` | 账号维护；`add` 与 `reset-password` 打印一次性密码 |
-| `notebook reindex` | 扫描 `notes/` 与 `trash/` 重建索引，可 `-dry-run` |
-| `notebook render -stale\|-all` | 重排渲染队列或全部重渲 |
-| `notebook backup` | 生成一份校验过的快照（`-now` 立即，`-offsite DIR` 额外同步） |
+| `notebook reindex` | 扫描 `notes/` 与 `trash/` 重建**笔记索引**（不动账号/会话/审计），可 `-dry-run` |
+| `notebook render -stale\|-all` | 把过期（缺失/失败/落后）或全部笔记重新排入队列；真正的渲染由随后启动的 `serve` 消费 |
+| `notebook backup` | 生成一份校验过的快照（`-now` 立即，`-offsite DIR` 额外复制到该本地目录） |
 | `notebook restore <snapshot> -force` | 校验 manifest 后替换数据目录 |
 | `notebook purge -older-than DAYS` | 永久删除回收站里超期的笔记 |
 
-除 `serve` 外的动词都要独占数据目录，因此必须先停服务；这正是防止两个进程互相覆盖的手段。
+除 `serve` 外的动词都要独占数据目录，因此必须先停服务（`reindex -dry-run` 只读，例外）；这正是防止两个进程互相覆盖的手段。
 
 ## 测试
 
@@ -79,6 +79,6 @@ node web/build.mjs
 
 - 单实例：一个数据目录同一时刻只有一个进程（flock）。
 - 资产只接受 PNG/JPEG/WebP/GIF，且扩展名取自嗅探出的真实类型；SVG/HTML/PDF 一律拒绝，避免同源执行脚本。
-- 搜索是 `body_text LIKE '%q%'` 的子串匹配，不分词、不排序打分。
+- 搜索是标题或正文的 `LIKE %q%` 子串匹配（转义 `%`/`_`），不分词、不排序打分。
 - 成品页刻意零 JavaScript：没有复制按钮、没有页内导航；「看/改」入口在列表页与编辑器里。
-- 备份与数据在同一块盘上，除非显式配置 `-offsite` 指向另一台机器。
+- 备份与数据在同一块盘上；`-offsite DIR` 只是把这个快照再复制到一个本地目录（可以是另一块盘或挂载点），不会自己传远端。

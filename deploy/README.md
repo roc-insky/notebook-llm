@@ -1,7 +1,8 @@
 # 部署
 
 notebook 是一个单机服务：一个 Go 二进制、一个数据目录、一个由 systemd 用户级
-unit 拉起的 SHA-256 登录服务。没有 nginx，没有数据库服务，没有对外端口。
+unit 拉起的 Web 服务。密码用 argon2id 校验，数据库里的 session token 只存 SHA-256。
+没有 nginx，没有数据库服务，没有对外端口。
 
 ## 服务器上的目录
 
@@ -10,7 +11,7 @@ unit 拉起的 SHA-256 登录服务。没有 nginx，没有数据库服务，没
 | `/opt/notebook/notebook` | root 0755 | 交叉编译出的 linux/amd64 二进制 |
 | `/opt/notebook/chrome/` | root，`a+rX` | 整份 chrome-headless-shell（含 `icudtl.dat` 与 `.so`） |
 | `/opt/notebook/notebook-backup.sh` | root 0755 | 备份包装脚本（见下文） |
-| `/home/ubuntu/notebook-data/` | ubuntu 0700 | 数据目录：SQLite、notes/、trash/、assets/、backups/ |
+| `/home/ubuntu/notebook-data/` | ubuntu 0700 | 数据目录：SQLite、notes/、trash/、backups/、notebook.lock |
 | `/home/ubuntu/.config/systemd/user/` | ubuntu | 三个 unit 文件 |
 | `/root/notebook-admin-password` | root 0600 | 首次部署时 `user add` 打印的临时密码 |
 
@@ -43,7 +44,7 @@ scripts/deploy.sh --skip-chrome   # 只升级二进制和 units
 # "another notebook process holds the data directory" 的原因。
 uid=$(id -u ubuntu)
 svc() { runuser -u ubuntu -- env XDG_RUNTIME_DIR="/run/user/$uid" \
-  DBUS_SESSION_BUS_ADDRESS="unix:path/run/user/$uid/bus" systemctl --user "$@"; }
+  DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus" systemctl --user "$@"; }
 
 svc stop notebook.service
 pw=$(runuser -u ubuntu -- /opt/notebook/notebook user add \
@@ -54,8 +55,9 @@ unset pw
 svc start notebook.service
 ```
 
-登录后第一件事是改密码（界面里的账号设置），临时密码随即作废。改密码、列出用户、
-禁用用户同样要先停服务（`user reset-password` / `user list` / `user disable`）。
+登录后第一件事是改密码（界面里的账号设置），临时密码随即作废。日常的建号、重置密码、
+停用/启用在 `/admin/users` 页面里做，不需要停服务；CLI 的 `user` 动词仍然要独占数据目录，
+所以只在服务停止时使用。
 
 ## 查看状态与日志
 
@@ -105,7 +107,7 @@ ss -ltnp | grep 8087     # 确认只有 127.0.0.1:8087，没有 0.0.0.0
 ```
 20261214T030000Z/
   notebook.db     # VACUUM INTO，一致的 SQLite 副本
-  notes.tar.zst   # notes/ 与 trash/ 的 zstd tar
+  notes.tar.zst   # notes/ 的 zstd tar（不含 trash/）
   manifest.json   # 时间、版本、计数、每个成员的 size + sha256
 ```
 
@@ -147,8 +149,8 @@ runuser -u ubuntu -- env XDG_RUNTIME_DIR=/run/user/1001 \
   systemctl --user start notebook.service
 ```
 
-恢复后打开一条含 mermaid 的笔记，确认渲染正常；`notebook render -all` 可以重建
-全部静态产物。
+恢复后打开一条含 mermaid 的笔记，确认渲染正常。`notebook render -all` 只是把所有
+笔记重新排入队列，重启服务后才由 worker 逐个重渲；停机窗口内不会发生渲染。
 
 ## 冒烟测试
 
@@ -167,5 +169,6 @@ NOTEBOOK_PASSWORD_FILE=/root/notebook-admin-password \
 
 - 更新：`scripts/deploy.sh`（只改二进制时加 `--skip-chrome`）。
 - 回滚：用上一个 commit 重新 `scripts/deploy.sh`，或在服务器上把
-  `/opt/notebook/notebook` 换回旧文件后 `systemctl --user restart notebook`。
+  `/opt/notebook/notebook` 换回旧文件，然后以 ubuntu 身份用 `runuser` + `XDG_RUNTIME_DIR`
+  `systemctl --user restart notebook`。
   数据模式变更时回滚二进制前先从 `backups/` 恢复对应快照。

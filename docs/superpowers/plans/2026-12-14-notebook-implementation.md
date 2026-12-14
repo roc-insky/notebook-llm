@@ -1,5 +1,8 @@
 # Notebook Implementation Plan
 
+> **执行状态（2026-12-14）：** T1–T13 已按本计划落地，执行中的裁定与最终实现偏差见 [设计文档附录](../specs/2026-12-14-notebook-design.md#附录实现偏差2026-12-14m1m5-落地后回填)；计划里的函数签名与错误码以代码为准。
+
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** 单二进制的个人笔记服务：登录、写 markdown、自动保存，服务端把 mermaid 烙成 SVG，每篇在磁盘上留一份零 JS、可 file:// 打开的 `index.html`。

@@ -66,16 +66,16 @@
                     │      ├── chroma → 代码高亮
                     │      └── chromedp ──> /opt/notebook/chrome ──> mermaid SVG
                     └── 静态成品直出（index.html 原样返回，不经模板）
-磁盘：data/notes/<userID>/<noteID>/{note.md, meta.json, assets/, index.html}
+磁盘：data/notes/<userID>/<noteID>/{note.md, assets/, index.html}
       note.md 的 front-matter 是唯一真相（id / title / owner / revision / updatedAt）
-      data/notebook.db（users / sessions / 派生索引 / 备份记录）
+      data/notebook.db（users / sessions / audit_log / 派生索引）
       data/backups/<YYYY-MM-DD>.tar.zst（每日快照，另有一份在异地）
-      data/notebook.db（users / sessions / note 索引 / FTS5）
+      data/notebook.db（users / sessions / note 索引）
 ```
 
 **为什么 SQLite 只存索引**：真相在文件系统，数据库丢了可以从目录重建（`notebook reindex`）；这样"笔记内容直接存磁盘"不是口号。用 `modernc.org/sqlite`（纯 Go，无需 cgo，交叉编译和单二进制更省事）。
 
-**单一提交点**：一次保存只有一次真正落盘的动作——把新 `note.md` 写到临时文件、`fsync`、`rename` 覆盖。DB 与 meta.json 都是之后异步更新的派生副本；任何时刻崩掉，重启都以 `note.md` 为准重建（见 §10）。这条决定了崩溃时最多丢掉"索引"，永远丢不掉正文。
+**单一提交点**：一次保存只有一次真正落盘的动作——把新 `note.md` 写到临时文件、`fsync`、`rename` 覆盖。DB 与 index.html 都是之后异步更新的派生副本；任何时刻崩掉，重启都以 `note.md` 为准重建（见 §10）。这条决定了崩溃时最多丢掉"索引"，永远丢不掉正文。
 
 ## 6. 数据模型
 
@@ -107,19 +107,19 @@ deletedAt: null          # 非空即在回收站
 ---
 ```
 
-`meta.json` 继续写，但降级为**人类可读的旁路副本**（脱离系统也能看懂这篇是什么），不参与任何决策；与 front-matter 不一致时以 front-matter 为准，并在日志里记一条。`index.html` 是产物，不承载元数据。
+数据库索引是派生副本：正文与元数据只认 `note.md`，索引不一致时以 front-matter 为准（`notebook reindex` 重建）。`index.html` 是产物，不承载元数据。
 
-**目录命名**：`noteID` 用 ULID，标题只存在 meta.json 与数据库里——彻底避开中文标题、`/`、emoji 造成的路径问题（现有 `.daily` 用标题当目录名，是它最容易烂的地方）。
+**目录命名**：`noteID` 用 ULID，标题只存在 front-matter、数据库与成品标题里——彻底避开中文标题、`/`、emoji 造成的路径问题（现有 `.daily` 用标题当目录名，是它最容易烂的地方）。
 
 ## 7. 关键流程
 
-**登录**：`POST /login` → argon2id 校验 → 建 session（32 字节随机，HttpOnly / SameSite=Lax / Secure 视部署而定）→ 失败按用户名+IP 双维度限速（5 次/5 分钟，内存计数）。首次启动用 `-init-admin=name` 生成一次性口令打印到 stdout。
+**登录**：`POST /login` → argon2id 校验 → 建 session（32 字节随机，HttpOnly / SameSite=Lax / Secure 视部署而定）→ 失败按用户名限速（5 次/5 分钟，内存计数）；来自 loopback 的请求只按用户名计——ssh 隧道下所有客户端都显示为 127.0.0.1，按 IP 分会把所有人一起锁住。首个账号用 `notebook user add -admin` 创建（要对数据目录加排它锁，所以在服务首次启动之前，或停服务之后执行）。
 
 **保存**：编辑器 800ms 防抖自动保存 + ⌘S 立即保存。
-`PUT /api/notes/{id}` 带 `If-Match: revision`：在内存里拼出新 front-matter + 正文 → 写临时文件 → `fsync` → `rename` 覆盖 `note.md`。**这一步是唯一提交点**，到这一刻保存才算成功；之后异步更新 meta.json、DB 索引并入渲染队列（同一篇的排队任务合并，只跑最新版本）→ 返回新 revision。
+`PUT /api/notes/{id}` 带 `{"revision": N}`（兼容 `If-Match`）：在内存里拼出新 front-matter + 正文 → 写临时文件 → `fsync` → `rename` 覆盖 `note.md`。**这一步是唯一提交点**，到这一刻保存才算成功；之后异步更新 DB 索引并入渲染队列（同一篇的排队任务合并，只跑最新版本）→ 返回新 revision。
 - 崩溃语义：rename 成功即保存成功。之后的索引更新丢了，重启由 `notebook reindex` 从 front-matter 补回，正文不丢、revision 不回退。
-- 冲突：`If-Match` 不匹配返回 **412**（标准 ETag 语义，响应体带 `currentRevision`），前端按 412 处理，不当成 409。
-- 逃生口（必须有，否则输掉的那份会消失）：412 时前端把 buffer 存进 `localStorage`（键 `draft:<id>`，带 baseRevision），横幅给两个动作——**用我的覆盖**（`PUT` 带 `If-Match: *`，服务端覆盖前先把旧内容复制到同目录 `note.conflict-<ts>.md`，30 天后由 purge 清）或**另存为副本**（`POST /api/notes/{id}/fork` 建新笔记并跳过去）。两条路都不会让用户的编辑蒸发。
+- 冲突：`revision` 不匹配返回 **412**（标准 ETag 语义，响应体带 `currentRevision`），前端按 412 处理，不当成 409。
+- 逃生口（必须有，否则输掉的那份会消失）：412 时前端把 buffer 存进 `localStorage`（键 `draft:<id>`，带 baseRevision），横幅给两个动作——**用我的覆盖**（`PUT` 带 `?force=1`，服务端覆盖前先把旧内容复制到同目录 `note.conflict-<ts>.md`；这个备份不归 purge 管，需要人工清理）或**另存为副本**（`POST /api/notes/{id}/fork` 建新笔记并跳过去）。两条路都不会让用户的编辑蒸发。
 
 **渲染 worker**（单 goroutine，队列就存在 DB 里，不是内存）：
 1. 取任务：`SELECT id, revision FROM notes WHERE render_status='queued' ORDER BY updated_at LIMIT 1`，置 `rendering` + `render_started_at`。启动时把所有 `rendering` 重置成 `queued`（进程被 kill 留下的），所以重启不会卡死。
@@ -129,7 +129,7 @@ deletedAt: null          # 非空即在回收站
 5. **CAS 写回**：写盘前重读当前 revision，若 `current_revision != rev_at_start`，丢弃这次结果、状态置回 `queued` 重跑；绝不把旧内容标成 `ready`。写盘同样走 临时文件 + fsync + rename。
 6. 成功：`rendered_revision = rev_at_start`；`render_status = (rendered_revision == revision) ? 'ready' : 'queued'`（后者是已经又过期了，继续排）。
 
-**成品永远存在**：新建笔记时立刻写一份零 JS 占位 `index.html`（标题 + "正文生成中"），所以 `/n/{id}/` 第一秒就有东西可看，`bundle.zip` 也不会 404。
+**成品永远存在**：新建笔记时立刻写一份零 JS 占位 `index.html`（标题 + "正文生成中"），所以 `/n/{id}/` 第一秒就有东西可看。
 
 **降级分两层**：
 - 单张 mermaid 失败 → 该图退化成 `<pre class="mermaid-src">` 原文 + 顶部一行提示，整页照常生成（内容是新的，只是图缺）。
@@ -137,15 +137,15 @@ deletedAt: null          # 非空即在回收站
 
 **查看**：`GET /n/{id}/` 直接 `http.ServeFile` 返回 `index.html`（不经模板、不加任何包装），所以线上看到的就是磁盘上那份文件。不带斜杠的 `/n/{id}` **301** 到带斜杠的形态——成品里的 `assets/x.png` 是相对路径，否则会解析成 `/n/assets/x.png` 而 404。
 
-**鉴权**：`/n/{id}/` 与 `/n/{id}/assets/*` 都要求登录且 `note.owner == session.userID`，不匹配一律 **404**（不是 403，避免探测 id 是否存在）。要给不能登录的人看，唯一出口是 `bundle.zip`。
+**鉴权**：`/n/{id}/` 与 `/n/{id}/assets/*` 都要求登录且 `note.owner == session.userID`，不匹配一律 **404**（不是 403，避免探测 id 是否存在）。没有匿名出口——产品反目标就是不发公开链接；要给不能登录的人看，目前只能由作者自己另存 HTML。
 
 **陈旧窗口是接受的**：自动保存后成品要等渲染完成（0.5–1.5s），这段时间 `/n/{id}/` 返回的是 `rendered_revision < revision` 的旧成品，编辑页徽标显示"待更新"。理由：看成品的人只有作者本人，而作者此刻正看着编辑器里的新内容；硬要同步就得把保存拖到 1.5s。为此产品页不复用缓存（`Cache-Control: no-cache`，跳转带 `?v=<rendered_revision>`）。
 
 **上传**：`POST /api/notes/{id}/assets`，multipart，单文件 ≤10MB，白名单 png/jpeg/webp/gif，按内容嗅探而非扩展名，文件名 `<sha256 前 16>-<slug>.<ext>`，同哈希去重；返回 markdown 片段 `![](assets/xxx.png)` 由前端插入。
 
-**删除 = 软删除**：front-matter 写 `deletedAt`（同样 临时文件 + fsync + rename），目录移到 `data/trash/<userID>/<noteID>/`（保留两级，否则 DB 丢了不知道还给谁）；列表与搜索按 `deletedAt` 过滤。恢复：按 front-matter 的 `owner` 移回原处，目标已存在则 409。30 天后按 `deletedAt` 清理（启动扫描），也可 `notebook purge --older-than 0`。理由：没有版本历史时，笔记目录是唯一副本。
+**删除 = 软删除**：front-matter 写 `deletedAt`（同样 临时文件 + fsync + rename），目录移到 `data/trash/<userID>/<noteID>/`（保留两级，否则 DB 丢了不知道还给谁）；列表与搜索按 `deletedAt` 过滤。恢复：按 front-matter 的 `owner` 移回原处，目标已存在则 409。回收站不自动过期：`notebook purge -older-than DAYS`（默认 30 天）显式清理。理由：没有版本历史时，笔记目录是唯一副本。
 
-**下载**：`GET /api/notes/{id}/bundle.zip` 返回 `index.html + assets/ + note.md + meta.json`，供"发给不能登录的人"。仍不发公开链接（反目标）。
+**没有打包下载端点**：成品 `index.html` 已经是自包含的（内联 CSS 与 SVG），需要转发时由作者另存；发公开链接仍是反目标。
 
 ### API 表
 
@@ -160,14 +160,13 @@ deletedAt: null          # 非空即在回收站
 | GET | /api/notes?q=&cursor=&limit= | — | {items:[{id,title,updatedAt,revision,renderedRevision,status}],next} | — |
 | POST | /api/notes | {title?} | 201 {id,revision} | — |
 | GET | /api/notes/{id} | — | {id,title,body,revision,updatedAt,status} | 404 |
-| PUT | /api/notes/{id} | {title?,body} + `If-Match` | {id,revision,status} | 412(带 currentRevision), 413, 404 |
+| PUT | /api/notes/{id} | {title?,body,revision}（或 `If-Match`） | {id,revision,status} | 412(带 currentRevision), 413, 404 |
 | DELETE | /api/notes/{id} | — | 204 | 404 |
 | POST | /api/notes/{id}/restore | — | 201 | 404, 409 |
 | POST | /api/notes/{id}/fork | — | 201 {id} | 404 |
 | POST | /api/notes/{id}/render | — | 202 | 404 |
 | POST | /api/notes/{id}/assets | multipart: file | {markdown,url} | 413, 415 |
 | GET | /api/notes/{id}/assets/{name} | — | 字节流 | 404 |
-| GET | /api/notes/{id}/bundle.zip | — | zip | 404, 409 render_pending |
 | POST | /api/preview | {body} | {html} | 413 |
 | GET | /api/admin/users | — | {items} | 403 |
 | POST | /api/admin/users | {username,role} | 201 {id,tempPassword} | 403, 409 |
@@ -188,7 +187,7 @@ deletedAt: null          # 非空即在回收站
 - 路径：所有 `{id}` 走 ULID 正则；文件路径由 `filepath.Join` 生成后再校验前缀，禁止 `..`。
 - XSS：goldmark 禁 raw HTML；成品无脚本；标题在列表页做 HTML 转义。
 - CSRF：`SameSite=Lax` + 所有写操作要求自定义头 `X-Requested-With: fetch`（跨站表单无法携带）。
-- 密码：argon2id（`golang.org/x/crypto/argon2`），参数 m=64MB,t=1,p=4。
+- 密码：argon2id（`golang.org/x/crypto/argon2`），参数 m=64MB,t=3,p=4。
 - 会话：7 天滑动过期；登出删记录；改密踢掉该用户全部会话。
 - 管理员权力留痕：重置密码 / 停用 / 删除他人笔记都写 `audit_log`；被重置的用户下次登录看到"你的密码在 X 时被管理员重置"。界面不提供浏览他人笔记，但磁盘层面管理员全权（见 §2 反目标）。
 - 上传：类型嗅探 + 大小上限 + 禁止 SVG（内联脚本风险）。
@@ -216,11 +215,11 @@ deletedAt: null          # 非空即在回收站
 | 渲染中用户再次保存 | 队列合并，只渲染最新 revision |
 | 磁盘写满 | 写前置检查 + 明确 500 文案；旧成品保留 |
 | 崩在 rename 之后、索引更新之前 | 重启后 reindex 以 front-matter 为准补齐，正文不丢、revision 不回退 |
-| 超过 24h 没有成功备份 | 登录页横幅提示；`notebook backup --now` 可手动补 |
+| 超过 24h 没有成功备份 | 目前没有自动检测；运维靠 timer 日志与每月恢复演练（`notebook backup --now` 可手动补） |
 | 渲染结果已过期（CAS 失败） | 丢弃并重新入队；绝不把旧 revision 标成 ready |
 | 进程在渲染中被 kill | 启动时把 `rendering` 重置为 `queued`，5 秒内自动恢复 |
-| 数据库损坏 | `reindex` 从 `meta.json` 与目录重建；users/sessions 需备份 |
-| 两个人同时编辑同一篇 | revision 冲突 409，前端提示刷新（不做合并） |
+| 数据库损坏 | `reindex` 从 `note.md` 与目录重建笔记；users/sessions/audit 只在 DB 里，必须靠备份 |
+| 两个人同时编辑同一篇 | revision 冲突返回 412，前端保留草稿并给「覆盖」或「另存为副本」（不做合并） |
 
 ## 12. 测试
 
@@ -236,8 +235,8 @@ deletedAt: null          # 非空即在回收站
 
 ## 13. 里程碑
 
-- **M1 骨架**：Go 模块、embed、SQLite 迁移、登录/登出/会话、`-init-admin`、**note.md front-matter 与单一提交点**、`/n/{id}/` 的鉴权。
-- **M2 笔记**：列表、编辑页（CodeMirror + 预览）、保存/409、上传。
+- **M1 骨架**：Go 模块、embed、SQLite 迁移、登录/登出/会话、首个管理员、**note.md front-matter 与单一提交点**、`/n/{id}/` 的鉴权。
+- **M2 笔记**：列表、编辑页（CodeMirror + 预览）、保存/412、上传。
 - **M3 渲染管线**：goldmark + chroma + chromedp + 成品生成 + 占位页 + CAS 写回 + 降级；查看页。
 - **M4 管理**：用户管理页、搜索、reindex 命令。
 - **M5 部署与备份**：VPS 装 Go、拷 chromium、systemd user、SSH 隧道联调、`notebook backup` + timer + 一次真实 restore 演练。
@@ -246,6 +245,22 @@ deletedAt: null          # 非空即在回收站
 
 - CodeMirror 的具体扩展集（行号/vim/主题）、暗色主题的具体色板。
 - 列表页的"摘要"取正文前 N 字还是首段。
-- FTS5 与 LIKE 的切换策略细节（用编译期探测还是启动探测）。
+- 搜索规模上去之后换什么（trigram 还是外部分词）；v1 已定为 `LIKE`。
 - Caddy 反代是否启用（取决于有没有域名）。
 - 是否需要"导出单文件 HTML"（把图片 base64 内联）——v1 不做，留口子。
+
+## 附录：实现偏差（2026-12-14，M1–M5 落地后回填）
+
+设计文档保留原始决策，这一节记录代码实际长成的样子；两者冲突时以本节与代码为准。
+
+- **没有 meta.json、bundle.zip、FTS5、`-init-admin`**：正文与元数据只在 `note.md`；没有打包下载端点；搜索用 `LIKE`；首个账号靠 `notebook user add -admin`（需独占数据目录）。
+- **保存的前置条件**：以 JSON body 的 `revision` 为主，`If-Match` 作为兼容；`?force=1` 或 `If-Match: *` 才是显式覆盖，覆盖前写 `note.conflict-<unix>.md`（同秒冲突会加 `-1`、`-2` 后缀，不覆盖已有备份）。冲突统一 **412**，响应带 `currentRevision` 与 `title`。
+- **会话**：argon2id `m=64MiB, t=3, p=4`；7 天滑动过期，cookie 的 `Max-Age` 跟会话自身 TTL 走，空闲续期只在超过 1 小时后才回写一次。
+- **渲染失败是可见状态**：没有成品且 `render_status='failed'` 时，`/n/{id}/` 返回零 JS 的失败页（含 `render_error` 与重试指引），不再显示「正文生成中」。保存出新 revision、编辑器里的「重试生成」、或停服务后 `notebook render -stale` 都会把它重新排队。
+- **渲染器隔离**：每次渲染用独立 `--user-data-dir` 临时目录；host resolver 规则把一切外部主机映射为 NOTFOUND；单张 mermaid 失败只留占位符，整页失败保留旧成品。
+- **资产**：文件名 `<sha256 前 16>-<slug>.<ext>`，扩展名只来自内容嗅探；PNG/JPEG/WebP/GIF 之外一律 415（SVG 也在内）。
+- **列表**：`?q=` 是 `title LIKE OR body_text LIKE`（转义 `%`/`_`），只有 `limit`（默认 50、上限 200），没有 cursor 分页。
+- **回收站**：不自动过期，`notebook purge -older-than DAYS`（默认 30）显式清理；`note.conflict-*.md` 不归 purge 管。
+- **备份**：快照 = `notebook.db`（VACUUM INTO）+ `notes.tar.zst`（只含 `notes/`，不含 `trash/`）+ `manifest.json`；保留 14 份；`-offsite DIR` 是对该目录的本地拷贝，不是远端同步。
+- **管理端**：`/admin/users` 建号、重置密码（发一次性临时密码并踢掉该用户全部会话）、停用/启用；写操作进 `audit_log`。
+- **已知缺口**：没有备份时效检测（设计里的「24h 未备份横幅」未做）；`indexNote` 失败只记日志；`moveNoteDir` 跨设备回退可能留下双目录（EXDEV 罕见）。
