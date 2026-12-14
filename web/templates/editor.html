@@ -1,0 +1,33 @@
+{{define "content"}}
+<div class="editor" id="editor-root" data-note-id="{{.Note.ID}}" data-revision="{{.Note.Revision}}" data-nonce="{{.Nonce}}" data-render-status="{{.Note.RenderStatus}}">
+  <div class="editorbar">
+    <a class="back" href="/" aria-label="返回全部笔记">←</a>
+    <input class="note-title-input" id="note-title" type="text" value="{{.Note.Title}}" aria-label="标题" maxlength="200" placeholder="未命名">
+    <span class="word-count" id="word-count" aria-hidden="true"></span>
+    <span class="render-badge" id="render-badge" data-status="{{.Note.RenderStatus}}">{{.Note.RenderLabel}}</span>
+    <span class="save-state idle" id="save-state" data-state="saved" role="status" aria-live="polite"></span>
+    <button class="btn-quiet" type="button" id="save-now" title="保存（⌘S）">保存</button>
+    <a class="view-link" href="{{.Note.ArtifactURL}}" target="_blank" rel="noopener" id="view-link" aria-label="在新标签页查看成品">看</a>
+    <div class="viewtoggle" role="group" aria-label="切换写和看">
+      <button type="button" data-view="write" aria-pressed="true">写</button>
+      <button type="button" data-view="read" aria-pressed="false">看</button>
+    </div>
+  </div>
+
+  <div class="banner" id="conflict-banner" hidden>
+    <p><strong>这一版在别处改过。</strong><span id="conflict-detail"></span></p>
+    <div class="banner-actions">
+      <button class="btn" type="button" id="conflict-overwrite">用我的覆盖</button>
+      <button class="btn" type="button" id="conflict-fork">另存为副本</button>
+    </div>
+  </div>
+
+  <div class="panes" id="panes" data-view="write">
+    <div class="pane pane-write"><div class="cm-host" id="cm"></div></div>
+    <div class="pane pane-read"><iframe id="preview" title="预览" src="/preview-frame?note={{.Note.ID}}"></iframe></div>
+  </div>
+</div>
+<textarea id="note-body" hidden>{{.Note.Body}}</textarea>
+<noscript><p class="preview-note">编辑器需要 JavaScript。</p></noscript>
+<script type="module" src="{{asset "editor.js"}}"></script>
+{{end}}

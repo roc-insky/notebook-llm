@@ -1,0 +1,498 @@
+// 编辑器：CodeMirror 6 的 markdown 编辑面，800ms 防抖自动保存，
+// 冲突时给两条明确的出路（覆盖 / 另存副本），预览走同源 iframe。
+
+import { EditorState } from "@codemirror/state";
+import { EditorView, keymap, placeholder } from "@codemirror/view";
+import { defaultKeymap, history, historyKeymap, indentWithTab } from "@codemirror/commands";
+import { markdown } from "@codemirror/lang-markdown";
+import { HighlightStyle, syntaxHighlighting } from "@codemirror/language";
+import { tags } from "@lezer/highlight";
+
+const SAVE_DELAY = 800;
+const PREVIEW_DELAY = 350;
+
+const highlightStyle = HighlightStyle.define([
+  { tag: tags.heading1, fontSize: "1.32em", fontWeight: "600", color: "var(--ink)" },
+  { tag: tags.heading2, fontSize: "1.18em", fontWeight: "600", color: "var(--ink)" },
+  { tag: tags.heading3, fontSize: "1.06em", fontWeight: "600", color: "var(--ink)" },
+  { tag: [tags.heading4, tags.heading5, tags.heading6], fontWeight: "600", color: "var(--ink)" },
+  { tag: tags.emphasis, fontStyle: "italic" },
+  { tag: tags.strong, fontWeight: "700" },
+  { tag: [tags.link, tags.url], color: "var(--accent)" },
+  { tag: tags.monospace, color: "var(--ink-2)" },
+  { tag: tags.quote, color: "var(--ink-2)" },
+  { tag: tags.strikethrough, textDecoration: "line-through" },
+  { tag: tags.processingInstruction, color: "var(--ink-2)" },
+  { tag: tags.contentSeparator, color: "var(--rule)" },
+]);
+
+const root = document.getElementById("editor-root");
+if (root) start(root);
+
+function start(root: HTMLElement) {
+  const noteId = root.dataset.noteId ?? "";
+  const nonce = root.dataset.nonce ?? "";
+  let revision = Number(root.dataset.revision ?? "0") || 0;
+
+  const titleInput = document.getElementById("note-title") as HTMLInputElement;
+  const stateEl = document.getElementById("save-state") as HTMLElement;
+  const saveButton = document.getElementById("save-now") as HTMLButtonElement | null;
+  const badge = document.getElementById("render-badge") as HTMLElement | null;
+  const wordCount = document.getElementById("word-count") as HTMLElement | null;
+  const panes = document.getElementById("panes") as HTMLElement;
+  const banner = document.getElementById("conflict-banner") as HTMLElement;
+  const bannerDetail = document.getElementById("conflict-detail") as HTMLElement;
+  const overwriteButton = document.getElementById("conflict-overwrite") as HTMLButtonElement;
+  const forkButton = document.getElementById("conflict-fork") as HTMLButtonElement;
+  const preview = document.getElementById("preview") as HTMLIFrameElement;
+  const cmHost = document.getElementById("cm") as HTMLElement;
+  const bodyField = document.getElementById("note-body") as HTMLTextAreaElement | null;
+  const serverBody = bodyField ? bodyField.value : "";
+
+  const draftKey = `note-draft-${noteId}`;
+
+  type Draft = { title: string; body: string; baseRevision: number; savedAt: number };
+
+  const readDraft = (): Draft | null => {
+    try {
+      const raw = localStorage.getItem(draftKey);
+      if (!raw) return null;
+      const parsed = JSON.parse(raw) as Partial<Draft>;
+      if (typeof parsed.body !== "string") return null;
+      return {
+        title: typeof parsed.title === "string" ? parsed.title : "",
+        body: parsed.body,
+        baseRevision: typeof parsed.baseRevision === "number" ? parsed.baseRevision : 0,
+        savedAt: typeof parsed.savedAt === "number" ? parsed.savedAt : 0,
+      };
+    } catch {
+      return null;
+    }
+  };
+
+  const draft = readDraft();
+  const draftDiffers = draft !== null && (draft.body !== serverBody || draft.title !== titleInput.value);
+
+  if (draftDiffers && draft) {
+    titleInput.value = draft.title;
+  }
+  const initialBody = draftDiffers && draft ? draft.body : serverBody;
+
+  const view = new EditorView({
+    state: EditorState.create({
+      doc: initialBody,
+      extensions: [
+        history(),
+        markdown(),
+        EditorView.lineWrapping,
+        EditorView.cspNonce.of(nonce),
+        syntaxHighlighting(highlightStyle),
+        placeholder("开始写。"),
+        keymap.of([
+          ...defaultKeymap,
+          ...historyKeymap,
+          indentWithTab,
+          { key: "Mod-s", run: saveNow },
+          { key: "Mod-Enter", run: saveNow },
+        ]),
+        EditorView.updateListener.of((update) => {
+          if (update.docChanged) onEdit();
+        }),
+      ],
+    }),
+    parent: cmHost,
+  });
+
+  let saving = false;
+  let queued = false;
+  let queuedForce = false;
+  let saveTimer: number | undefined;
+  let previewTimer: number | undefined;
+  let idleTimer: number | undefined;
+  let conflict = false;
+  let dirty = draftDiffers;
+  // 另存为副本之后，本地这段文字已经写进副本；离开页面时不要再把它存回原笔记的草稿。
+  let forkedAway = false;
+
+  const writeDraft = () => {
+    try {
+      localStorage.setItem(
+        draftKey,
+        JSON.stringify({
+          title: titleInput.value,
+          body: view.state.doc.toString(),
+          baseRevision: revision,
+          savedAt: Date.now(),
+        }),
+      );
+    } catch {
+      // 配额满或隐私模式：草稿写不进去时正文仍在编辑器里，不阻断保存。
+    }
+  };
+
+  const clearDraft = () => {
+    try {
+      localStorage.removeItem(draftKey);
+    } catch {
+      // 同上，清不掉也不影响正文。
+    }
+  };
+
+  const clock = () => {
+    const now = new Date();
+    return `${String(now.getHours()).padStart(2, "0")}:${String(now.getMinutes()).padStart(2, "0")}`;
+  };
+
+  const setState = (state: "dirty" | "saving" | "saved" | "error", text: string, title = "") => {
+    if (idleTimer !== undefined) {
+      clearTimeout(idleTimer);
+      idleTimer = undefined;
+    }
+    stateEl.dataset.state = state;
+    stateEl.textContent = text;
+    stateEl.title = title;
+    stateEl.classList.remove("idle");
+    if (state === "saved") {
+      idleTimer = window.setTimeout(() => stateEl.classList.add("idle"), 3000);
+    }
+  };
+
+  const setBadge = (status: string) => {
+    if (!badge) return;
+    const labels: Record<string, string> = {
+      queued: "待更新",
+      rendering: "待更新",
+      ready: "已更新",
+      failed: "图表失败",
+    };
+    badge.dataset.status = status;
+    badge.textContent = labels[status] ?? "待更新";
+  };
+
+  const syncTitle = () => {
+    document.title = `${titleInput.value.trim() || "未命名"} · 笔记`;
+  };
+
+  const updateWordCount = () => {
+    if (!wordCount) return;
+    const text = view.state.doc.toString();
+    const cjk = text.match(/[\u3400-\u9fff]/g)?.length ?? 0;
+    const words = text.replace(/[\u3400-\u9fff]/g, " ").match(/[A-Za-z0-9_'-]+/g)?.length ?? 0;
+    const count = cjk + words;
+    wordCount.textContent = count > 0 ? `${count.toLocaleString("zh-CN")} 字` : "";
+  };
+
+  const showConflict = (data: unknown) => {
+    conflict = true;
+    const current =
+      data && typeof data === "object" && typeof (data as { currentRevision?: unknown }).currentRevision === "number"
+        ? (data as { currentRevision: number }).currentRevision
+        : 0;
+    const serverTitle =
+      data && typeof data === "object" && typeof (data as { title?: unknown }).title === "string"
+        ? (data as { title: string }).title
+        : "";
+    bannerDetail.textContent =
+      current > 0
+        ? `服务器上是第 ${current} 版${serverTitle !== "" ? `「${serverTitle}」` : ""}，你的文字还在。`
+        : "服务器上的版本更新了，你的文字还在。";
+    banner.hidden = false;
+  };
+
+  const hideConflict = () => {
+    conflict = false;
+    banner.hidden = true;
+    bannerDetail.textContent = "";
+  };
+
+  const runSave = async (force: boolean): Promise<void> => {
+    if (saving) {
+      queued = true;
+      queuedForce = queuedForce || force;
+      return;
+    }
+    if (saveTimer !== undefined) {
+      clearTimeout(saveTimer);
+      saveTimer = undefined;
+    }
+    if (!dirty && !force) return;
+    if (conflict && !force) {
+      writeDraft();
+      return;
+    }
+
+    const body = view.state.doc.toString();
+    const title = titleInput.value;
+    saving = true;
+    setState("saving", "保存中");
+
+    try {
+      const url = `/api/notes/${encodeURIComponent(noteId)}${force ? "?force=1" : ""}`;
+      const res = await fetch(url, {
+        method: "PUT",
+        credentials: "same-origin",
+        headers: { "Content-Type": "application/json", "X-Requested-With": "fetch" },
+        body: JSON.stringify(force ? { title, body } : { revision, title, body }),
+      });
+
+      if (res.status === 401) {
+        writeDraft();
+        location.href = "/login?next=" + encodeURIComponent(location.pathname + location.search);
+        return;
+      }
+      if (res.status === 412) {
+        showConflict(await res.json().catch(() => null));
+        setState("error", "保存失败", "这一版在别处改过");
+        writeDraft();
+        return;
+      }
+      if (!res.ok) {
+        setState("error", "保存失败", `服务返回 ${res.status}`);
+        writeDraft();
+        return;
+      }
+
+      const data = (await res.json().catch(() => null)) as { revision?: unknown } | null;
+      if (data && typeof data.revision === "number") {
+        revision = data.revision;
+        root.dataset.revision = String(revision);
+      }
+      dirty = view.state.doc.toString() !== body || titleInput.value !== title;
+      clearDraft();
+      hideConflict();
+      setBadge("queued");
+      setState("saved", `已保存 ${clock()}`);
+      if (dirty) scheduleSave();
+      void refreshPreview(true);
+    } catch {
+      setState("error", "保存失败", "连不上服务");
+      writeDraft();
+    } finally {
+      saving = false;
+      if (queued) {
+        const nextForce = queuedForce;
+        queued = false;
+        queuedForce = false;
+        void runSave(nextForce);
+      }
+    }
+  };
+
+  const scheduleSave = () => {
+    if (saveTimer !== undefined) clearTimeout(saveTimer);
+    saveTimer = window.setTimeout(() => {
+      saveTimer = undefined;
+      void runSave(false);
+    }, SAVE_DELAY);
+  };
+
+  function saveNow(): boolean {
+    void runSave(false);
+    return true;
+  }
+
+  const onEdit = () => {
+    updateWordCount();
+    dirty = true;
+    if (conflict) {
+      setState("dirty", "未保存", "这一版在别处改过");
+      writeDraft();
+      return;
+    }
+    setState("dirty", "未保存");
+    scheduleSave();
+    schedulePreview();
+  };
+
+  // ---------- 预览 ----------
+
+  let previewBroken = false;
+  let previewBody: string | null = null;
+  let previewHtml: string | null = null;
+  let previewMermaid: string[] = [];
+
+  const markPreviewUnavailable = () => {
+    previewBroken = true;
+    preview.contentWindow?.postMessage({ type: "unavailable" }, location.origin);
+  };
+
+  const sendPreview = () => {
+    if (previewHtml === null) return;
+    const target = preview.contentWindow;
+    if (!target) return;
+    target.postMessage({ type: "render", html: previewHtml, mermaid: previewMermaid, noteId }, location.origin);
+  };
+
+  const refreshPreview = async (force: boolean): Promise<void> => {
+    if (previewBroken) return;
+    const body = view.state.doc.toString();
+    if (!force && body === previewBody) return;
+    previewBody = body;
+    try {
+      const res = await fetch("/api/preview", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "Content-Type": "application/json", "X-Requested-With": "fetch" },
+        body: JSON.stringify({ body }),
+      });
+      if (res.status === 404 || res.status === 405 || res.status === 501) {
+        markPreviewUnavailable();
+        return;
+      }
+      if (!res.ok) return;
+      const data = (await res.json().catch(() => null)) as { html?: unknown; mermaid?: unknown } | null;
+      if (!data || typeof data.html !== "string") {
+        markPreviewUnavailable();
+        return;
+      }
+      previewHtml = data.html;
+      previewMermaid = Array.isArray(data.mermaid) ? data.mermaid.map((item) => String(item)) : [];
+      sendPreview();
+    } catch {
+      // 预览是辅助，失败不打断写作；下一次保存后再试。
+    }
+  };
+
+  const schedulePreview = () => {
+    if (previewTimer !== undefined) clearTimeout(previewTimer);
+    previewTimer = window.setTimeout(() => {
+      previewTimer = undefined;
+      void refreshPreview(false);
+    }, PREVIEW_DELAY);
+  };
+
+  preview.addEventListener("load", () => {
+    if (previewHtml !== null) sendPreview();
+    else void refreshPreview(true);
+  });
+
+  // ---------- 事件 ----------
+
+  titleInput.addEventListener("input", () => {
+    syncTitle();
+    onEdit();
+  });
+
+  saveButton?.addEventListener("click", () => {
+    void runSave(false);
+  });
+
+  overwriteButton.addEventListener("click", async () => {
+    overwriteButton.disabled = true;
+    try {
+      await runSave(true);
+    } finally {
+      overwriteButton.disabled = false;
+    }
+  });
+
+  forkButton.addEventListener("click", async () => {
+    forkButton.disabled = true;
+    try {
+      const res = await fetch(`/api/notes/${encodeURIComponent(noteId)}/fork`, {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "X-Requested-With": "fetch" },
+      });
+      if (res.status === 401) {
+        writeDraft();
+        location.href = "/login?next=" + encodeURIComponent(location.pathname + location.search);
+        return;
+      }
+      if (!res.ok) {
+        setState("error", "另存失败", `服务返回 ${res.status}`);
+        return;
+      }
+      const data = (await res.json().catch(() => null)) as
+        | { id?: unknown; revision?: unknown; title?: unknown }
+        | null;
+      if (!data || typeof data.id !== "string") {
+        setState("error", "另存失败", "服务没有返回新 id");
+        return;
+      }
+      const newId = data.id;
+      const copyTitle =
+        typeof data.title === "string" && data.title !== "" ? data.title : titleInput.value + " (副本)";
+      const copyBody = view.state.doc.toString();
+      try {
+        // fork 复制的是服务器上的版本；把本地这段文字写进副本，别让它只留在草稿里。
+        const put = await fetch("/api/notes/" + encodeURIComponent(newId), {
+          method: "PUT",
+          credentials: "same-origin",
+          headers: { "Content-Type": "application/json", "X-Requested-With": "fetch" },
+          body: JSON.stringify({
+            revision: typeof data.revision === "number" ? data.revision : undefined,
+            title: copyTitle,
+            body: copyBody,
+          }),
+        });
+        if (!put.ok) throw new Error(String(put.status));
+      } catch {
+        // 副本已建好但正文没写上：把本地文字挂到新笔记的草稿键上，打开后仍是未保存状态。
+        try {
+          localStorage.setItem(
+            `note-draft-${newId}`,
+            JSON.stringify({ title: copyTitle, body: copyBody, baseRevision: 1, savedAt: Date.now() }),
+          );
+        } catch {
+          // 写不进草稿也不阻断跳转。
+        }
+      }
+      clearDraft();
+      forkedAway = true;
+      location.href = "/edit/" + encodeURIComponent(newId);
+    } catch {
+      setState("error", "另存失败", "连不上服务");
+    } finally {
+      forkButton.disabled = false;
+    }
+  });
+
+  for (const button of Array.from(document.querySelectorAll<HTMLButtonElement>(".viewtoggle button"))) {
+    button.addEventListener("click", () => {
+      const mode = button.dataset.view === "read" ? "read" : "write";
+      panes.dataset.view = mode;
+      for (const other of Array.from(document.querySelectorAll<HTMLButtonElement>(".viewtoggle button"))) {
+        other.setAttribute("aria-pressed", String(other === button));
+      }
+      if (mode === "read") void refreshPreview(true);
+      else view.focus();
+    });
+  }
+
+  document.addEventListener("keydown", (event) => {
+    if (event.defaultPrevented) return;
+    if (!(event.metaKey || event.ctrlKey)) return;
+    if (event.key === "s" || event.key === "S" || event.key === "Enter") {
+      event.preventDefault();
+      void runSave(false);
+    }
+  });
+
+  window.addEventListener("pagehide", () => {
+    if (!dirty || forkedAway) return;
+    writeDraft();
+    const body = view.state.doc.toString();
+    if (body.length > 48000) return;
+    void fetch(`/api/notes/${encodeURIComponent(noteId)}`, {
+      method: "PUT",
+      credentials: "same-origin",
+      keepalive: true,
+      headers: { "Content-Type": "application/json", "X-Requested-With": "fetch" },
+      body: JSON.stringify({ revision, title: titleInput.value, body }),
+    }).catch(() => undefined);
+  });
+
+  // ---------- 初始状态 ----------
+
+  syncTitle();
+  updateWordCount();
+  if (dirty) {
+    setState("dirty", "未保存");
+  } else {
+    stateEl.dataset.state = "saved";
+    stateEl.textContent = "";
+    stateEl.classList.add("idle");
+  }
+  if (window.matchMedia("(min-width: 768px)").matches) view.focus();
+}

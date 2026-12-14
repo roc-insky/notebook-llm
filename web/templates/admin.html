@@ -1,0 +1,30 @@
+{{define "content"}}
+{{template "appbar" .}}
+<main class="page">
+  <div class="page-head">
+    <h1 class="page-title">用户</h1>
+  </div>
+  <p class="lede">账号由管理员在服务端创建。这里只读。</p>
+
+  {{if .Users}}
+  <table class="table">
+    <thead>
+      <tr><th scope="col">用户名</th><th scope="col">角色</th><th scope="col">状态</th><th scope="col">创建时间</th><th scope="col">最近登录</th></tr>
+    </thead>
+    <tbody>
+      {{range .Users}}
+      <tr>
+        <td>{{.Username}}</td>
+        <td>{{.Role}}</td>
+        <td>{{.Status}}</td>
+        <td><time datetime="{{.CreatedDatetime}}">{{.Created}}</time></td>
+        <td>{{if .LastLogin}}<time datetime="{{.LastLoginDatetime}}">{{.LastLogin}}</time>{{else}}从未登录{{end}}</td>
+      </tr>
+      {{end}}
+    </tbody>
+  </table>
+  {{else}}
+  <p class="empty">还没有其他用户</p>
+  {{end}}
+</main>
+{{end}}

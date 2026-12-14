@@ -1,0 +1,21 @@
+{{define "content"}}
+<main class="auth">
+  <div class="auth-card">
+    <h1>笔记</h1>
+    {{if .Error}}<p class="form-error" role="alert">{{.Error}}</p>{{end}}
+    <form method="post" action="/login" novalidate>
+      <input type="hidden" name="next" value="{{.Next}}">
+      <div class="field">
+        <label for="username">用户名</label>
+        <input class="input" id="username" name="username" type="text" autocomplete="username" autocapitalize="off" spellcheck="false" required autofocus value="{{.Username}}">
+      </div>
+      <div class="field">
+        <label for="password">密码</label>
+        <input class="input" id="password" name="password" type="password" autocomplete="current-password" required>
+      </div>
+      <button class="btn btn-primary" type="submit">登录</button>
+    </form>
+    <p class="hint">忘记密码请联系管理员</p>
+  </div>
+</main>
+{{end}}

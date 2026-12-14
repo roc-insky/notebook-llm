@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="zh-CN" data-nonce="{{.Nonce}}">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>{{.Title}}</title>
+<link rel="stylesheet" href="{{asset "app.css"}}">
+</head>
+<body>
+{{template "content" .}}
+</body>
+</html>
+
+{{define "appbar"}}
+<header class="appbar">
+  <a class="brand" href="/">笔记</a>
+  <nav aria-label="主导航">
+    <a href="/" {{if eq .Nav "notes"}}aria-current="page"{{end}}>全部笔记</a>
+    <a href="/trash" {{if eq .Nav "trash"}}aria-current="page"{{end}}>回收站</a>
+    {{if .IsAdmin}}<a href="/admin/users" {{if eq .Nav "admin"}}aria-current="page"{{end}}>用户</a>{{end}}
+  </nav>
+  <span class="spacer"></span>
+  <span class="who">{{.Username}}</span>
+  <form method="post" action="/logout"><button class="btn-quiet" type="submit">退出</button></form>
+</header>
+{{end}}

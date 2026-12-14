@@ -1,0 +1,50 @@
+{{define "content"}}
+{{template "appbar" .}}
+<main class="page">
+  <div class="page-head">
+    <h1 class="page-title">全部笔记</h1>
+    <button class="btn btn-primary" type="button" id="new-note-jump">新建笔记</button>
+  </div>
+
+  <form class="search" method="get" action="/" role="search">
+    <label class="sr-only" for="q">搜索笔记</label>
+    <input class="input" id="q" name="q" type="search" value="{{.Query}}" placeholder="搜索标题和正文" autocomplete="off">
+  </form>
+
+  {{if .EmptyAll}}<p class="empty">还没有笔记</p>{{end}}
+
+  {{if .Groups}}
+  <div class="groups">
+    {{range .Groups}}
+    <section class="group" aria-labelledby="{{.ID}}">
+      <h2 class="group-label" id="{{.ID}}">{{.Label}}</h2>
+      <ul class="note-list">
+        {{range .Notes}}
+        <li class="note-row">
+          <a class="note-title" href="/edit/{{.ID}}">{{.Title}}</a>
+          <span class="note-meta">
+            <time datetime="{{.Datetime}}" title="{{.FullTime}}">{{.Date}}</time>
+            {{if .Status}}<span aria-hidden="true">·</span><span class="status">{{.Status}}</span>{{end}}
+            <a href="{{.ArtifactURL}}" target="_blank" rel="noopener" aria-label="在新标签页查看成品：{{.Title}}">看</a>
+            <button class="btn-quiet btn-danger row-action" type="button" data-delete-note="{{.ID}}" aria-label="移到回收站：{{.Title}}">移到回收站</button>
+          </span>
+        </li>
+        {{end}}
+      </ul>
+    </section>
+    {{end}}
+  </div>
+  {{end}}
+
+  {{if .NoMatch}}<p class="empty">没有匹配「{{.Query}}」的笔记</p>{{end}}
+
+  <form class="create-inline" id="new-note" method="post" action="/api/notes">
+    <label class="sr-only" for="new-note-title">新笔记标题</label>
+    <input class="input" id="new-note-title" name="title" type="text" placeholder="新笔记标题，回车创建" maxlength="200" autocomplete="off">
+    <button class="btn" type="submit">新建</button>
+  </form>
+
+  <p class="list-error" id="list-error" role="alert" hidden></p>
+</main>
+<script type="module" src="{{asset "app.js"}}"></script>
+{{end}}

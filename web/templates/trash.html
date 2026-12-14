@@ -1,0 +1,31 @@
+{{define "content"}}
+{{template "appbar" .}}
+<main class="page">
+  <div class="page-head">
+    <h1 class="page-title">回收站</h1>
+  </div>
+  <p class="lede">删除的笔记先放到这里，恢复后回到全部笔记。</p>
+
+  {{if .Rows}}
+  <table class="table">
+    <thead>
+      <tr><th scope="col">标题</th><th scope="col">删除时间</th><th scope="col"><span class="sr-only">操作</span></th></tr>
+    </thead>
+    <tbody>
+      {{range .Rows}}
+      <tr>
+        <td>{{.Title}}</td>
+        <td><time datetime="{{.Datetime}}">{{.Deleted}}</time></td>
+        <td class="actions"><button class="btn" type="button" data-restore-note="{{.ID}}">恢复</button></td>
+      </tr>
+      {{end}}
+    </tbody>
+  </table>
+  {{else}}
+  <p class="empty">回收站是空的</p>
+  {{end}}
+
+  <p class="list-error" id="list-error" role="alert" hidden></p>
+</main>
+<script type="module" src="{{asset "app.js"}}"></script>
+{{end}}
