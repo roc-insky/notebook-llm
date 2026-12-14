@@ -1,0 +1,12 @@
+[Unit]
+Description=Daily notebook backup at 03:00
+
+[Timer]
+# Local time of the host (the VPS runs UTC unless changed).
+OnCalendar=*-*-* 03:00:00
+# A run missed while the machine was down happens soon after boot.
+Persistent=true
+Unit=notebook-backup.service
+
+[Install]
+WantedBy=timers.target

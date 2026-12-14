@@ -1,0 +1,21 @@
+[Unit]
+Description=notebook markdown server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# The data directory is also the unit's working directory: relative arguments
+# (and anything the future may add) stay inside the tree ubuntu owns.
+WorkingDirectory=/home/ubuntu/notebook-data
+ExecStart=/opt/notebook/notebook serve -addr 127.0.0.1:8087 -data /home/ubuntu/notebook-data -chromium /opt/notebook/chrome/chrome-headless-shell
+Restart=on-failure
+RestartSec=2
+# SIGTERM: the server drains for up to 10s and the render worker gets 15s.
+TimeoutStopSec=30
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=notebook
+
+[Install]
+WantedBy=default.target

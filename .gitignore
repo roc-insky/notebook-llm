@@ -1,4 +1,5 @@
 data/
+dist/
 web/node_modules/
 .memsearch/
 .omc/
