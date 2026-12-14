@@ -341,6 +341,38 @@ func TestUploadSniffsTypeAndRejectsSvg(t *testing.T) {
 - [ ] **Step 4: 跑测试确认通过** — `go test ./internal/httpapi -run "Upload|Trash" -v`。
 - [ ] **Step 5: 提交** — `git commit -am "feat(http): asset upload and soft delete with restore"`。
 
+
+### Task 10b: 管理与预览端点
+
+**Files:**
+- Create: `internal/httpapi/admin.go`, `internal/httpapi/preview.go`
+- Test: `internal/httpapi/admin_test.go`, `internal/httpapi/preview_test.go`
+
+**Interfaces:**
+- Produces: `GET/POST /api/admin/users`、`PATCH /api/admin/users/{id}`、`GET /api/audit`、`POST /api/preview`；`auth.RequireAdmin(next http.Handler) http.Handler`；`store.AppendAudit(ctx, actorID, action, targetID string) error`。
+
+- [ ] **Step 1: 写失败的测试**
+
+```go
+func TestAdminRoutesRejectNonAdminAndAuditReset(t *testing.T) {
+    s := newServerWithRoles(t) // alice=user, root=admin
+    if w := serveAs(s, alice, "GET", "/api/admin/users"); w.Code != 403 { t.Fatalf("non-admin got %d", w.Code) }
+    w := serveAs(s, root, "PATCH", "/api/admin/users/"+aliceID, `{"resetPassword":true}`)
+    if w.Code != 200 { t.Fatalf("reset got %d", w.Code) }
+    if n := countAudit(s, "reset_password"); n != 1 { t.Fatalf("audit rows = %d", n) }
+}
+func TestPreviewCapsBodySize(t *testing.T) {
+    if w := serveAs(s, alice, "POST", "/api/preview", strings.Repeat("a", 3<<20)); w.Code != 413 {
+        t.Fatalf("oversize preview got %d", w.Code)
+    }
+}
+```
+
+- [ ] **Step 2: 跑测试确认失败** — `go test ./internal/httpapi -run "Admin|Preview" -v`。
+- [ ] **Step 3: 实现** 管理员建号返回一次性 `tempPassword` 并写审计；`resetPassword` 生成新临时密码、删该用户全部 session、写 `reset_password` 审计；停用同样删 session。`/api/preview` 要求登录、正文 ≤256KB（超限 413）、每用户 5 req/s（内存令牌桶，超限 429），返回 `{"html":...}`。
+- [ ] **Step 4: 跑测试确认通过** — `go test ./internal/httpapi -run "Admin|Preview" -v`。
+- [ ] **Step 5: 提交** — `git commit -am "feat(http): admin endpoints and preview with limits"`。
+
 ### Task 11: reindex、备份与恢复
 
 **Files:**
@@ -390,7 +422,7 @@ func TestPagesRequireLogin(t *testing.T) {
 ```
 
 - [ ] **Step 2: 跑测试确认失败** — `go test ./internal/httpapi -run Pages -v`。
-- [ ] **Step 3: 实现** 视觉与排版全部以 `docs/superpowers/specs/2026-12-14-notebook-frontend-design.md` 为准（token、字体栈、断点、暗色）。编辑器：CodeMirror 6 + 800ms 防抖保存 + ⌘S；预览 `POST /api/preview` 结果写入 `iframe sandbox`（`srcdoc`，不含 script）；412 时横幅 + localStorage 草稿 + 覆盖/另存副本两个按钮。，esbuild 产物提交进仓库，`//go:embed web/dist`。
+- [ ] **Step 3: 实现** 视觉与排版全部以 `docs/superpowers/specs/2026-12-14-notebook-frontend-design.md` 为准（token、字体栈、断点、暗色）。编辑器：CodeMirror 6 + 800ms 防抖保存 + ⌘S；预览 `POST /api/preview` 结果写入 `iframe sandbox`（`srcdoc`，不含 script）；412 时横幅 + localStorage 草稿 + 覆盖/另存副本两个按钮。esbuild 产物提交进仓库，`//go:embed web/dist`。
 - [ ] **Step 4: 跑测试确认通过** — `go test ./internal/httpapi -run Pages -v`，`node web/build.mjs`，浏览器手验三处页面。
 - [ ] **Step 5: 提交** — `git commit -am "feat(web): editor shell per frontend design"`。
 
@@ -410,7 +442,7 @@ func TestPagesRequireLogin(t *testing.T) {
 
 ## 交付顺序与依赖
 
-T1 → T2 → T3 → T4 → T5 是严格串行（每一步的接口被下一步消费）。T6 可与 T5 并行；T7 依赖 T6 的 `MermaidRenderer` 接口；T8 依赖 T6/T7/T5；T9/T10 依赖 T5；T11 依赖 T2/T3；T12 依赖 T5 与前端设计文档；T13 最后。
+T1 → T2 → T3 → T4 → T5 是严格串行（每一步的接口被下一步消费）。T6 可与 T5 并行；T7 依赖 T6 的 `MermaidRenderer` 接口；T8 依赖 T6/T7/T5；T9/T10 依赖 T5；T11 依赖 T2/T3；T10b 依赖 T4；T12 依赖 T5/T10b 与前端设计文档；T13 最后。
 
 ## 自审记录
 
