@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -222,6 +223,10 @@ func chromeFlagList() []chromeFlag {
 // cleanupWorkDir removes the throwaway profile, retrying briefly: Chrome keeps
 // writing to it until it has actually exited, and a single RemoveAll can race
 // that exit and leave files behind.
+//
+// Cleanup never fails the render (the SVG has already been produced), but a
+// directory that survives the retries is logged: a silent leak would be
+// invisible in production.
 func cleanupWorkDir(dir string) {
 	deadline := time.Now().Add(2 * time.Second)
 	for {
@@ -230,9 +235,18 @@ func cleanupWorkDir(dir string) {
 			return
 		}
 		if time.Now().After(deadline) {
-			return
+			break
 		}
 		time.Sleep(25 * time.Millisecond)
+	}
+	// One last attempt after the browser has had time to finish exiting.
+	time.Sleep(250 * time.Millisecond)
+	if err := os.RemoveAll(dir); err != nil {
+		log.Printf("render: mermaid: removing profile %s: %v", dir, err)
+		return
+	}
+	if _, err := os.Stat(dir); err == nil {
+		log.Printf("render: mermaid: profile %s still present after cleanup", dir)
 	}
 }
 

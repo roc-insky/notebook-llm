@@ -88,9 +88,17 @@ func assertNoActiveMarkup(t *testing.T, out string) {
 
 func cssLooksActive(css string) bool {
 	lower := strings.ToLower(css)
-	if strings.Contains(lower, "@import") || strings.Contains(lower, "expression(") ||
-		strings.Contains(lower, "javascript:") {
+	if strings.ContainsAny(css, "\\") {
 		return true
+	}
+	for _, bad := range []string{
+		"@import", "expression(", "javascript:", "vbscript:", "data:",
+		"image-set(", "-webkit-image-set(", "cross-fade(", "element(",
+		"paint(", "-moz-binding", "behavior:",
+	} {
+		if strings.Contains(lower, bad) {
+			return true
+		}
 	}
 	for i := 0; ; {
 		j := strings.Index(lower[i:], "url(")
@@ -180,6 +188,89 @@ func TestSanitizeSVGStripsCSSURLs(t *testing.T) {
 	}
 	if !strings.Contains(out, ".node") {
 		t.Fatalf("benign inline stylesheet must survive: %s", out)
+	}
+	assertNoActiveMarkup(t, out)
+}
+
+// The review's first payload: image-set() fetches without ever spelling
+// "url(", so the old url()-only check let it through.
+func TestSanitizeSVGStripsCSSImageSet(t *testing.T) {
+	bad := `<svg xmlns="http://www.w3.org/2000/svg">` +
+		`<rect style="background:image-set('https://evil.example/x.png' 1x)" width="1" height="1"/>` +
+		`<rect style="background:-webkit-image-set('https://evil.example/y.png' 1x);fill:red" width="1" height="1"/>` +
+		`<rect style="background:cross-fade(url(https://evil.example/z.png), red)" width="1" height="1"/>` +
+		`<rect fill="image-set('https://evil.example/w.png' 1x)" width="1" height="1"/>` +
+		`<rect style="background:element(#paint);stroke:#000" width="1" height="1"/>` +
+		`</svg>`
+	out := mustSanitize(t, bad)
+	assertAbsent(t, out, "image-set", "-webkit-image-set", "cross-fade", "evil.example", "element(")
+	if !strings.Contains(out, "fill:red") {
+		t.Fatalf("benign declaration in the same style attribute must survive: %s", out)
+	}
+	if !strings.Contains(out, "stroke:#000") {
+		t.Fatalf("benign declaration next to element() must survive: %s", out)
+	}
+	assertNoActiveMarkup(t, out)
+}
+
+// The review's second payload: CSS decodes the escape \72 to "r", so
+// u\72l(...) is a url() a naive string check never sees. Escapes are
+// rejected outright, in attributes, stylesheets and paint values alike.
+func TestSanitizeSVGStripsEscapedCSSURLs(t *testing.T) {
+	bad := `<svg xmlns="http://www.w3.org/2000/svg">` +
+		`<rect fill="u\72l(https://evil.example/x.svg#g)" width="1" height="1"/>` +
+		`<rect style="fill:u\72l(https://evil.example/y.svg#g);stroke:#000" width="1" height="1"/>` +
+		`<rect style="background:u\72l(https://evil.example/z.png)" width="1" height="1"/>` +
+		`<style>.a{fill:u\72l(https://evil.example/w.svg#g);stroke:red}</style>` +
+		`</svg>`
+	out := mustSanitize(t, bad)
+	assertAbsent(t, out, "evil.example", "72l(", `\72l`)
+	if !strings.Contains(out, "stroke:#000") {
+		t.Fatalf("benign declaration beside the payload must survive: %s", out)
+	}
+	assertNoActiveMarkup(t, out)
+}
+
+// A stylesheet is a rule list, not a declaration list: selectors survive,
+// allowlisted declarations survive, everything else is dropped per
+// declaration instead of costing the whole theme.
+func TestSanitizeSVGStylesheetKeepsOnlySafeDeclarations(t *testing.T) {
+	bad := `<svg xmlns="http://www.w3.org/2000/svg">` +
+		`<style>` +
+		`#d0 .node rect{fill:#ECECFF;stroke:#9370DB;stroke-width:1px;background-image:image-set('https://evil.example/a.png' 1x)}` +
+		`#d0 .label{font-family:'Segoe UI', sans-serif;color:rgb(51, 51, 51);behavior:url(#default#time2)}` +
+		`@import url("https://evil.example/x.css");` +
+		`@media print{.node{fill:url(https://evil.example/y.png)}}` +
+		`</style>` +
+		`<rect class="node" width="1" height="1"/></svg>`
+	out := mustSanitize(t, bad)
+	assertAbsent(t, out, "evil.example", "image-set", "@import", "@media", "behavior")
+	for _, want := range []string{
+		`#d0 .node rect`, `stroke:#9370DB`, `stroke-width:1px`,
+		`#d0 .label`, `font-family:`, `Segoe UI`, `color:rgb(51, 51, 51)`,
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("safe CSS %q was dropped: %s", want, out)
+		}
+	}
+	assertNoActiveMarkup(t, out)
+}
+
+// Presentation attributes that accept CSS are validated as CSS values: a
+// property name is not enough, because fill/stroke accept url().
+func TestSanitizeSVGValidatesPresentationAttributeValues(t *testing.T) {
+	bad := `<svg xmlns="http://www.w3.org/2000/svg">` +
+		`<rect fill="image-set('https://evil.example/x.png' 1x)" width="1" height="1"/>` +
+		`<rect fill="url(https://evil.example/y.svg#g)" width="1" height="1"/>` +
+		`<rect fill="url(#local)" stroke="rgb(1, 2, 3)" width="1" height="1"/>` +
+		`</svg>`
+	out := mustSanitize(t, bad)
+	assertAbsent(t, out, "evil.example", "image-set")
+	if !strings.Contains(out, `fill="url(#local)"`) {
+		t.Fatalf("local paint server must survive: %s", out)
+	}
+	if !strings.Contains(out, `stroke="rgb(1, 2, 3)"`) {
+		t.Fatalf("rgb() paint must survive: %s", out)
 	}
 	assertNoActiveMarkup(t, out)
 }
