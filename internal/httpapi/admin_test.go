@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 
@@ -28,6 +29,18 @@ func countAudit(t *testing.T, e *testEnv, action string) int {
 	if err := e.DB.QueryRowContext(context.Background(),
 		"SELECT COUNT(*) FROM audit_log WHERE action = ?", action).Scan(&n); err != nil {
 		t.Fatalf("count audit %q: %v", action, err)
+	}
+	return n
+}
+
+// countUserSessions counts the session rows belonging to one user, so a test
+// can prove a no-op admin call revoked nothing.
+func countUserSessions(t *testing.T, e *testEnv, userID string) int {
+	t.Helper()
+	var n int
+	if err := e.DB.QueryRowContext(context.Background(),
+		"SELECT COUNT(*) FROM sessions WHERE user_id = ?", userID).Scan(&n); err != nil {
+		t.Fatalf("count sessions of %q: %v", userID, err)
 	}
 	return n
 }
@@ -435,22 +448,209 @@ func TestAuditIsAdminOnlyAndNewestFirst(t *testing.T) {
 	}
 }
 
-// TestAuditFailureDoesNotFailMutation proves an audit write is best-effort: a
-// reset must still change the password and revoke sessions when the log table
-// is gone.
-func TestAuditFailureDoesNotFailMutation(t *testing.T) {
+// TestAuditFailureIsFatalForResetAndBestEffortElsewhere pins the two audit
+// rules. A reset writes its row inside the transaction, so losing the log table
+// must fail the whole reset and leave the old password and session intact.
+// Create and disable append their row after the mutation, so the same failure
+// is logged and the change still stands.
+func TestAuditFailureIsFatalForResetAndBestEffortElsewhere(t *testing.T) {
 	e, root, alice := newAdminEnv(t)
+	oldCookie := sessionCookieFor(e, alice)
 	if _, err := e.DB.Exec(context.Background(), "DROP TABLE audit_log"); err != nil {
 		t.Fatalf("drop audit_log: %v", err)
 	}
 
-	temp := resetPassword(t, e, root, alice.ID)
-	if rec := login(e, "alice", temp); rec.Code != http.StatusNoContent {
-		t.Fatalf("login after audit failure = %d, want 204", rec.Code)
+	reset := serveAs(e, root, http.MethodPatch, "/api/admin/users/"+alice.ID, `{"resetPassword":true}`)
+	if reset.Code != http.StatusInternalServerError {
+		t.Fatalf("reset with a broken audit log = %d (%s), want 500", reset.Code, reset.Body.String())
+	}
+	if rec := login(e, "alice", "alice-pass-1"); rec.Code != http.StatusNoContent {
+		t.Fatalf("old password after failed reset = %d, want 204", rec.Code)
+	}
+	if rec := meWithCookie(e, oldCookie); rec.Code != http.StatusOK {
+		t.Fatalf("old session after failed reset = %d, want 200", rec.Code)
 	}
 
 	created := serveAs(e, root, http.MethodPost, "/api/admin/users", `{"username":"carol","role":"user"}`)
 	if created.Code != http.StatusCreated {
 		t.Fatalf("create after audit failure = %d (%s), want 201", created.Code, created.Body.String())
+	}
+
+	disabled := serveAs(e, root, http.MethodPatch, "/api/admin/users/"+alice.ID, `{"disabled":true}`)
+	if disabled.Code != http.StatusOK {
+		t.Fatalf("disable after audit failure = %d (%s), want 200", disabled.Code, disabled.Body.String())
+	}
+	if rec := login(e, "alice", "alice-pass-1"); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("disabled login after audit failure = %d, want 401", rec.Code)
+	}
+}
+
+// TestAccountRulesAgreeAcrossSurfaces proves the admin API, the JSON login and
+// the login form all apply internal/account's username rule. A name the API
+// refuses to create must not be loggable, and a stored row that predates the
+// rule must not slip through login either.
+func TestAccountRulesAgreeAcrossSurfaces(t *testing.T) {
+	// Each case gets its own server: the login limiter counts failures per
+	// client IP, and a shared fixture would answer 429 before every surface had
+	// seen the name.
+	for _, name := range []string{"Alice", "a.b", "ab"} {
+		t.Run(name, func(t *testing.T) {
+			e, root, _ := newAdminEnv(t)
+
+			create := serveAs(e, root, http.MethodPost, "/api/admin/users",
+				"{\"username\":\""+name+"\",\"role\":\"user\"}")
+			if create.Code != http.StatusBadRequest {
+				t.Fatalf("create %q = %d (%s), want 400", name, create.Code, create.Body.String())
+			}
+			if code, _ := decodeErrorBody(t, create); code != "invalid_username" {
+				t.Fatalf("create %q code = %q, want invalid_username", name, code)
+			}
+
+			jsonLogin := login(e, name, "whatever-pass")
+			if jsonLogin.Code != http.StatusUnauthorized {
+				t.Fatalf("JSON login %q = %d (%s), want 401", name, jsonLogin.Code, jsonLogin.Body.String())
+			}
+
+			form := url.Values{"username": {name}, "password": {"whatever-pass"}}
+			req := newRequest(e, http.MethodPost, "/login", form.Encode())
+			req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+			formLogin := serve(e, req)
+			if formLogin.Code != http.StatusUnauthorized {
+				t.Fatalf("form login %q = %d, want 401", name, formLogin.Code)
+			}
+		})
+	}
+
+	t.Run("stored invalid name", func(t *testing.T) {
+		// A row inserted straight into the store (bypassing every handler) still
+		// cannot log in, because login validates instead of only trimming.
+		e := newTestServer(t)
+		e.newUser("Legacy.Name", "legacy-pass", store.RoleUser)
+		if rec := login(e, "Legacy.Name", "legacy-pass"); rec.Code != http.StatusUnauthorized {
+			t.Fatalf("login for a stored invalid name = %d (%s), want 401", rec.Code, rec.Body.String())
+		}
+	})
+
+	t.Run("trimming", func(t *testing.T) {
+		// The shared rule still trims: create and login agree on the normalized
+		// name, so an account created from "  zoe  " logs in from " zoe ".
+		e, root, _ := newAdminEnv(t)
+		created := serveAs(e, root, http.MethodPost, "/api/admin/users",
+			"{\"username\":\"  zoe  \",\"role\":\"user\"}")
+		if created.Code != http.StatusCreated {
+			t.Fatalf("trimmed create = %d (%s), want 201", created.Code, created.Body.String())
+		}
+		var body map[string]string
+		if err := json.Unmarshal(created.Body.Bytes(), &body); err != nil {
+			t.Fatalf("decode create: %v", err)
+		}
+		temp := body["tempPassword"]
+		if temp == "" {
+			t.Fatalf("trimmed create returned no tempPassword: %s", created.Body.String())
+		}
+		if rec := login(e, " zoe ", temp); rec.Code != http.StatusNoContent {
+			t.Fatalf("trimmed login = %d (%s), want 204", rec.Code, rec.Body.String())
+		}
+	})
+}
+
+// TestAdminDisableAuditsOnlyOnChange proves a repeated {"disabled":true} on an
+// already-disabled account changes nothing: no second audit row, no session
+// revocation. The same holds for a repeated enable.
+func TestAdminDisableAuditsOnlyOnChange(t *testing.T) {
+	e, root, alice := newAdminEnv(t)
+
+	first := serveAs(e, root, http.MethodPatch, "/api/admin/users/"+alice.ID, `{"disabled":true}`)
+	if first.Code != http.StatusOK {
+		t.Fatalf("first disable = %d (%s), want 200", first.Code, first.Body.String())
+	}
+	if n := countAudit(t, e, store.AuditDisableUser); n != 1 {
+		t.Fatalf("disable_user audit rows = %d, want 1", n)
+	}
+	if n := countUserSessions(t, e, alice.ID); n != 0 {
+		t.Fatalf("alice sessions after disable = %d, want 0", n)
+	}
+
+	// Give the disabled account a live session directly, then repeat the
+	// disable: the no-op must leave both the row and the session alone.
+	_ = e.session(alice)
+	second := serveAs(e, root, http.MethodPatch, "/api/admin/users/"+alice.ID, `{"disabled":true}`)
+	if second.Code != http.StatusOK {
+		t.Fatalf("repeated disable = %d (%s), want 200", second.Code, second.Body.String())
+	}
+	var item struct {
+		Disabled bool `json:"disabled"`
+	}
+	if err := json.Unmarshal(second.Body.Bytes(), &item); err != nil {
+		t.Fatalf("decode repeated disable: %v", err)
+	}
+	if !item.Disabled {
+		t.Fatalf("repeated disable replied disabled=false: %s", second.Body.String())
+	}
+	if n := countAudit(t, e, store.AuditDisableUser); n != 1 {
+		t.Fatalf("no-op disable wrote an audit row: disable_user rows = %d, want 1", n)
+	}
+	if n := countUserSessions(t, e, alice.ID); n != 1 {
+		t.Fatalf("no-op disable revoked sessions: alice sessions = %d, want 1", n)
+	}
+
+	enable := serveAs(e, root, http.MethodPatch, "/api/admin/users/"+alice.ID, `{"disabled":false}`)
+	if enable.Code != http.StatusOK {
+		t.Fatalf("enable = %d (%s), want 200", enable.Code, enable.Body.String())
+	}
+	if n := countAudit(t, e, store.AuditEnableUser); n != 1 {
+		t.Fatalf("enable_user audit rows = %d, want 1", n)
+	}
+	again := serveAs(e, root, http.MethodPatch, "/api/admin/users/"+alice.ID, `{"disabled":false}`)
+	if again.Code != http.StatusOK {
+		t.Fatalf("repeated enable = %d (%s), want 200", again.Code, again.Body.String())
+	}
+	if n := countAudit(t, e, store.AuditEnableUser); n != 1 {
+		t.Fatalf("no-op enable wrote an audit row: enable_user rows = %d, want 1", n)
+	}
+}
+
+// TestAdminDecoderLimits pins the body contract: an oversized body is 413 and a
+// second JSON value after the first is 400, so the tail cannot mean something
+// to another reader.
+func TestAdminDecoderLimits(t *testing.T) {
+	e, root, alice := newAdminEnv(t)
+
+	huge := `{"username":"` + strings.Repeat("a", 1<<20) + `","role":"user"}`
+	rec := serveAs(e, root, http.MethodPost, "/api/admin/users", huge)
+	if rec.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("oversized create = %d (%s), want 413", rec.Code, rec.Body.String())
+	}
+	if code, _ := decodeErrorBody(t, rec); code != "payload_too_large" {
+		t.Fatalf("oversized create code = %q, want payload_too_large", code)
+	}
+
+	oversizedPatch := `{"disabled":true}` + strings.Repeat(" ", 1<<20)
+	rec = serveAs(e, root, http.MethodPatch, "/api/admin/users/"+alice.ID, oversizedPatch)
+	if rec.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("oversized PATCH = %d (%s), want 413", rec.Code, rec.Body.String())
+	}
+
+	for _, body := range []string{
+		`{"disabled":true}junk`,
+		`{"disabled":true}{"disabled":false}`,
+	} {
+		rec := serveAs(e, root, http.MethodPatch, "/api/admin/users/"+alice.ID, body)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("PATCH %q = %d (%s), want 400", body, rec.Code, rec.Body.String())
+		}
+		if code, _ := decodeErrorBody(t, rec); code != "invalid_request" {
+			t.Fatalf("PATCH %q code = %q, want invalid_request", body, code)
+		}
+	}
+
+	// Trailing whitespace is not a second value: it must still be accepted.
+	rec = serveAs(e, root, http.MethodPatch, "/api/admin/users/"+alice.ID, "{\"disabled\":true}\n")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("PATCH with trailing newline = %d (%s), want 200", rec.Code, rec.Body.String())
+	}
+
+	if n := countAudit(t, e, store.AuditDisableUser); n != 1 {
+		t.Fatalf("refused requests changed state: disable_user rows = %d, want 1", n)
 	}
 }

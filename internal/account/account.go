@@ -1,8 +1,7 @@
-// Package account holds the identity rules shared by the CLI and the HTTP
-// layer: what a username looks like, what a password must be, and how a
-// bootstrap account id and temporary password are generated. Both entry
-// points must agree, otherwise the CLI can create an account nobody can log
-// into.
+// Package account holds the identity rules shared by every entry point that
+// accepts a name or password: the CLI, the admin create/reset endpoints, the
+// JSON login and the login form. They must agree, otherwise one surface can
+// create an account another refuses to log into.
 package account
 
 import (
@@ -15,9 +14,9 @@ import (
 )
 
 const (
-	// UsernameMin and UsernameMax bound the normalized name. They match the
-	// admin API's rules (Task 10b); login itself only trims, so every account
-	// this package accepts is necessarily loggable.
+	// UsernameMin and UsernameMax bound the normalized name. Every surface
+	// applies them, so every account this package accepts is necessarily
+	// loggable and every name it rejects is rejected consistently.
 	UsernameMin = 3
 	UsernameMax = 32
 
@@ -69,8 +68,8 @@ func NewTempPassword() (string, error) {
 	return string(out), nil
 }
 
-// NewUserID returns the prefixed random identifier the users table stores.
-// It matches the HTTP admin handler's shape (u- plus 16 random bytes).
+// NewUserID returns the prefixed random identifier the users table stores:
+// "u-" plus 16 random bytes.
 func NewUserID() (string, error) {
 	buf := make([]byte, 16)
 	if _, err := rand.Read(buf); err != nil {

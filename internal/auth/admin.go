@@ -1,11 +1,11 @@
 package auth
 
-// Admin authorisation. Administrator-only routes are guarded twice: RequireUser
-// proves the caller is signed in, RequireAdmin proves the caller is an
-// administrator. Keeping the two checks separate means a member who reaches an
-// admin route gets 403 (the route exists, this caller may not use it) instead of
-// the 404 that a hidden route would produce, and an anonymous caller still gets
-// 401.
+// Admin authorisation. Administrator-only routes are guarded twice: the
+// mux-wide withSession wrapper resolves the session cookie into the request
+// context, and RequireAdmin proves that principal is an administrator. Keeping
+// the two checks separate means a member who reaches an admin route gets 403
+// (the route exists, this caller may not use it) instead of the 404 that a
+// hidden route would produce, and an anonymous caller still gets 401.
 
 import (
 	"encoding/json"
@@ -15,9 +15,17 @@ import (
 )
 
 // RequireAdmin rejects callers that are not signed in (401) or not
-// administrators (403). Mount it inside RequireUser:
+// administrators (403).
 //
-//	mux.Handle("/api/admin/users", auth.RequireAdmin(auth.RequireUser(h)))
+// It does not resolve the session itself: it requires a session already
+// established by the mux-wide withSession wrapper, which runs before every
+// route and stores the authenticated user on the request context. Mount it
+// bare on the mux:
+//
+//	mux.Handle("/api/admin/users", auth.RequireAdmin(h))
+//
+// Wrapping it in RequireUser as well would suggest this handler owns session
+// resolution, which it does not.
 func RequireAdmin(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		u, ok := UserFrom(r.Context())

@@ -11,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"notebook/internal/account"
 	"notebook/internal/auth"
 	"notebook/internal/store"
 )
@@ -71,6 +72,16 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		s.loginFailed(w, ipKey, userKey)
 		return
 	}
+	// The account rules are shared with the admin API on purpose: a name the
+	// API would refuse to create must not be loggable either, or the two
+	// surfaces drift. A malformed name is answered exactly like a wrong
+	// password so it reveals nothing about the rule.
+	normalized, err := account.NormalizeUsername(creds.Username)
+	if err != nil || account.ValidatePassword(creds.Password) != nil {
+		s.loginFailed(w, ipKey, userKey)
+		return
+	}
+	username = normalized
 	if s.db == nil {
 		writeError(w, http.StatusInternalServerError, "internal_error", "internal error")
 		return

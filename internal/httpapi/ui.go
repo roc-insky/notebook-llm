@@ -27,6 +27,7 @@ import (
 	"sync"
 	"time"
 
+	"notebook/internal/account"
 	"notebook/internal/auth"
 	"notebook/internal/note"
 	"notebook/internal/store"
@@ -258,7 +259,8 @@ func (s *Server) handleLoginSubmit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	username := strings.TrimSpace(r.PostFormValue("username"))
+	rawUsername := r.PostFormValue("username")
+	username, nameErr := account.NormalizeUsername(rawUsername)
 	password := r.PostFormValue("password")
 	next := safeNext(r.PostFormValue("next"))
 
@@ -269,7 +271,7 @@ func (s *Server) handleLoginSubmit(w http.ResponseWriter, r *http.Request) {
 		// is 127.0.0.1, so only the per-username bucket is meaningful.
 		ipKey = ""
 	}
-	userKey := "user:" + username
+	userKey := "user:" + strings.TrimSpace(rawUsername)
 
 	if (ipKey != "" && !s.limiter.allow(ipKey)) || !s.limiter.allow(userKey) {
 		w.Header().Set("Retry-After", strconv.Itoa(int(loginWindow/time.Second)))
@@ -277,9 +279,17 @@ func (s *Server) handleLoginSubmit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if username == "" || password == "" {
+	if strings.TrimSpace(rawUsername) == "" || password == "" {
 		s.pageLoginFailed(ipKey, userKey)
-		s.renderLogin(w, r, http.StatusBadRequest, "请输入用户名和密码。", next, username)
+		s.renderLogin(w, r, http.StatusBadRequest, "请输入用户名和密码。", next, rawUsername)
+		return
+	}
+	// Same account rules as the JSON login and the admin API. A name that does
+	// not fit them cannot exist, so answer as a failed login rather than
+	// explaining the rule on the form.
+	if nameErr != nil || account.ValidatePassword(password) != nil {
+		s.pageLoginFailed(ipKey, userKey)
+		s.renderLogin(w, r, http.StatusUnauthorized, "用户名或密码不正确。", next, rawUsername)
 		return
 	}
 	if s.db == nil {

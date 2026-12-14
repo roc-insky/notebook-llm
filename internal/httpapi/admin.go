@@ -2,25 +2,24 @@ package httpapi
 
 // Administrative API: user administration and the audit trail.
 //
-// Every route here is mounted behind auth.RequireAdmin. The handlers do four
-// things in this order: validate the request, perform the mutation, record it in
-// the audit log (best effort), reply. A mutation is never undone because the
-// audit insert failed — the audit log is an operational record, and losing a
-// password reset because a log write failed would lock the user out for no
-// security gain. The failure is logged instead.
+// Every route here is mounted behind auth.RequireAdmin. The handlers validate
+// the request, perform the mutation, then reply. Where the mutation is a
+// password reset the audit row is part of the same store transaction
+// (store.ResetUserPassword), so a reset is all-or-nothing. Elsewhere the row is
+// an operational record appended after the mutation succeeded and only when the
+// mutation actually changed something; a failed insert is logged rather than
+// reported as a failed request.
 
 import (
-	"crypto/rand"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"io"
 	"log"
 	"net/http"
-	"regexp"
 	"strconv"
-	"strings"
 	"time"
 
+	"notebook/internal/account"
 	"notebook/internal/auth"
 	"notebook/internal/store"
 )
@@ -28,20 +27,6 @@ import (
 // adminMaxBody bounds an admin request body. The payloads here are tiny; the
 // bound exists so a broken client cannot make the server allocate arbitrarily.
 const adminMaxBody = 1 << 20
-
-// usernamePattern matches the names the login form accepts: short, lowercase,
-// no spaces. It is repeated from the store's invariant rather than centralised
-// because the login handler only trims an existing name and validating a name
-// that is already stored would be dead code there.
-var usernamePattern = regexp.MustCompile(`^[a-z0-9_-]+$`)
-
-// tempPasswordAlphabet is RFC 4648 base32 without padding. len == 32 divides 256
-// evenly, so masking a random byte with 0x1f selects uniformly; no rejection
-// sampling is needed.
-const (
-	tempPasswordAlphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
-	tempPasswordLen      = 20
-)
 
 // auditListLimit is the hard cap on GET /api/audit.
 const auditListLimit = 200
@@ -88,34 +73,6 @@ func writeJSONNoStore(w http.ResponseWriter, status int, v any) {
 	_ = json.NewEncoder(w).Encode(v)
 }
 
-// newTempPassword returns a temporary password for a freshly created or reset
-// account: 20 characters from crypto/rand, i.e. exactly 100 bits of entropy. It
-// is shown to the acting administrator once and never stored or logged in clear.
-func newTempPassword() (string, error) {
-	var raw [tempPasswordLen]byte
-	if _, err := rand.Read(raw[:]); err != nil {
-		return "", err
-	}
-	out := make([]byte, tempPasswordLen)
-	for i, b := range raw {
-		out[i] = tempPasswordAlphabet[b&0x1f]
-	}
-	return string(out), nil
-}
-
-// normalizeUsername trims and validates a requested name. An empty result with
-// a nil error is impossible; the caller treats any error as a 400.
-func normalizeUsername(name string) (string, bool) {
-	name = strings.TrimSpace(name)
-	if len(name) < 3 || len(name) > 32 {
-		return "", false
-	}
-	if !usernamePattern.MatchString(name) {
-		return "", false
-	}
-	return name, true
-}
-
 // parseRole maps a requested role onto the two roles the schema allows. An
 // empty role means an ordinary member.
 func parseRole(role string) (string, bool) {
@@ -127,17 +84,6 @@ func parseRole(role string) (string, bool) {
 	default:
 		return "", false
 	}
-}
-
-// newUserID returns the primary key for a created account. The store requires
-// an explicit id; a random one keeps concurrent creates from colliding without
-// relying on the username (which could be renamed in a future schema).
-func newUserID() (string, error) {
-	var raw [16]byte
-	if _, err := rand.Read(raw[:]); err != nil {
-		return "", err
-	}
-	return "u-" + hex.EncodeToString(raw[:]), nil
 }
 
 // recordAudit writes one audit row. A failure is logged and swallowed: the
@@ -183,8 +129,8 @@ func (s *Server) createAdminUser(w http.ResponseWriter, r *http.Request) {
 	if !decodeAdminJSON(w, r, &req) {
 		return
 	}
-	username, ok := normalizeUsername(req.Username)
-	if !ok {
+	username, err := account.NormalizeUsername(req.Username)
+	if err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_username", "username must be 3-32 characters of a-z, 0-9, _ or -")
 		return
 	}
@@ -194,7 +140,7 @@ func (s *Server) createAdminUser(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	tempPassword, err := newTempPassword()
+	tempPassword, err := account.NewTempPassword()
 	if err != nil {
 		log.Printf("httpapi: temp password: %v", err)
 		writeError(w, http.StatusInternalServerError, "internal_error", "internal error")
@@ -206,7 +152,7 @@ func (s *Server) createAdminUser(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "internal_error", "internal error")
 		return
 	}
-	id, err := newUserID()
+	id, err := account.NewUserID()
 	if err != nil {
 		log.Printf("httpapi: user id: %v", err)
 		writeError(w, http.StatusInternalServerError, "internal_error", "internal error")
@@ -277,7 +223,7 @@ func (s *Server) resetAdminPassword(w http.ResponseWriter, r *http.Request, id s
 		return
 	}
 
-	tempPassword, err := newTempPassword()
+	tempPassword, err := account.NewTempPassword()
 	if err != nil {
 		log.Printf("httpapi: temp password: %v", err)
 		writeError(w, http.StatusInternalServerError, "internal_error", "internal error")
@@ -290,18 +236,13 @@ func (s *Server) resetAdminPassword(w http.ResponseWriter, r *http.Request, id s
 		return
 	}
 
-	// Revoke the old sessions before changing the hash: if the delete fails
-	// nothing has changed yet, so the 500 is honest. Doing it the other way
-	// round would leave a reset account with live sessions.
-	if err := s.db.DeleteUserSessions(r.Context(), id); err != nil {
-		s.adminStoreError(w, "delete sessions", id, err)
+	// Password, sessions and audit commit together: a half-applied reset would
+	// either leave the user logged out with the old password or hand back a
+	// temporary password whose change was never recorded.
+	if err := s.db.ResetUserPassword(r.Context(), id, hash, actorFrom(r)); err != nil {
+		s.adminStoreError(w, "reset password", id, err)
 		return
 	}
-	if err := s.db.SetUserPassword(r.Context(), id, hash); err != nil {
-		s.adminStoreError(w, "set password", id, err)
-		return
-	}
-	s.recordAudit(r, actorFrom(r), store.AuditResetPassword, id)
 
 	// The temporary password is returned exactly once, in this response. It is
 	// never logged and never stored in clear.
@@ -309,6 +250,20 @@ func (s *Server) resetAdminPassword(w http.ResponseWriter, r *http.Request, id s
 }
 
 func (s *Server) setAdminDisabled(w http.ResponseWriter, r *http.Request, id string, disabled bool) {
+	// Read before writing: the current state decides both whether this is a
+	// no-op and whether there is anything to audit.
+	before, err := s.db.UserByID(r.Context(), id)
+	if err != nil {
+		s.adminStoreError(w, "read user", id, err)
+		return
+	}
+	if before.Disabled == disabled {
+		// Nothing changed: no session revocation and no audit row. Recording a
+		// disable that did not happen would make the trail lie.
+		writeJSONNoStore(w, http.StatusOK, newAdminUserItem(before))
+		return
+	}
+
 	if err := s.db.SetUserDisabledGuarded(r.Context(), id, disabled); err != nil {
 		if errors.Is(err, store.ErrLastAdmin) {
 			writeError(w, http.StatusConflict, "last_admin", "cannot disable the last enabled administrator")
@@ -325,18 +280,22 @@ func (s *Server) setAdminDisabled(w http.ResponseWriter, r *http.Request, id str
 		log.Printf("httpapi: delete sessions of disabled user %q: %v", id, err)
 	}
 
+	u, err := s.db.UserByID(r.Context(), id)
+	if err != nil {
+		s.adminStoreError(w, "read user", id, err)
+		return
+	}
+	item := newAdminUserItem(u)
+
+	// The response is assembled from the committed state; only now is the
+	// change real enough to audit. recordAudit is still best effort.
 	action := store.AuditEnableUser
 	if disabled {
 		action = store.AuditDisableUser
 	}
 	s.recordAudit(r, actorFrom(r), action, id)
 
-	u, err := s.db.UserByID(r.Context(), id)
-	if err != nil {
-		s.adminStoreError(w, "read user", id, err)
-		return
-	}
-	writeJSONNoStore(w, http.StatusOK, newAdminUserItem(u))
+	writeJSONNoStore(w, http.StatusOK, item)
 }
 
 // handleAudit serves GET /api/audit: the newest administrative actions, capped.
@@ -393,14 +352,38 @@ func (s *Server) adminStoreError(w http.ResponseWriter, op, id string, err error
 // decodeAdminJSON decodes a strict JSON request body. Unknown fields are an
 // error, so a client cannot half-apply a shape the server does not understand
 // (for example a role change this endpoint deliberately does not support).
+// An oversized body is 413 and a second JSON value after the first is 400:
+// silently ignoring the tail could let a request mean two different things to
+// two different readers.
 func decodeAdminJSON(w http.ResponseWriter, r *http.Request, dst any) bool {
 	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, adminMaxBody))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(dst); err != nil {
+		if writeAdminDecodeError(w, err) {
+			return false
+		}
 		writeError(w, http.StatusBadRequest, "invalid_request", "invalid JSON body")
 		return false
 	}
+	if err := dec.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
+		if writeAdminDecodeError(w, err) {
+			return false
+		}
+		writeError(w, http.StatusBadRequest, "invalid_request", "request body must be a single JSON object")
+		return false
+	}
 	return true
+}
+
+// writeAdminDecodeError maps a body-limit overrun to 413 and reports whether it
+// handled err. Every other decode error keeps the caller's 400 envelope.
+func writeAdminDecodeError(w http.ResponseWriter, err error) bool {
+	var tooLarge *http.MaxBytesError
+	if errors.As(err, &tooLarge) {
+		writeError(w, http.StatusRequestEntityTooLarge, "payload_too_large", "request body too large")
+		return true
+	}
+	return false
 }
 
 // actorFrom returns the authenticated user's id. RequireAdmin guarantees one.
