@@ -414,10 +414,38 @@ func (s *Server) handleRestore(w http.ResponseWriter, r *http.Request) {
 		// A render that raced a delete can leave the live directory behind with
 		// only index.html in it. note.md is the truth, so a directory without it
 		// is an orphan: keeping it would make this restore a permanent 409 that
-		// no refresh can fix. Remove it and fall back to the trashed copy.
+		// no refresh can fix. Remove the artifact and fall back to the trashed
+		// copy — but only when the directory holds nothing else. A directory with
+		// assets/ and no note.md (a manual rm, a half-finished copy) is
+		// inconsistent in a way only a human can resolve: deleting it would
+		// destroy the only copy of those images, so refuse and say so.
 		if _, err := os.Stat(filepath.Join(liveDir, noteFileName)); errors.Is(err, fs.ErrNotExist) {
-			slog.Warn("removing orphan note directory without note.md", "note", id)
-			if err := os.RemoveAll(liveDir); err != nil {
+			entries, err := os.ReadDir(liveDir)
+			if err != nil {
+				slog.Error("read orphan note directory", "note", id, "error", err)
+				writeError(w, http.StatusInternalServerError, "internal_error", "internal error")
+				return
+			}
+			removable := true
+			for _, entry := range entries {
+				if entry.Name() != artifactFileName {
+					removable = false
+					break
+				}
+			}
+			if !removable {
+				slog.Warn("restore refused: live directory has files but no note.md", "note", id)
+				writeError(w, http.StatusConflict, "restore_conflict",
+					"note directory exists without note.md; move it aside before restoring")
+				return
+			}
+			slog.Warn("removing orphan render artifact without note.md", "note", id)
+			if err := os.Remove(filepath.Join(liveDir, artifactFileName)); err != nil && !errors.Is(err, fs.ErrNotExist) {
+				slog.Error("remove orphan artifact", "note", id, "error", err)
+				writeError(w, http.StatusInternalServerError, "internal_error", "internal error")
+				return
+			}
+			if err := os.Remove(liveDir); err != nil && !errors.Is(err, fs.ErrNotExist) {
 				slog.Error("remove orphan note directory", "note", id, "error", err)
 				writeError(w, http.StatusInternalServerError, "internal_error", "internal error")
 				return

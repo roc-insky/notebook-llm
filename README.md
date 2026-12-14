@@ -19,7 +19,7 @@ go build -o notebook ./cmd/notebook
 
 浏览器打开 <http://127.0.0.1:8087>，用上面的账号登录，第一件事去「账号」页改密码。
 
-Mermaid 渲染需要一个 `chrome-headless-shell` 可执行文件，用 `-chromium PATH` 指定。找不到时服务照常启动，不含 Mermaid 的笔记照常渲染；含 Mermaid 的页会**整页渲染失败**（旧成品保留），编辑器里显示「图表失败」并给出「重试生成」。
+Mermaid 渲染需要一个 `chrome-headless-shell` 可执行文件，用 `-chromium PATH` 指定。找不到时服务照常启动：不含 Mermaid 的笔记照常渲染；含图的页面里图会退化成占位，正文照常出页。渲染器本身起不来（路径错、启动失败）时整页渲染失败、旧成品保留，编辑器显示「图表失败」并给出「重试生成」。
 
 ## 数据目录
 

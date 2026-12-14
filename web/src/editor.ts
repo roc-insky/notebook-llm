@@ -185,6 +185,12 @@ function start(root: HTMLElement) {
         credentials: "same-origin",
         headers: { "X-Requested-With": "fetch" },
       });
+      if (res.status === 401) {
+        // The session expired while the tab sat open; the click is a write, so
+        // send the user through login rather than leaving the button dead.
+        location.href = "/login?next=" + encodeURIComponent(location.pathname + location.search);
+        return;
+      }
       if (res.ok) {
         if (badge) badge.title = "";
         setBadge("queued");

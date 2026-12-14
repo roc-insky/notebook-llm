@@ -586,3 +586,37 @@ func TestTrashListIsOwnerScoped(t *testing.T) {
 		t.Fatalf("POST trash = %d, want 405", rec.Code)
 	}
 }
+
+// TestRestoreRefusesLiveDirWithAssetsButNoNote is the review's Important: the
+// orphan cleanup must not os.RemoveAll a live directory that still holds
+// something irreplaceable. A note.md lost to a manual rm or a half-finished
+// copy leaves assets/ behind, and those images have no copy in the trash, so
+// restore must refuse (409) rather than delete the only copy.
+func TestRestoreRefusesLiveDirWithAssetsButNoNote(t *testing.T) {
+	e := newTestServer(t)
+	alice := e.newUser("alice", "pw", "")
+	n := e.createNote(alice, "assets survive", "body")
+	if rec := serveAs(e, alice, http.MethodDelete, "/api/notes/"+n.ID); rec.Code != http.StatusNoContent {
+		t.Fatalf("delete = %d %s", rec.Code, rec.Body.String())
+	}
+	live := noteDirOf(e, alice, n.ID)
+	if err := os.MkdirAll(filepath.Join(live, "assets"), 0o700); err != nil {
+		t.Fatalf("recreate live assets dir: %v", err)
+	}
+	photo := filepath.Join(live, "assets", "photo.png")
+	if err := os.WriteFile(photo, []byte("not really a png"), 0o600); err != nil {
+		t.Fatalf("write live asset: %v", err)
+	}
+
+	rec := serveAs(e, alice, http.MethodPost, "/api/notes/"+n.ID+"/restore")
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("restore over assets-only live dir = %d %s, want 409", rec.Code, rec.Body.String())
+	}
+	if _, err := os.Stat(photo); err != nil {
+		t.Fatalf("restore deleted the only copy of an asset: %v", err)
+	}
+	// The trashed copy is untouched too, so nothing was lost either way.
+	if _, err := os.Stat(filepath.Join(trashDirOf(e, alice, n.ID), noteFileName)); err != nil {
+		t.Fatalf("trash copy disappeared: %v", err)
+	}
+}

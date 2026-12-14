@@ -64,7 +64,7 @@ func (s *Server) handleRenderStatus(w http.ResponseWriter, r *http.Request, u au
 		// indexNote is best-effort, so this is a known, repairable state, not a
 		// server error. Report "queued" — reindex or the next save restores the
 		// row and the worker builds the artifact.
-		state = store.RenderState{}
+		state = store.RenderState{RenderedRevision: -1}
 	case err != nil:
 		slog.Error("read render state", "note", doc.Front.ID, "error", err)
 		writeError(w, http.StatusInternalServerError, "internal_error", "internal error")

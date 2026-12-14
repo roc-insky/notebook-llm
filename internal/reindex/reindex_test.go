@@ -274,8 +274,9 @@ func renderStatus(t *testing.T, db *store.DB, id string) string {
 
 // TestRunQueuesRenderWhenBodyChangesWithoutRevisionBump is review item 3: an
 // edit that changes body_text but leaves the front-matter revision alone must
-// still invalidate the artifact. QueueStaleRenders only compares
-// rendered_revision with revision, so without this the page stays stale forever.
+// still invalidate the artifact. QueueStaleRenders compares rendered_revision
+// with revision (and also picks up failed rows), so without this the page stays
+// stale forever.
 func TestRunQueuesRenderWhenBodyChangesWithoutRevisionBump(t *testing.T) {
 	ctx := context.Background()
 	dir := t.TempDir()

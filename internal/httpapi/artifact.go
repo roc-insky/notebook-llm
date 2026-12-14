@@ -28,6 +28,7 @@ import (
 
 	"notebook/internal/auth"
 	"notebook/internal/note"
+	"notebook/internal/store"
 	"notebook/internal/render"
 )
 
@@ -151,9 +152,18 @@ func (s *Server) serveArtifactPage(w http.ResponseWriter, r *http.Request, doc n
 	// refresh would promise one forever. Say so instead, once: the reader (and
 	// the owner in the editor) can retry from there.
 	if s.db != nil {
-		if state, err := s.db.RenderStateByID(r.Context(), doc.Front.ID); err == nil && state.Status == "failed" {
+		state, err := s.db.RenderStateByID(r.Context(), doc.Front.ID)
+		switch {
+		case err == nil && state.Status == "failed":
 			http.ServeContent(w, r, artifactFileName, time.Time{},
 				bytes.NewReader(render.Failed(doc.Front.Title, state.RenderError)))
+			return
+		case err != nil && !errors.Is(err, store.ErrNotFound):
+			// The index is broken, but the note exists and its artifact does not.
+			// Say so instead of serving the "生成中" page, which would hide the
+			// failure and keep promising a page every three seconds.
+			slog.Error("read render state for artifact", "note", doc.Front.ID, "error", err)
+			writeError(w, http.StatusInternalServerError, "internal_error", "internal error")
 			return
 		}
 	}

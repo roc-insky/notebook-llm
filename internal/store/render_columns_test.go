@@ -226,3 +226,84 @@ func TestUpsertNoteRequeuesFailedRenderOnNewRevision(t *testing.T) {
 		t.Fatalf("render_status = %q, want rendering untouched by a same-revision upsert", status)
 	}
 }
+
+// TestQueueStaleRendersRequeuesFailedRows is the CLI repair path behind C1:
+// while the service holds the data directory lock, the only way to rescue a
+// note whose render failed (bad chromium path, a crash mid-render) is
+// `notebook render -stale`, and that has to notice failed rows even when the
+// artifact is at the current revision. Without this the row stays failed
+// forever and the reader keeps seeing the fix-it page.
+func TestQueueStaleRendersRequeuesFailedRows(t *testing.T) {
+	db := openTestDB(t)
+	ctx := context.Background()
+	now := time.Date(2026, 12, 14, 10, 0, 0, 0, time.UTC)
+
+	if err := db.UpsertNote(ctx, store.Note{
+		ID: syncTestNoteID, UserID: "u1", Title: "t", CreatedAt: now, UpdatedAt: now, Revision: 2,
+	}); err != nil {
+		t.Fatalf("UpsertNote: %v", err)
+	}
+	if _, err := db.Exec(ctx,
+		"UPDATE notes SET render_status = 'failed', render_error = 'boom', "+
+			"render_started_at = ?, rendered_revision = 2 WHERE id = ?",
+		now.Format(time.RFC3339), syncTestNoteID); err != nil {
+		t.Fatalf("mark failed: %v", err)
+	}
+
+	n, err := db.QueueStaleRenders(ctx)
+	if err != nil {
+		t.Fatalf("QueueStaleRenders: %v", err)
+	}
+	if n != 1 {
+		t.Fatalf("queued %d rows, want 1 (a failed row at the current revision)", n)
+	}
+	var status string
+	var errText, started sql.NullString
+	var rendered sql.NullInt64
+	if err := db.QueryRowContext(ctx,
+		"SELECT render_status, render_error, render_started_at, rendered_revision FROM notes WHERE id = ?",
+		syncTestNoteID).Scan(&status, &errText, &started, &rendered); err != nil {
+		t.Fatalf("read row: %v", err)
+	}
+	if status != "queued" {
+		t.Fatalf("render_status = %q, want queued", status)
+	}
+	if errText.Valid || started.Valid {
+		t.Fatalf("error/started = %v/%v, want both cleared", errText, started)
+	}
+	if !rendered.Valid || rendered.Int64 != 2 {
+		t.Fatalf("rendered_revision = %+v, want the last good artifact kept at 2", rendered)
+	}
+}
+
+// TestUpsertNoteSameRevisionKeepsReady pins the other half of the CASE: a
+// reindex replaying an unchanged file must not push a ready note back into the
+// queue, or every reindex would re-render the whole library.
+func TestUpsertNoteSameRevisionKeepsReady(t *testing.T) {
+	db := openTestDB(t)
+	ctx := context.Background()
+	now := time.Date(2026, 12, 14, 10, 0, 0, 0, time.UTC)
+
+	if err := db.UpsertNote(ctx, store.Note{
+		ID: syncTestNoteID, UserID: "u1", Title: "t", CreatedAt: now, UpdatedAt: now, Revision: 2,
+	}); err != nil {
+		t.Fatalf("UpsertNote: %v", err)
+	}
+	if _, err := db.Exec(ctx,
+		"UPDATE notes SET render_status = 'ready', rendered_revision = 2 WHERE id = ?", syncTestNoteID); err != nil {
+		t.Fatalf("mark ready: %v", err)
+	}
+	if err := db.UpsertNote(ctx, store.Note{
+		ID: syncTestNoteID, UserID: "u1", Title: "t", CreatedAt: now, UpdatedAt: now, Revision: 2,
+	}); err != nil {
+		t.Fatalf("UpsertNote same revision: %v", err)
+	}
+	var status string
+	if err := db.QueryRowContext(ctx,
+		"SELECT render_status FROM notes WHERE id = ?", syncTestNoteID).Scan(&status); err != nil {
+		t.Fatalf("read row: %v", err)
+	}
+	if status != "ready" {
+		t.Fatalf("render_status = %q, want ready untouched by a same-revision upsert", status)
+	}
+}
