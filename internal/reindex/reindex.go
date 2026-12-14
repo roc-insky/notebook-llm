@@ -20,7 +20,10 @@ import (
 // Stats is the outcome of one pass. Inserted and Updated split the writes by
 // whether the row existed; Deleted counts rows whose directory is gone;
 // SkippedInvalid counts note.md files whose front matter cannot be trusted;
-// Trashed counts the notes indexed from the trash tree.
+// Trashed counts the notes indexed from the trash tree; Misplaced counts live
+// directories whose note.md claims deletedAt (a deleted note belongs under
+// data/trash), which are reported and skipped instead of being indexed as
+// deleted from the live tree.
 type Stats struct {
 	Scanned        int
 	Inserted       int
@@ -28,6 +31,7 @@ type Stats struct {
 	Deleted        int
 	SkippedInvalid int
 	Trashed        int
+	Misplaced      int
 }
 
 // Options controls a pass. DryRun performs the scan and the comparison but
@@ -44,18 +48,27 @@ func Run(ctx context.Context, dataDir string, db *store.DB) (Stats, error) {
 
 // RunWithOptions is Run with explicit options. Two runs in a row are
 // idempotent: the second sees identical rows and reports no writes.
+//
+// A dry run may pass a nil database: the tree is scanned and every note is
+// reported as would-be inserted, which is the truth for a data directory that
+// has no index yet. Pass a read-only handle when one exists so the dry run can
+// report the real insert/update/delete split.
 func RunWithOptions(ctx context.Context, dataDir string, db *store.DB, opt Options) (Stats, error) {
 	var st Stats
-	if db == nil {
+	if db == nil && !opt.DryRun {
 		return st, errors.New("reindex: nil database")
 	}
 	if dataDir == "" {
 		return st, errors.New("reindex: empty data directory")
 	}
 
-	existing, err := db.AllNotes(ctx)
-	if err != nil {
-		return st, err
+	var existing []store.IndexRow
+	if db != nil {
+		var err error
+		existing, err = db.AllNotes(ctx)
+		if err != nil {
+			return st, err
+		}
 	}
 	byID := make(map[string]store.IndexRow, len(existing))
 	for _, row := range existing {
@@ -167,6 +180,15 @@ func scanRoot(ctx context.Context, db *store.DB, st *Stats, root string, trash b
 				// deleted note; guessing either way would corrupt the index.
 				seen[id] = true
 				st.SkippedInvalid++
+				continue
+			}
+			if !trash && doc.Front.DeletedAt != nil {
+				// The mirror image: a deleted note lives under data/trash. Indexing
+				// this file as deleted would make the live tree the owner of a
+				// deleted note, so report the inconsistency and keep the row as it
+				// is; only a human (or the HTTP delete path) moves directories.
+				seen[id] = true
+				st.Misplaced++
 				continue
 			}
 			if trash {

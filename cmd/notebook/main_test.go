@@ -15,6 +15,7 @@ import (
 
 	"notebook/internal/auth"
 	"notebook/internal/config"
+	"notebook/internal/datalock"
 	"notebook/internal/httpapi"
 	"notebook/internal/note"
 	"notebook/internal/store"
@@ -52,7 +53,7 @@ func TestUserAddGeneratedPasswordLogsIn(t *testing.T) {
 		t.Fatal("printed password does not verify against the stored hash")
 	}
 
-	ts := httptest.NewServer(httpapi.New(config.Config{DataDir: dir}, httpapi.Deps{DB: db}))
+	ts := httptest.NewServer(httpapi.New(config.Config{DataDir: dir}, httpapi.Deps{DB: db.DB}))
 	defer ts.Close()
 	jar, err := cookiejar.New(nil)
 	if err != nil {
@@ -122,8 +123,16 @@ func TestUserAddExplicitPasswordIsNotPrinted(t *testing.T) {
 	if !auth.VerifyPassword(u.Hash, "hunter2-long") {
 		t.Fatal("explicit password does not verify")
 	}
+	// Release the data-directory lock before invoking the CLI again: even in one
+	// process a second open of the same directory is a separate lock holder.
+	if err := db.Close(); err != nil {
+		t.Fatalf("close store: %v", err)
+	}
 	if code := run([]string{"user", "add", "-data", dir, "-username", "bob"}, &stdout, &stderr); code != 1 {
 		t.Fatalf("duplicate user add exit = %d, want 1", code)
+	}
+	if !strings.Contains(stderr.String(), "already exists") {
+		t.Fatalf("duplicate user add stderr = %q", stderr.String())
 	}
 }
 
@@ -176,13 +185,16 @@ func TestReindexCommandBuildsIndex(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open store: %v", err)
 	}
-	defer db.Close()
 	row, err := db.NoteByID(context.Background(), doc.Front.ID)
 	if err != nil {
 		t.Fatalf("NoteByID: %v", err)
 	}
 	if strings.Contains(row.BodyText, "**") {
 		t.Fatalf("body_text = %q, want plain text", row.BodyText)
+	}
+	// The CLI takes the data-directory lock, so release ours before the rerun.
+	if err := db.Close(); err != nil {
+		t.Fatalf("close store: %v", err)
 	}
 
 	stdout.Reset()
@@ -283,5 +295,204 @@ func writeNoteFile(t *testing.T, dataDir, userID string, doc note.Doc) {
 	}
 	if _, err := note.WriteAtomic(filepath.Join(dir, "note.md"), doc); err != nil {
 		t.Fatalf("write note: %v", err)
+	}
+}
+
+// TestSecondProcessLockIsRefused is review item 2 at the CLI level: while a
+// serve process holds the data directory, every verb that opens the store must
+// fail fast with a clear message and leave the database untouched instead of
+// stealing the in-flight render or the store.
+func TestSecondProcessLockIsRefused(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Now().UTC()
+	doc := note.Doc{Front: note.Front{
+		ID: note.NewID(), Title: "锁定", Owner: "u-test", Revision: 1,
+		CreatedAt: now, UpdatedAt: now,
+	}, Body: "正文\n"}
+	writeNoteFile(t, dir, "u-test", doc)
+
+	var stdout, stderr bytes.Buffer
+	if code := run([]string{"reindex", "-data", dir}, &stdout, &stderr); code != 0 {
+		t.Fatalf("reindex exit %d: %s", code, stderr.String())
+	}
+
+	// Stand in for the running server: take the exclusive data-directory lock.
+	held, err := datalock.Acquire(dir)
+	if err != nil {
+		t.Fatalf("hold lock: %v", err)
+	}
+	defer held.Close()
+
+	// An in-flight render is exactly the state a second process used to steal
+	// by resetting it on startup.
+	raw, err := store.Open(filepath.Join(dir, "notebook.db"))
+	if err != nil {
+		t.Fatalf("raw open: %v", err)
+	}
+	if _, err := raw.Exec(context.Background(),
+		"UPDATE notes SET render_status = 'rendering', rendered_revision = NULL WHERE id = ?",
+		doc.Front.ID); err != nil {
+		t.Fatalf("mark rendering: %v", err)
+	}
+	if err := raw.Close(); err != nil {
+		t.Fatalf("raw close: %v", err)
+	}
+
+	for _, args := range [][]string{
+		{"reindex", "-data", dir},
+		{"render", "-data", dir, "-stale"},
+		{"user", "list", "-data", dir},
+		{"backup", "-data", dir},
+		{"purge", "-data", dir},
+	} {
+		stdout.Reset()
+		stderr.Reset()
+		if code := run(args, &stdout, &stderr); code != 1 {
+			t.Fatalf("%v exit = %d, want 1 (stderr %q)", args, code, stderr.String())
+		}
+		if !strings.Contains(stderr.String(), "another notebook process holds") {
+			t.Fatalf("%v stderr = %q, want the data-directory lock message", args, stderr.String())
+		}
+		if stdout.Len() != 0 {
+			t.Fatalf("%v wrote to stdout while refused: %q", args, stdout.String())
+		}
+	}
+	if _, err := os.Stat(filepath.Join(dir, "backups")); !os.IsNotExist(err) {
+		t.Fatalf("backup ran on a locked data directory (stat error %v)", err)
+	}
+
+	// The refused verbs did not reset the interrupted render.
+	raw, err = store.Open(filepath.Join(dir, "notebook.db"))
+	if err != nil {
+		t.Fatalf("raw reopen: %v", err)
+	}
+	defer raw.Close()
+	var status string
+	if err := raw.QueryRow("SELECT render_status FROM notes WHERE id = ?", doc.Front.ID).Scan(&status); err != nil {
+		t.Fatalf("read render_status: %v", err)
+	}
+	if status != "rendering" {
+		t.Fatalf("render_status = %q, want the in-flight rendering row untouched", status)
+	}
+
+	// Once the holder exits the same verb works again.
+	if err := held.Close(); err != nil {
+		t.Fatalf("release lock: %v", err)
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"reindex", "-data", dir}, &stdout, &stderr); code != 0 {
+		t.Fatalf("reindex after release exit %d: %s", code, stderr.String())
+	}
+}
+
+// TestReindexDryRunCreatesNothing is review item 5: a dry run must be read-only,
+// including on a data directory that has no store yet.
+func TestReindexDryRunCreatesNothing(t *testing.T) {
+	dir := t.TempDir()
+	var stdout, stderr bytes.Buffer
+	if code := run([]string{"reindex", "-data", dir, "-dry-run"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("dry-run exit %d: %s", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "dry-run ") {
+		t.Fatalf("stdout = %q, want the dry-run prefix", stdout.String())
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("read dir: %v", err)
+	}
+	if len(entries) != 0 {
+		var names []string
+		for _, e := range entries {
+			names = append(names, e.Name())
+		}
+		t.Fatalf("dry run created %v, want an untouched directory", names)
+	}
+
+	// A note tree without a store is still scanned, without creating one.
+	now := time.Now().UTC()
+	doc := note.Doc{Front: note.Front{
+		ID: note.NewID(), Title: "试运行", Owner: "u-test", Revision: 1,
+		CreatedAt: now, UpdatedAt: now,
+	}, Body: "正文\n"}
+	writeNoteFile(t, dir, "u-test", doc)
+	stdout.Reset()
+	if code := run([]string{"reindex", "-data", dir, "-dry-run"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("dry-run over a tree exit %d: %s", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "inserted=1") {
+		t.Fatalf("stdout = %q, want the tree scan to count the note", stdout.String())
+	}
+	if _, err := os.Stat(filepath.Join(dir, "notebook.db")); !os.IsNotExist(err) {
+		t.Fatalf("dry run created notebook.db (stat error %v)", err)
+	}
+}
+
+// TestRestoreAcceptsForceBeforeAndAfterSnapshot is review item 6: Go's flag
+// package stops at the first positional, so 'restore <snapshot> -force' used to
+// silently ignore -force. Both orders must work and agree with the help text.
+func TestRestoreAcceptsForceBeforeAndAfterSnapshot(t *testing.T) {
+	src := t.TempDir()
+	now := time.Now().UTC()
+	doc := note.Doc{Front: note.Front{
+		ID: note.NewID(), Title: "恢复", Owner: "u-test", Revision: 1,
+		CreatedAt: now, UpdatedAt: now,
+	}, Body: "正文\n"}
+	writeNoteFile(t, src, "u-test", doc)
+
+	var stdout, stderr bytes.Buffer
+	if code := run([]string{"reindex", "-data", src}, &stdout, &stderr); code != 0 {
+		t.Fatalf("reindex exit %d: %s", code, stderr.String())
+	}
+	stdout.Reset()
+	if code := run([]string{"backup", "-data", src}, &stdout, &stderr); code != 0 {
+		t.Fatalf("backup exit %d: %s", code, stderr.String())
+	}
+	snap := strings.Fields(stdout.String())[0]
+
+	orders := []struct {
+		name string
+		args func(target string) []string
+	}{
+		{"flags-first", func(target string) []string {
+			return []string{"restore", "-force", "-data", target, snap}
+		}},
+		{"flags-after-snapshot", func(target string) []string {
+			return []string{"restore", "-data", target, snap, "-force"}
+		}},
+	}
+	for _, o := range orders {
+		t.Run(o.name, func(t *testing.T) {
+			target := t.TempDir()
+			if err := os.WriteFile(filepath.Join(target, "keep.txt"), []byte("keep"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			stdout.Reset()
+			stderr.Reset()
+			if code := run([]string{"restore", "-data", target, snap}, &stdout, &stderr); code != 1 {
+				t.Fatalf("restore without -force exit = %d, want 1 (stderr %q)", code, stderr.String())
+			}
+			if !strings.Contains(stderr.String(), "not empty") {
+				t.Fatalf("stderr = %q, want the not-empty refusal", stderr.String())
+			}
+			if strings.HasPrefix(stderr.String(), "notebook: restore: restore:") {
+				t.Fatalf("doubled restore prefix: %q", stderr.String())
+			}
+
+			stdout.Reset()
+			stderr.Reset()
+			if code := run(o.args(target), &stdout, &stderr); code != 0 {
+				t.Fatalf("restore with -force exit = %d: %s", code, stderr.String())
+			}
+			if _, err := os.Stat(filepath.Join(target, "notebook.db")); err != nil {
+				t.Fatalf("restored db: %v", err)
+			}
+			if _, err := os.Stat(filepath.Join(target, "keep.txt")); !os.IsNotExist(err) {
+				t.Fatalf("-force left the old content in place (stat error %v)", err)
+			}
+			if !strings.Contains(stdout.String(), "restored ") {
+				t.Fatalf("stdout = %q, want the restored line", stdout.String())
+			}
+		})
 	}
 }

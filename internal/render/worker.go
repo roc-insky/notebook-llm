@@ -131,19 +131,42 @@ func (w *Worker) Retry(noteID string) error {
 // Run renders until ctx is canceled. It first requeues rows left in rendering
 // by a previous process, then loops: claim one job, render it, repeat. On an
 // empty queue it waits for a wakeup, the poll interval, or cancellation.
-func (w *Worker) Run(ctx context.Context) {
+func (w *Worker) Run(ctx context.Context) { w.RunReady(ctx, nil) }
+
+// RunReady is Run and additionally closes ready once the startup reset has
+// run: at that point the worker owns the queue and no row is still marked
+// "rendering" by a previous process. Serve waits for that signal before
+// ListenAndServe so the first request can never see a row that is about to be
+// requeued underneath it.
+//
+// ready is closed exactly once and always before the loop starts, including on
+// the no-database path and on cancellation during the reset; a nil channel is
+// the plain Run behaviour.
+func (w *Worker) RunReady(ctx context.Context, ready chan<- struct{}) {
+	signalReady := func() {
+		if ready != nil {
+			close(ready)
+			ready = nil
+		}
+	}
 	if w.db == nil {
 		slog.Error("render worker: no database")
+		signalReady()
 		return
 	}
 	if n, err := w.db.ResetRendering(ctx); err != nil {
 		if ctx.Err() != nil {
+			signalReady()
 			return
 		}
+		// Listening without a clean reset is better than never listening; the
+		// failed rows stay queued and the next claim pass will not pick them
+		// up until a restart or an explicit render request, which is logged.
 		slog.Error("render worker: reset rendering", "error", err)
 	} else if n > 0 {
 		slog.Info("render worker: requeued interrupted renders", "notes", n)
 	}
+	signalReady()
 
 	for {
 		if ctx.Err() != nil {

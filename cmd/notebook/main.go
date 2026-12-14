@@ -26,6 +26,7 @@ import (
 	"notebook/internal/auth"
 	"notebook/internal/backup"
 	"notebook/internal/config"
+	"notebook/internal/datalock"
 	"notebook/internal/httpapi"
 	"notebook/internal/reindex"
 	"notebook/internal/render"
@@ -81,11 +82,13 @@ Usage:
   notebook user disable|enable -username NAME [-data DIR]
   notebook reindex [-dry-run] [-data DIR]
   notebook backup [-now] [-offsite DIR] [-data DIR]
-  notebook restore <snapshot> [-from PATH] [-force] [-data DIR]
+  notebook restore <snapshot> [-force] [-from PATH] [-data DIR]
+                      flags may come before or after <snapshot>
   notebook purge [-older-than DAYS] [-data DIR]
   notebook render -stale|-all [-data DIR]
 
 Run 'notebook help' for this table. -data defaults to ./data.
+Only one notebook process may use a data directory at a time.
 `)
 }
 
@@ -103,10 +106,14 @@ func serve(args []string, stdout, stderr io.Writer) int {
 	if cfg.ChromiumPath == "" {
 		cfg.ChromiumPath = defaultChromium()
 	}
-	if err := os.MkdirAll(cfg.DataDir, 0o755); err != nil {
-		fmt.Fprintf(stderr, "notebook: data dir: %v\n", err)
-		return 1
+	// Hold the data-directory lock for the whole process: a second serve would
+	// otherwise share the store, and its startup render reset would steal the
+	// first one's in-flight render.
+	lock, err := datalock.Acquire(cfg.DataDir)
+	if err != nil {
+		return failf(stderr, "%v", err)
 	}
+	defer lock.Close()
 	db, err := store.Open(filepath.Join(cfg.DataDir, "notebook.db"))
 	if err != nil {
 		fmt.Fprintf(stderr, "notebook: open database: %v\n", err)
@@ -123,10 +130,24 @@ func serve(args []string, stdout, stderr io.Writer) int {
 
 	worker := render.NewWorker(db, render.NewChromedpRenderer(cfg.ChromiumPath), cfg.DataDir)
 	workerDone := make(chan struct{})
+	workerReady := make(chan struct{})
 	go func() {
 		defer close(workerDone)
-		worker.Run(ctx)
+		worker.RunReady(ctx, workerReady)
 	}()
+	// Start listening only after the worker has requeued the renders a previous
+	// process left in 'rendering', so no request can observe a row the reset is
+	// about to overwrite.
+	select {
+	case <-workerReady:
+	case <-ctx.Done():
+		waitWorker(workerDone)
+		if err := db.Close(); err != nil {
+			fmt.Fprintf(stderr, "notebook: close database: %v\n", err)
+			return 1
+		}
+		return 0
+	}
 
 	srv := &http.Server{
 		Addr:              cfg.Addr,
@@ -194,24 +215,49 @@ func defaultChromium() string {
 	return ""
 }
 
-// openStore opens and migrates the store under dataDir, creating the directory
-// if needed. Callers own the handle.
-func openStore(dataDir string) (*store.DB, error) {
+// storeHandle is an open index together with the data-directory lock held for
+// the command's lifetime. Every verb that opens the store goes through
+// openStore, so a second notebook process fails fast instead of sharing the
+// database, stealing an in-flight render, or writing through a restore.
+type storeHandle struct {
+	*store.DB
+	lock *datalock.Lock
+}
+
+// Close releases the database and then the lock. The order matters: the lock
+// must outlive the last store write.
+func (h *storeHandle) Close() error {
+	if h == nil {
+		return nil
+	}
+	err := h.DB.Close()
+	if lockErr := h.lock.Close(); err == nil {
+		err = lockErr
+	}
+	return err
+}
+
+// openStore locks and opens the store under dataDir, creating the directory and
+// its database if needed. Callers own the handle and must Close it.
+func openStore(dataDir string) (*storeHandle, error) {
 	if strings.TrimSpace(dataDir) == "" {
 		return nil, errors.New("empty data directory")
 	}
-	if err := os.MkdirAll(dataDir, 0o755); err != nil {
+	lock, err := datalock.Acquire(dataDir)
+	if err != nil {
 		return nil, err
 	}
 	db, err := store.Open(filepath.Join(dataDir, "notebook.db"))
 	if err != nil {
+		_ = lock.Close()
 		return nil, err
 	}
 	if err := db.Migrate(); err != nil {
 		_ = db.Close()
+		_ = lock.Close()
 		return nil, err
 	}
-	return db, nil
+	return &storeHandle{DB: db, lock: lock}, nil
 }
 
 func dataFlag(fs *flag.FlagSet) *string {
@@ -293,7 +339,7 @@ func userAdd(args []string, stdout, stderr io.Writer) int {
 		}
 		return failf(stderr, "create user: %v", err)
 	}
-	auditWarn(stderr, db, store.AuditCreateUser, id)
+	auditWarn(stderr, db.DB, store.AuditCreateUser, id)
 
 	if generated {
 		// stdout carries exactly the password so a script can capture it.
@@ -371,7 +417,7 @@ func userResetPassword(args []string, stdout, stderr io.Writer) int {
 	if err := db.DeleteUserSessions(ctx, u.ID); err != nil {
 		return failf(stderr, "delete sessions: %v", err)
 	}
-	auditWarn(stderr, db, store.AuditResetPassword, u.ID)
+	auditWarn(stderr, db.DB, store.AuditResetPassword, u.ID)
 	fmt.Fprintln(stdout, pw)
 	fmt.Fprintf(stderr, "notebook: reset password for %s\n", name)
 	return 0
@@ -413,9 +459,9 @@ func userSetDisabled(disable bool, args []string, stdout, stderr io.Writer) int 
 		return failf(stderr, "%s user: %v", verb, err)
 	}
 	if disable {
-		auditWarn(stderr, db, store.AuditDisableUser, u.ID)
+		auditWarn(stderr, db.DB, store.AuditDisableUser, u.ID)
 	} else {
-		auditWarn(stderr, db, store.AuditEnableUser, u.ID)
+		auditWarn(stderr, db.DB, store.AuditEnableUser, u.ID)
 	}
 	fmt.Fprintf(stdout, "%s %s\n", verb, name)
 	return 0
@@ -437,12 +483,33 @@ func reindexCmd(args []string, stdout, stderr io.Writer) int {
 	if err := fs.Parse(args); err != nil {
 		return parseExit(err)
 	}
-	db, err := openStore(*data)
-	if err != nil {
-		return failf(stderr, "open store: %v", err)
+	ctx := context.Background()
+	var db *store.DB
+	if *dryRun {
+		// A dry run must not create anything: no data directory, no database, no
+		// lock file. When an index already exists it is opened read-only so the
+		// report can show the real update/delete split; without one, the tree is
+		// scanned alone and every note counts as an insert.
+		dbPath := filepath.Join(*data, "notebook.db")
+		if _, statErr := os.Stat(dbPath); statErr == nil {
+			readOnly, err := store.OpenReadOnly(dbPath)
+			if err != nil {
+				return failf(stderr, "open store read-only: %v", err)
+			}
+			defer readOnly.Close()
+			db = readOnly
+		} else if !errors.Is(statErr, os.ErrNotExist) {
+			return failf(stderr, "stat store: %v", statErr)
+		}
+	} else {
+		h, err := openStore(*data)
+		if err != nil {
+			return failf(stderr, "open store: %v", err)
+		}
+		defer h.Close()
+		db = h.DB
 	}
-	defer db.Close()
-	st, err := reindex.RunWithOptions(context.Background(), *data, db, reindex.Options{DryRun: *dryRun})
+	st, err := reindex.RunWithOptions(ctx, *data, db, reindex.Options{DryRun: *dryRun})
 	if err != nil {
 		return failf(stderr, "reindex: %v", err)
 	}
@@ -450,8 +517,8 @@ func reindexCmd(args []string, stdout, stderr io.Writer) int {
 	if *dryRun {
 		prefix = "dry-run "
 	}
-	fmt.Fprintf(stdout, "%sscanned=%d inserted=%d updated=%d deleted=%d skipped=%d trashed=%d\n",
-		prefix, st.Scanned, st.Inserted, st.Updated, st.Deleted, st.SkippedInvalid, st.Trashed)
+	fmt.Fprintf(stdout, "%sscanned=%d inserted=%d updated=%d deleted=%d skipped=%d trashed=%d misplaced=%d\n",
+		prefix, st.Scanned, st.Inserted, st.Updated, st.Deleted, st.SkippedInvalid, st.Trashed, st.Misplaced)
 	return 0
 }
 
@@ -465,10 +532,17 @@ func backupCmd(args []string, stdout, stderr io.Writer) int {
 		return parseExit(err)
 	}
 	_ = now // an immediate snapshot is the only mode v1 has
+	// VACUUM INTO reads the live database; holding the lock keeps a serve from
+	// writing into the file at the same time.
+	lock, err := datalock.Acquire(*data)
+	if err != nil {
+		return failf(stderr, "%v", err)
+	}
+	defer lock.Close()
 	cfg := config.Config{DataDir: *data}
 	snap, err := backup.Create(context.Background(), cfg)
 	if err != nil {
-		return failf(stderr, "backup: %v", err)
+		return failf(stderr, "%v", err)
 	}
 	fmt.Fprintf(stdout, "%s notes=%d trashed=%d\n", snap.Path, snap.Manifest.Counts.Notes, snap.Manifest.Counts.Trashed)
 	if *offsite != "" {
@@ -487,20 +561,26 @@ func restoreCmd(args []string, stdout, stderr io.Writer) int {
 	data := dataFlag(fs)
 	from := fs.String("from", "", "snapshot directory to restore")
 	force := fs.Bool("force", false, "replace a non-empty data directory")
-	if err := fs.Parse(args); err != nil {
+	// The flag package stops at the first positional, which would leave
+	// "restore <snapshot> -force" with -force unparsed and the restore refused.
+	// Peel positionals out first so the flags work on either side.
+	flagArgs, args2 := splitPositionals(fs, args)
+	if err := fs.Parse(flagArgs); err != nil {
 		return parseExit(err)
 	}
-	snap := *from
-	if fs.NArg() > 0 {
-		if snap != "" {
+	var snap string
+	switch len(args2) {
+	case 0:
+		snap = *from
+	case 1:
+		if *from != "" {
 			fmt.Fprintln(stderr, "notebook: pass the snapshot as an argument or with -from, not both")
 			return 2
 		}
-		if fs.NArg() > 1 {
-			fmt.Fprintln(stderr, "notebook: restore takes exactly one snapshot path")
-			return 2
-		}
-		snap = fs.Arg(0)
+		snap = args2[0]
+	default:
+		fmt.Fprintln(stderr, "notebook: restore takes exactly one snapshot path")
+		return 2
 	}
 	if snap == "" {
 		fmt.Fprintln(stderr, "notebook: restore needs a snapshot path")
@@ -508,7 +588,7 @@ func restoreCmd(args []string, stdout, stderr io.Writer) int {
 	}
 	cfg := config.Config{DataDir: *data}
 	if err := backup.RestoreWithOptions(context.Background(), cfg, snap, backup.RestoreOptions{Force: *force}); err != nil {
-		return failf(stderr, "restore: %v", err)
+		return failf(stderr, "%v", err)
 	}
 	fmt.Fprintf(stdout, "restored %s from %s\n", *data, snap)
 	return 0
@@ -526,9 +606,14 @@ func purgeCmd(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "notebook: -older-than must be zero or more")
 		return 2
 	}
+	lock, err := datalock.Acquire(*data)
+	if err != nil {
+		return failf(stderr, "%v", err)
+	}
+	defer lock.Close()
 	st, err := backup.Purge(context.Background(), config.Config{DataDir: *data}, time.Duration(*days)*24*time.Hour)
 	if err != nil {
-		return failf(stderr, "purge: %v", err)
+		return failf(stderr, "%v", err)
 	}
 	fmt.Fprintf(stdout, "purged notes=%d files=%d\n", st.Notes, st.Files)
 	return 0
@@ -564,6 +649,48 @@ func renderCmd(args []string, stdout, stderr io.Writer) int {
 	}
 	fmt.Fprintf(stdout, "queued=%d\n", n)
 	return 0
+}
+
+// splitPositionals separates flag arguments from positional ones so a command
+// accepts flags on either side of its positional argument. The flag package
+// stops parsing at the first positional, so "restore <snapshot> -force" would
+// otherwise silently drop -force.
+//
+// A non-boolean flag consumes the next argument unless the value is attached
+// with "="; boolean flags never do. "-" is a positional and "--" ends flag
+// parsing. Unknown flags are passed through untouched so Parse reports them.
+func splitPositionals(fs *flag.FlagSet, args []string) (flags, positionals []string) {
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == "--" {
+			positionals = append(positionals, args[i+1:]...)
+			break
+		}
+		if len(arg) < 2 || arg[0] != '-' || arg == "-" {
+			positionals = append(positionals, arg)
+			continue
+		}
+		flags = append(flags, arg)
+		name := strings.TrimLeft(arg, "-")
+		if eq := strings.IndexByte(name, '='); eq >= 0 {
+			name = name[:eq]
+		}
+		f := fs.Lookup(name)
+		if f == nil {
+			continue
+		}
+		if bf, ok := f.Value.(interface{ IsBoolFlag() bool }); ok && bf.IsBoolFlag() {
+			continue
+		}
+		if strings.Contains(arg, "=") {
+			continue
+		}
+		if i+1 < len(args) {
+			i++
+			flags = append(flags, args[i])
+		}
+	}
+	return flags, positionals
 }
 
 // parseExit maps a flag parse failure to an exit code. -h is a success.

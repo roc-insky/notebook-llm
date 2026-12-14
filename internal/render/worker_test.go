@@ -863,3 +863,89 @@ func TestWorkerRetriesMarkRenderReadyOnce(t *testing.T) {
 		t.Fatalf("artifact missing after retried write-back: %v", err)
 	}
 }
+
+// TestRunReadySignalsAfterResettingRendering is review item 8: serve must not
+// answer its first request until the startup reset has been applied, otherwise
+// a request can observe rows left in "rendering" by the previous process. The
+// row below is deleted so the claim loop cannot touch it again: whenever the
+// ready channel closes, the status must already be queued with the stale
+// timestamps cleared.
+func TestRunReadySignalsAfterResettingRendering(t *testing.T) {
+	f := newWorkerEnv(t)
+	f.save(workerTestNote, 1, "hello")
+	const when = "2026-12-14T10:00:01Z"
+	if _, err := f.db.Exec(context.Background(),
+		"UPDATE notes SET render_status = 'rendering', render_started_at = ?, render_error = 'stale', "+
+			"rendered_revision = NULL, deleted_at = ? WHERE id = ?", when, when, workerTestNote); err != nil {
+		t.Fatalf("prepare interrupted render: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	ready := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		f.w.RunReady(ctx, ready)
+	}()
+
+	select {
+	case <-ready:
+	case <-time.After(5 * time.Second):
+		t.Fatal("RunReady never signalled readiness")
+	}
+	r := f.renderState(workerTestNote)
+	if r.status != "queued" {
+		t.Fatalf("status when ready closed = %q, want queued: the reset ran after readiness", r.status)
+	}
+	if r.started.Valid {
+		t.Fatalf("render_started_at when ready closed = %q, want NULL", r.started.String)
+	}
+	if r.errText.Valid {
+		t.Fatalf("render_error when ready closed = %q, want NULL", r.errText.String)
+	}
+
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("RunReady did not stop after cancellation")
+	}
+}
+
+// TestRunReadyWithoutDatabaseStillSignals: a worker built without a store must
+// not deadlock a server that waits on readiness.
+func TestRunReadyWithoutDatabaseStillSignals(t *testing.T) {
+	w := NewWorker(nil, nil, t.TempDir())
+	ready := make(chan struct{})
+	w.RunReady(context.Background(), ready)
+	select {
+	case <-ready:
+	default:
+		t.Fatal("RunReady returned without signalling readiness")
+	}
+}
+
+// TestRunClosesNoReadyChannel is the nil-channel guard: Run passes nil and the
+// signal helper must be a no-op rather than a nil-channel close.
+func TestRunClosesNoReadyChannel(t *testing.T) {
+	f := newWorkerEnv(t)
+	f.save(workerTestNote, 1, "hello")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		f.w.Run(ctx) // must not panic on the nil ready channel
+	}()
+	waitFor(t, "the note to render", func() bool {
+		r := f.renderState(workerTestNote)
+		return r.status == "ready" && r.rendered.Valid && r.rendered.Int64 == 1
+	})
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Run did not stop")
+	}
+}

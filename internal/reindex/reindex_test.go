@@ -2,6 +2,8 @@ package reindex_test
 
 import (
 	"context"
+	"crypto/sha256"
+	"database/sql"
 	"os"
 	"path/filepath"
 	"strings"
@@ -10,6 +12,7 @@ import (
 
 	"notebook/internal/note"
 	"notebook/internal/reindex"
+	"notebook/internal/render"
 	"notebook/internal/store"
 )
 
@@ -267,4 +270,136 @@ func renderStatus(t *testing.T, db *store.DB, id string) string {
 		t.Fatal(err)
 	}
 	return status
+}
+
+// TestRunQueuesRenderWhenBodyChangesWithoutRevisionBump is review item 3: an
+// edit that changes body_text but leaves the front-matter revision alone must
+// still invalidate the artifact. QueueStaleRenders only compares
+// rendered_revision with revision, so without this the page stays stale forever.
+func TestRunQueuesRenderWhenBodyChangesWithoutRevisionBump(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	db := openDB(t, dir)
+	id := note.NewID()
+	path := writeNote(t, dir, testUser, id, 1, nil, "alpha body")
+	if _, err := reindex.Run(ctx, dir, db); err != nil {
+		t.Fatal(err)
+	}
+
+	// Let the worker produce the artifact for revision 1, exactly as serve does.
+	w := render.NewWorker(db, nil, dir)
+	runWorkerUntil(t, w, db, id, 1)
+	artifact := filepath.Join(filepath.Dir(path), "index.html")
+	before, err := os.ReadFile(artifact)
+	if err != nil {
+		t.Fatalf("read artifact: %v", err)
+	}
+	if !strings.Contains(string(before), "alpha body") {
+		t.Fatalf("artifact does not contain the first body:\n%s", before)
+	}
+
+	// Same revision, new text: only body_text differs.
+	writeNote(t, dir, testUser, id, 1, nil, "beta body")
+	st, err := reindex.Run(ctx, dir, db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Updated != 1 {
+		t.Fatalf("stats = %+v, want the body edit to update the row", st)
+	}
+	if got := renderStatus(t, db, id); got != "queued" {
+		t.Fatalf("render_status = %q, want queued after a body edit", got)
+	}
+	var rendered sql.NullInt64
+	if err := db.QueryRow("SELECT rendered_revision FROM notes WHERE id = ?", id).Scan(&rendered); err != nil {
+		t.Fatal(err)
+	}
+	if rendered.Valid {
+		t.Fatalf("rendered_revision = %d, want NULL after the body edit", rendered.Int64)
+	}
+
+	// And the worker converges on the new text instead of keeping the old page.
+	runWorkerUntil(t, w, db, id, 1)
+	after, err := os.ReadFile(artifact)
+	if err != nil {
+		t.Fatalf("read artifact: %v", err)
+	}
+	if !strings.Contains(string(after), "beta body") {
+		t.Fatalf("artifact still serves the old body:\n%s", after)
+	}
+	if sha256.Sum256(before) == sha256.Sum256(after) {
+		t.Fatal("artifact bytes did not change after the body edit")
+	}
+}
+
+// TestRunSkipsLiveNoteThatClaimsDeletedAt is review item 10: a note.md under
+// notes/ that carries deletedAt contradicts the tree layout. Indexing it would
+// hide a live note from every listing while its files stay in the live tree, so
+// the pass reports it as misplaced and leaves it alone.
+func TestRunSkipsLiveNoteThatClaimsDeletedAt(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	db := openDB(t, dir)
+	id := note.NewID()
+	noteDir, err := note.NoteDir(dir, testUser, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := fixedTime()
+	deletedAt := now.Add(-time.Hour)
+	doc := note.Doc{Front: note.Front{
+		ID: id, Title: "t", Owner: testUser, CreatedAt: now, UpdatedAt: now,
+		Revision: 1, DeletedAt: &deletedAt,
+	}, Body: "body"}
+	if _, err := note.WriteAtomic(filepath.Join(noteDir, "note.md"), doc); err != nil {
+		t.Fatal(err)
+	}
+
+	st, err := reindex.Run(ctx, dir, db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Misplaced != 1 || st.Inserted != 0 || st.Scanned != 1 {
+		t.Fatalf("stats = %+v, want the misplaced live note to be skipped", st)
+	}
+	rows, err := db.AllNotes(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 0 {
+		t.Fatalf("rows = %d, want 0 (a misplaced note is not indexed)", len(rows))
+	}
+}
+
+// runWorkerUntil starts the real worker, waits for the note to become ready at
+// rev, and stops it again.
+func runWorkerUntil(t *testing.T, w *render.Worker, db *store.DB, id string, rev int) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		w.Run(ctx)
+	}()
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		var status string
+		var rendered sql.NullInt64
+		if err := db.QueryRow("SELECT render_status, rendered_revision FROM notes WHERE id = ?", id).
+			Scan(&status, &rendered); err != nil {
+			t.Fatal(err)
+		}
+		if status == "ready" && rendered.Valid && int(rendered.Int64) == rev {
+			cancel()
+			select {
+			case <-done:
+			case <-time.After(5 * time.Second):
+				t.Fatal("worker did not stop after cancellation")
+			}
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("worker never reached ready at revision %d", rev)
 }
