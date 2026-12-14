@@ -30,7 +30,8 @@ type User struct {
 }
 
 // CreateUser inserts u. A duplicate id or username returns an error satisfying
-// errors.Is(err, ErrDuplicate). An empty Role defaults to RoleUser.
+// errors.Is(err, ErrDuplicate). An empty Role defaults to RoleUser and a zero
+// CreatedAt defaults to the current time (UTC).
 func (db *DB) CreateUser(ctx context.Context, u User) error {
 	if u.ID == "" {
 		return errors.New("store: create user: empty id")
@@ -42,11 +43,15 @@ func (db *DB) CreateUser(ctx context.Context, u User) error {
 	if role == "" {
 		role = RoleUser
 	}
+	createdAt := u.CreatedAt
+	if createdAt.IsZero() {
+		createdAt = time.Now().UTC()
+	}
 
 	_, err := db.Exec(ctx,
 		"INSERT INTO users (id, username, pass_hash, role, disabled, created_at, last_login_at) "+
 			"VALUES (?, ?, ?, ?, ?, ?, ?)",
-		u.ID, u.Username, u.Hash, role, boolToInt(u.Disabled), formatTime(u.CreatedAt), formatNullableTime(u.LastLoginAt))
+		u.ID, u.Username, u.Hash, role, boolToInt(u.Disabled), formatTime(createdAt), formatNullableTime(u.LastLoginAt))
 	if err != nil {
 		if isUniqueViolation(err) {
 			return fmt.Errorf("%w: user %q", ErrDuplicate, u.Username)

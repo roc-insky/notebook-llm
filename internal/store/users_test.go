@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -193,21 +194,28 @@ func TestMigrateIsIdempotentAndVersioned(t *testing.T) {
 
 func TestSchemaHasFullNotesColumns(t *testing.T) {
 	db := openTestDB(t)
-	want := map[string]string{
-		"id":                "TEXT",
-		"user_id":           "TEXT",
-		"title":             "TEXT",
-		"created_at":        "TEXT",
-		"updated_at":        "TEXT",
-		"revision":          "INTEGER",
-		"body_text":         "TEXT",
-		"rendered_revision": "INTEGER",
-		"render_status":     "TEXT",
-		"render_error":      "TEXT",
-		"render_started_at": "TEXT",
-		"deleted_at":        "TEXT",
-		"size_bytes":        "INTEGER",
-		"has_mermaid":       "INTEGER",
+
+	type column struct {
+		typ     string
+		notNull bool
+		dflt    string
+		hasDflt bool
+	}
+	want := map[string]column{
+		"id":                {typ: "TEXT"},
+		"user_id":           {typ: "TEXT", notNull: true},
+		"title":             {typ: "TEXT", notNull: true, dflt: "''", hasDflt: true},
+		"created_at":        {typ: "TEXT", notNull: true},
+		"updated_at":        {typ: "TEXT", notNull: true},
+		"revision":          {typ: "INTEGER", notNull: true, dflt: "0", hasDflt: true},
+		"body_text":         {typ: "TEXT", notNull: true, dflt: "''", hasDflt: true},
+		"rendered_revision": {typ: "INTEGER"},
+		"render_status":     {typ: "TEXT", notNull: true, dflt: "'queued'", hasDflt: true},
+		"render_error":      {typ: "TEXT"},
+		"render_started_at": {typ: "TEXT"},
+		"deleted_at":        {typ: "TEXT"},
+		"size_bytes":        {typ: "INTEGER", notNull: true, dflt: "0", hasDflt: true},
+		"has_mermaid":       {typ: "INTEGER", notNull: true, dflt: "0", hasDflt: true},
 	}
 
 	rows, err := db.Query("PRAGMA table_info(notes)")
@@ -216,7 +224,7 @@ func TestSchemaHasFullNotesColumns(t *testing.T) {
 	}
 	defer rows.Close()
 
-	got := map[string]string{}
+	got := map[string]column{}
 	for rows.Next() {
 		var (
 			cid     int
@@ -229,20 +237,44 @@ func TestSchemaHasFullNotesColumns(t *testing.T) {
 		if err := rows.Scan(&cid, &name, &typ, &notNull, &dflt, &pk); err != nil {
 			t.Fatal(err)
 		}
-		got[name] = typ
+		got[name] = column{typ: typ, notNull: notNull != 0, dflt: dflt.String, hasDflt: dflt.Valid}
 	}
 	if err := rows.Err(); err != nil {
 		t.Fatal(err)
 	}
+	if len(got) != len(want) {
+		t.Errorf("notes has %d columns, want %d", len(got), len(want))
+	}
 
-	for name, typ := range want {
-		actual, ok := got[name]
+	for name, w := range want {
+		g, ok := got[name]
 		if !ok {
 			t.Errorf("notes is missing column %q", name)
 			continue
 		}
-		if !strings.EqualFold(actual, typ) {
-			t.Errorf("notes.%s type = %q, want %q", name, actual, typ)
+		if !strings.EqualFold(g.typ, w.typ) {
+			t.Errorf("notes.%s type = %q, want %q", name, g.typ, w.typ)
+		}
+		if g.notNull != w.notNull {
+			t.Errorf("notes.%s NOT NULL = %v, want %v", name, g.notNull, w.notNull)
+		}
+		if g.hasDflt != w.hasDflt {
+			t.Errorf("notes.%s has default %q, want default=%v", name, g.dflt, w.hasDflt)
+		} else if w.hasDflt && g.dflt != w.dflt {
+			t.Errorf("notes.%s default = %q, want %q", name, g.dflt, w.dflt)
+		}
+	}
+
+	var ddl string
+	if err := db.QueryRow("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'notes'").Scan(&ddl); err != nil {
+		t.Fatal(err)
+	}
+	for _, check := range []string{
+		"CHECK (render_status IN ('queued', 'rendering', 'ready', 'failed'))",
+		"CHECK (has_mermaid IN (0, 1))",
+	} {
+		if !strings.Contains(ddl, check) {
+			t.Errorf("notes DDL is missing %q", check)
 		}
 	}
 }
@@ -374,5 +406,93 @@ func TestMigrateRejectsNegativeVersion(t *testing.T) {
 	}
 	if err := db.Migrate(); err == nil {
 		t.Fatal("Migrate with negative user_version: want error, got nil")
+	}
+}
+
+func TestOpenRelativePath(t *testing.T) {
+	dir := t.TempDir()
+	oldwd, err := os.Getwd()
+	if err != nil {
+		t.Fatalf("Getwd: %v", err)
+	}
+	if err := os.Chdir(dir); err != nil {
+		t.Fatalf("Chdir: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := os.Chdir(oldwd); err != nil {
+			t.Errorf("restore cwd: %v", err)
+		}
+	})
+	if err := os.Mkdir("data", 0o755); err != nil {
+		t.Fatalf("Mkdir data: %v", err)
+	}
+
+	db, err := store.Open("data/notebook.db")
+	if err != nil {
+		t.Fatalf("Open relative path: %v", err)
+	}
+	t.Cleanup(func() { db.Close() })
+	if err := db.Migrate(); err != nil {
+		t.Fatalf("Migrate: %v", err)
+	}
+	if _, err := os.Stat("data/notebook.db"); err != nil {
+		t.Fatalf("database file not created next to cwd: %v", err)
+	}
+	if err := db.CreateUser(context.Background(), store.User{ID: "01J", Username: "alice", Hash: "x"}); err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+}
+
+func TestCreateUserDefaultsCreatedAt(t *testing.T) {
+	db := openTestDB(t)
+	before := time.Now().UTC().Truncate(time.Second)
+	if err := db.CreateUser(context.Background(), store.User{ID: "01J", Username: "alice", Hash: "x"}); err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+	after := time.Now().UTC()
+
+	got, err := db.UserByName(context.Background(), "alice")
+	if err != nil {
+		t.Fatalf("UserByName: %v", err)
+	}
+	if got.CreatedAt.IsZero() {
+		t.Fatal("CreatedAt = zero, want current time")
+	}
+	if got.CreatedAt.Location() != time.UTC {
+		t.Fatalf("CreatedAt location = %v, want UTC", got.CreatedAt.Location())
+	}
+	if got.CreatedAt.Before(before) || got.CreatedAt.After(after) {
+		t.Fatalf("CreatedAt = %v, want between %v and %v", got.CreatedAt, before, after)
+	}
+}
+
+func TestUserByNameLastLoginRoundTrip(t *testing.T) {
+	db := openTestDB(t)
+	created := time.Date(2026, 12, 14, 9, 30, 0, 0, time.UTC)
+	login := time.Date(2026, 12, 15, 8, 0, 0, 0, time.UTC)
+	want := store.User{ID: "01J", Username: "alice", Hash: "x", Role: "user", CreatedAt: created, LastLoginAt: login}
+	if err := db.CreateUser(context.Background(), want); err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+
+	got, err := db.UserByName(context.Background(), "alice")
+	if err != nil {
+		t.Fatalf("UserByName: %v", err)
+	}
+	if !got.LastLoginAt.Equal(login) {
+		t.Fatalf("LastLoginAt = %v, want %v", got.LastLoginAt, login)
+	}
+	if got.LastLoginAt.Location() != time.UTC {
+		t.Fatalf("LastLoginAt location = %v, want UTC", got.LastLoginAt.Location())
+	}
+}
+
+func TestMigrateRejectsNewerVersion(t *testing.T) {
+	db := openTestDB(t)
+	if _, err := db.Exec(context.Background(), "PRAGMA user_version = 99"); err != nil {
+		t.Fatalf("set user_version: %v", err)
+	}
+	if err := db.Migrate(); err == nil {
+		t.Fatal("Migrate with newer user_version: want error, got nil")
 	}
 }

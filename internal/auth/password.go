@@ -15,8 +15,9 @@ import (
 	"golang.org/x/crypto/argon2"
 )
 
-// Production argon2id parameters (spec §6): 64 MiB of memory, 3 passes,
-// 4 lanes, a 16-byte salt and a 32-byte key.
+// Production argon2id parameters: 64 MiB of memory, 3 passes, 4 lanes, a
+// 16-byte salt and a 32-byte key. The controller ruled m=65536,t=3,p=4,
+// overriding spec §9's t=1.
 const (
 	memoryCost uint32 = 64 * 1024 // KiB, i.e. 64 MiB
 	timeCost   uint32 = 3

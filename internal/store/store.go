@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"path/filepath"
 	"time"
 )
 
@@ -93,7 +94,7 @@ var migrations = [][]string{
 			render_started_at TEXT,
 			deleted_at        TEXT,
 			size_bytes        INTEGER NOT NULL DEFAULT 0,
-			has_mermaid       INTEGER NOT NULL DEFAULT 0
+			has_mermaid       INTEGER NOT NULL DEFAULT 0 CHECK (has_mermaid IN (0, 1))
 		)`,
 		`CREATE INDEX IF NOT EXISTS idx_notes_user_updated ON notes(user_id, updated_at DESC)`,
 		`CREATE INDEX IF NOT EXISTS idx_notes_render ON notes(render_status, updated_at)`,
@@ -119,7 +120,11 @@ func Open(path string) (*DB, error) {
 	if path == "" {
 		return nil, errors.New("store: empty database path")
 	}
-	sqlDB, err := sql.Open("sqlite", dataSourceName(path))
+	dsn, err := dataSourceName(path)
+	if err != nil {
+		return nil, fmt.Errorf("store: open %s: %w", path, err)
+	}
+	sqlDB, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("store: open %s: %w", path, err)
 	}
@@ -139,15 +144,22 @@ func Open(path string) (*DB, error) {
 // on enforcement (SQLite defaults it off).
 const dsnPragmas = "_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)"
 
-func dataSourceName(path string) string {
+func dataSourceName(path string) (string, error) {
 	if path == ":memory:" {
-		return path + "?" + dsnPragmas
+		return path + "?" + dsnPragmas, nil
+	}
+	// Resolve relative paths first: url.URL would render "data/notebook.db" as
+	// file://data/notebook.db, where "data" is the URI host, and sqlite fails
+	// with a misleading "out of memory" error. With an absolute path the URI is
+	// file:///…/data/notebook.db and the path is unambiguous.
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return "", err
 	}
 	// url.URL percent-escapes the filesystem path (spaces, '?', '#') and the
 	// sqlite URI parser decodes it again. Concatenating the query onto a raw
 	// path would corrupt such a data directory.
-	u := url.URL{Scheme: "file", Path: path, RawQuery: dsnPragmas}
-	return u.String()
+	return (&url.URL{Scheme: "file", Path: abs, RawQuery: dsnPragmas}).String(), nil
 }
 
 // Exec runs a statement with arguments bound to ctx. It exists so callers hold

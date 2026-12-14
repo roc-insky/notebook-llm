@@ -8,7 +8,7 @@ import (
 	"notebook/internal/auth"
 )
 
-func TestHashVerifyAndTimingSafeMiss(t *testing.T) {
+func TestHashVerifyAcceptsCorrectRejectsWrong(t *testing.T) {
 	h, err := auth.HashPassword("correct horse")
 	if err != nil {
 		t.Fatal(err)
