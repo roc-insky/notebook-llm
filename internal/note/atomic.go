@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"syscall"
@@ -32,14 +33,33 @@ func WriteAtomic(path string, d Doc) (Doc, error) {
 	if err != nil {
 		return Doc{}, err
 	}
+	if err := WriteFileAtomic(path, b, noteFileMode); err != nil {
+		return Doc{}, err
+	}
+	return d, nil
+}
+
+// WriteFileAtomic writes data to path through a temporary file in the same
+// directory: write, fsync, close, rename, then fsync the directory. Either the
+// old file or the complete new one is visible at path, never a partial write.
+// Missing parent directories are created with the note-tree mode.
+//
+// mode is applied to the temporary file before it is renamed into place, so the
+// final file always lands with exactly mode and is never briefly readable with
+// the process umask.
+//
+// This is the shared primitive: WriteAtomic only encodes a Doc and delegates
+// here, so every durable file under the note tree uses the same fsync+rename
+// sequence. On any error the temporary file is removed and path is untouched.
+func WriteFileAtomic(path string, data []byte, mode fs.FileMode) error {
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, noteDirMode); err != nil {
-		return Doc{}, fmt.Errorf("note: create %s: %w", dir, err)
+		return fmt.Errorf("note: create %s: %w", dir, err)
 	}
 
 	f, err := os.CreateTemp(dir, tempPattern)
 	if err != nil {
-		return Doc{}, fmt.Errorf("note: temp file in %s: %w", dir, err)
+		return fmt.Errorf("note: temp file in %s: %w", dir, err)
 	}
 	tmp := f.Name()
 	committed := false
@@ -49,30 +69,30 @@ func WriteAtomic(path string, d Doc) (Doc, error) {
 		}
 	}()
 
-	if _, err := f.Write(b); err != nil {
+	if _, err := f.Write(data); err != nil {
 		f.Close()
-		return Doc{}, fmt.Errorf("note: write %s: %w", tmp, err)
+		return fmt.Errorf("note: write %s: %w", tmp, err)
 	}
-	if err := f.Chmod(noteFileMode); err != nil {
+	if err := f.Chmod(mode); err != nil {
 		f.Close()
-		return Doc{}, fmt.Errorf("note: chmod %s: %w", tmp, err)
+		return fmt.Errorf("note: chmod %s: %w", tmp, err)
 	}
 	if err := f.Sync(); err != nil {
 		f.Close()
-		return Doc{}, fmt.Errorf("note: sync %s: %w", tmp, err)
+		return fmt.Errorf("note: sync %s: %w", tmp, err)
 	}
 	if err := f.Close(); err != nil {
-		return Doc{}, fmt.Errorf("note: close %s: %w", tmp, err)
+		return fmt.Errorf("note: close %s: %w", tmp, err)
 	}
 	if err := os.Rename(tmp, path); err != nil {
-		return Doc{}, fmt.Errorf("note: rename %s: %w", path, err)
+		return fmt.Errorf("note: rename %s: %w", path, err)
 	}
 	committed = true
 
 	if err := syncDir(dir); err != nil {
-		return Doc{}, fmt.Errorf("note: sync %s: %w", dir, err)
+		return fmt.Errorf("note: sync %s: %w", dir, err)
 	}
-	return d, nil
+	return nil
 }
 
 // BackupConflict copies the current note at path to note.conflict-<unix>.md in

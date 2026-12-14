@@ -236,3 +236,184 @@ func nullableTime(t *time.Time) any {
 func escapeLike(s string) string {
 	return strings.NewReplacer("\\", "\\\\", "%", "\\%", "_", "\\_").Replace(s)
 }
+
+// RenderJob is one unit of render work: the note to render and the revision of
+// note.md the worker is rendering. The revision is the worker's freshness
+// token: it came from the same row as the claim, and every write-back compares
+// it against the row and the file before recording anything.
+type RenderJob struct {
+	NoteID   string
+	UserID   string
+	Revision int
+}
+
+// renderPendingPredicate is the single definition of "needs rendering". A
+// note is pending when no render finished for its current revision:
+//
+//   - queued is the create default and the manual-requeue state; and
+//   - a ready row whose rendered_revision is behind revision had content saved
+//     while a render was in flight or after it finished.
+//
+// failed is deliberately absent: a failed render is only retried through
+// EnqueueRender (POST /api/notes/{id}/render). rendering is absent too; the
+// worker resets those rows at startup.
+const renderPendingPredicate = "(render_status = 'queued' OR " +
+	"(render_status = 'ready' AND (rendered_revision IS NULL OR rendered_revision < revision)))"
+
+// ClaimNextRender atomically picks the oldest pending note and marks it
+// rendering. The old row is selected with ORDER BY updated_at, id so the
+// queue is FIFO and deterministic within one second.
+//
+// The claim is a transaction: the candidate is read, then updated with the
+// same predicate and revision, so a concurrent save either wins the race (the
+// UPDATE matches no row and nothing is claimed) or is picked up next time.
+// A missing candidate returns an error satisfying errors.Is(err, ErrNotFound).
+func (db *DB) ClaimNextRender(ctx context.Context, startedAt time.Time) (RenderJob, error) {
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return RenderJob{}, fmt.Errorf("store: claim render: %w", err)
+	}
+	defer tx.Rollback()
+
+	var job RenderJob
+	err = tx.QueryRowContext(ctx,
+		"SELECT id, user_id, revision FROM notes WHERE deleted_at IS NULL AND "+renderPendingPredicate+
+			" ORDER BY updated_at, id LIMIT 1").Scan(&job.NoteID, &job.UserID, &job.Revision)
+	if errors.Is(err, sql.ErrNoRows) {
+		return RenderJob{}, fmt.Errorf("%w: no queued render: %w", ErrNotFound, err)
+	}
+	if err != nil {
+		return RenderJob{}, fmt.Errorf("store: claim render: %w", err)
+	}
+
+	res, err := tx.ExecContext(ctx,
+		"UPDATE notes SET render_status = 'rendering', render_started_at = ? "+
+			"WHERE id = ? AND revision = ? AND deleted_at IS NULL AND "+renderPendingPredicate,
+		formatTime(startedAt), job.NoteID, job.Revision)
+	if err != nil {
+		return RenderJob{}, fmt.Errorf("store: claim render %q: %w", job.NoteID, err)
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return RenderJob{}, fmt.Errorf("store: claim render %q: %w", job.NoteID, err)
+	}
+	if affected == 0 {
+		// The row changed between SELECT and UPDATE: another worker claimed it,
+		// or content was saved. Nothing was claimed.
+		return RenderJob{}, fmt.Errorf("%w: render note %q changed while claiming", ErrNotFound, job.NoteID)
+	}
+	if err := tx.Commit(); err != nil {
+		return RenderJob{}, fmt.Errorf("store: claim render %q: %w", job.NoteID, err)
+	}
+	return job, nil
+}
+
+// ResetRendering requeues rows stuck in rendering. The worker calls it once at
+// startup: a process killed mid-render left render_status='rendering' and
+// render_started_at set, and nothing else in the system clears that state.
+// It returns how many rows it requeued.
+func (db *DB) ResetRendering(ctx context.Context) (int64, error) {
+	res, err := db.Exec(ctx,
+		"UPDATE notes SET render_status = 'queued', render_started_at = NULL, render_error = NULL "+
+			"WHERE render_status = 'rendering'")
+	if err != nil {
+		return 0, fmt.Errorf("store: reset rendering: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return 0, fmt.Errorf("store: reset rendering: %w", err)
+	}
+	return n, nil
+}
+
+// EnqueueRender is the manual retry path: it moves a failed note back to
+// queued and clears the stale error. It is a no-op for a note that is not
+// failed (queued, rendering, or ready), and returns ErrNotFound for an unknown
+// or deleted note. It never touches rendered_revision: the artifact on disk
+// stays valid until a new render replaces it.
+func (db *DB) EnqueueRender(ctx context.Context, noteID string) error {
+	res, err := db.Exec(ctx,
+		"UPDATE notes SET render_status = 'queued', render_error = NULL, render_started_at = NULL "+
+			"WHERE id = ? AND render_status = 'failed' AND deleted_at IS NULL", noteID)
+	if err != nil {
+		return fmt.Errorf("store: enqueue render %q: %w", noteID, err)
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("store: enqueue render %q: %w", noteID, err)
+	}
+	if affected > 0 {
+		return nil
+	}
+
+	var one int
+	err = db.QueryRowContext(ctx, "SELECT 1 FROM notes WHERE id = ? AND deleted_at IS NULL", noteID).Scan(&one)
+	if errors.Is(err, sql.ErrNoRows) {
+		return fmt.Errorf("%w: note %q: %w", ErrNotFound, noteID, err)
+	}
+	if err != nil {
+		return fmt.Errorf("store: enqueue render %q: %w", noteID, err)
+	}
+	return nil
+}
+
+// MarkRenderReady records a finished artifact for job.Revision. It is a CAS,
+// not a blind write: the row must still be rendering at exactly the job's
+// revision, and rendered_revision must not already be ahead of it. A newer
+// revision saved during the render therefore makes the UPDATE match nothing,
+// and the caller must MarkRenderQueued instead of publishing the stale result.
+//
+// The <= on rendered_revision is intentional: a same-revision manual retry
+// (failed after an earlier success at that revision) must be able to become
+// ready again. Revision equality is what proves the artifact is fresh.
+func (db *DB) MarkRenderReady(ctx context.Context, job RenderJob) (bool, error) {
+	res, err := db.Exec(ctx,
+		"UPDATE notes SET rendered_revision = ?, render_status = 'ready', "+
+			"render_error = NULL, render_started_at = NULL "+
+			"WHERE id = ? AND revision = ? AND render_status = 'rendering' "+
+			"AND (rendered_revision IS NULL OR rendered_revision <= ?)",
+		job.Revision, job.NoteID, job.Revision, job.Revision)
+	if err != nil {
+		return false, fmt.Errorf("store: mark render ready %q: %w", job.NoteID, err)
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("store: mark render ready %q: %w", job.NoteID, err)
+	}
+	return affected > 0, nil
+}
+
+// MarkRenderQueued returns a claimed row to the queue without recording an
+// artifact: the content moved on, or the worker stopped before finishing. It
+// only affects a row that is still rendering, so it cannot clobber a newer
+// state written by another actor.
+func (db *DB) MarkRenderQueued(ctx context.Context, noteID string) error {
+	_, err := db.Exec(ctx,
+		"UPDATE notes SET render_status = 'queued', render_error = NULL, render_started_at = NULL "+
+			"WHERE id = ? AND render_status = 'rendering'", noteID)
+	if err != nil {
+		return fmt.Errorf("store: mark render queued %q: %w", noteID, err)
+	}
+	return nil
+}
+
+// MarkRenderFailed records a whole-page failure for the claimed render. The
+// previous artifact and rendered_revision are left alone: the last good page
+// stays on disk and keeps being served.
+//
+// If note.md moved to a newer revision while the job was failing, the failure
+// belongs to content that no longer exists: the row is requeued instead of
+// marked failed, and the error is cleared.
+func (db *DB) MarkRenderFailed(ctx context.Context, job RenderJob, message string) error {
+	_, err := db.Exec(ctx,
+		"UPDATE notes SET "+
+			"render_status = CASE WHEN revision = ? THEN 'failed' ELSE 'queued' END, "+
+			"render_error = CASE WHEN revision = ? THEN ? ELSE NULL END, "+
+			"render_started_at = NULL "+
+			"WHERE id = ? AND render_status = 'rendering'",
+		job.Revision, job.Revision, message, job.NoteID)
+	if err != nil {
+		return fmt.Errorf("store: mark render failed %q: %w", job.NoteID, err)
+	}
+	return nil
+}

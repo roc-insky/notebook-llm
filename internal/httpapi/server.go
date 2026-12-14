@@ -73,6 +73,7 @@ func New(cfg config.Config, deps Deps) *Server {
 	mux.Handle("/api/notes/{id}", auth.RequireUser(http.HandlerFunc(s.handleNote)))
 	mux.Handle("/api/notes/{id}/fork", auth.RequireUser(http.HandlerFunc(s.handleFork)))
 	mux.Handle("/api/notes/{id}/restore", auth.RequireUser(http.HandlerFunc(s.handleRestore)))
+	mux.Handle("/api/notes/{id}/render", auth.RequireUser(http.HandlerFunc(s.handleRender)))
 	// The artifact lives under /n/, outside the JSON API, because the page and
 	// its relative asset URLs have to keep working in a plain browser. The
 	// no-slash pattern is a redirect, not a second copy of the page.
