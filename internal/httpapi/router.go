@@ -4,21 +4,7 @@ package httpapi
 import (
 	"encoding/json"
 	"net/http"
-
-	"notebook/internal/config"
 )
-
-// Deps carries the collaborators handlers need. Later tasks add fields.
-type Deps struct{}
-
-// New builds the HTTP handler. For now it exposes the health check and a
-// placeholder application shell; feature routes arrive with later tasks.
-func New(cfg config.Config, deps Deps) http.Handler {
-	mux := http.NewServeMux()
-	mux.HandleFunc("/healthz", handleHealthz)
-	mux.HandleFunc("/", handleShell)
-	return mux
-}
 
 func handleHealthz(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
