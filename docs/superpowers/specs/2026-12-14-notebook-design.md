@@ -2,6 +2,7 @@
 
 - 日期：2026-12-14
 - 状态：待批准
+- 版本：v2（2026-12-14，评审后骨架修订：鉴权 / 单一提交点 / 备份；口径以本版为准）
 - 一句话：一个 Go 写的自托管多用户笔记系统，源是 markdown，成品是可直接双击打开的静态 HTML。
 
 ## 1. 意图与原因
@@ -31,7 +32,7 @@
 **反目标（技术上做到了也算失败）**
 - 成品 HTML 依赖 CDN、外部字体或 JS 才能正确显示。
 - 笔记正文存在数据库里、磁盘上只剩缓存。
-- 管理员能悄悄读别人的笔记：不提供"浏览他人笔记"的界面；若采用邀请口令，管理员也拿不到用户密码。
+- **管理员在磁盘层面是全权的——这件事明说，不假装。** 界面不提供"浏览他人笔记"；但管理员可以重置任意用户的密码（带审计日志，被重置者下次登录会看到提示），也可以直接读 `data/notes/`。在单机部署里承诺"管理员读不到"是假话，写清楚比藏起来好。
 
 ## 3. 约束
 
@@ -66,10 +67,15 @@
                     │      └── chromedp ──> /opt/notebook/chrome ──> mermaid SVG
                     └── 静态成品直出（index.html 原样返回，不经模板）
 磁盘：data/notes/<userID>/<noteID>/{note.md, meta.json, assets/, index.html}
+      note.md 的 front-matter 是唯一真相（id / title / owner / revision / updatedAt）
+      data/notebook.db（users / sessions / 派生索引 / 备份记录）
+      data/backups/<YYYY-MM-DD>.tar.zst（每日快照，另有一份在异地）
       data/notebook.db（users / sessions / note 索引 / FTS5）
 ```
 
 **为什么 SQLite 只存索引**：真相在文件系统，数据库丢了可以从目录重建（`notebook reindex`）；这样"笔记内容直接存磁盘"不是口号。用 `modernc.org/sqlite`（纯 Go，无需 cgo，交叉编译和单二进制更省事）。
+
+**单一提交点**：一次保存只有一次真正落盘的动作——把新 `note.md` 写到临时文件、`fsync`、`rename` 覆盖。DB 与 meta.json 都是之后异步更新的派生副本；任何时刻崩掉，重启都以 `note.md` 为准重建（见 §10）。这条决定了崩溃时最多丢掉"索引"，永远丢不掉正文。
 
 ## 6. 数据模型
 
@@ -77,6 +83,8 @@
 users(id TEXT PK, username TEXT UNIQUE, pass_hash TEXT, role TEXT,  -- admin|user
       disabled INTEGER, created_at, last_login_at)
 sessions(id TEXT PK, user_id, created_at, expires_at, ua TEXT)
+audit_log(id, actor_id, action, target_id, at)  -- reset_password|disable|delete
+-- 以下是派生索引：整表可删，reindex 从 note.md 的 front-matter 重建
 notes(id TEXT PK, user_id, title, created_at, updated_at, revision INTEGER,
       status TEXT,        -- queued|rendering|ready|failed
       deleted_at INTEGER, -- 软删除；非空即进回收站
@@ -84,10 +92,19 @@ notes(id TEXT PK, user_id, title, created_at, updated_at, revision INTEGER,
 notes_fts(note_id, title, body)   -- FTS5（不可用则退化为 LIKE 查询）
 ```
 
-`meta.json`（每篇一份，人类可读，便于脱离系统阅读）：
-```json
-{"id":"01J...","title":"KYA 架构","createdAt":"...","updatedAt":"...","revision":7}
+**`note.md` 的 front-matter（唯一真相）**：
+```yaml
+---
+id: 01J...
+title: KYA 架构
+owner: 01J...            # userID
+createdAt: 2026-12-14T09:00:00Z
+updatedAt: 2026-12-14T10:12:00Z
+revision: 7
+---
 ```
+
+`meta.json` 继续写，但降级为**人类可读的旁路副本**（脱离系统也能看懂这篇是什么），不参与任何决策；与 front-matter 不一致时以 front-matter 为准，并在日志里记一条。`index.html` 是产物，不承载元数据。
 
 **目录命名**：`noteID` 用 ULID，标题只存在 meta.json 与数据库里——彻底避开中文标题、`/`、emoji 造成的路径问题（现有 `.daily` 用标题当目录名，是它最容易烂的地方）。
 
@@ -96,7 +113,9 @@ notes_fts(note_id, title, body)   -- FTS5（不可用则退化为 LIKE 查询）
 **登录**：`POST /login` → argon2id 校验 → 建 session（32 字节随机，HttpOnly / SameSite=Lax / Secure 视部署而定）→ 失败按用户名+IP 双维度限速（5 次/5 分钟，内存计数）。首次启动用 `-init-admin=name` 生成一次性口令打印到 stdout。
 
 **保存**：编辑器 800ms 防抖自动保存 + ⌘S 立即保存。
-`PUT /api/notes/{id}` 带 `If-Match: revision`：写 `note.md`（临时文件 + `rename` 原子替换）→ 更新 meta/DB，`revision+1` → 入渲染队列（同一篇的排队任务合并，只跑最新版本）→ 返回新 revision。revision 不匹配返回 409，前端提示"别处改过，刷新"。
+`PUT /api/notes/{id}` 带 `If-Match: revision`：在内存里拼出新 front-matter + 正文 → 写临时文件 → `fsync` → `rename` 覆盖 `note.md`。**这一步是唯一提交点**，到这一刻保存才算成功；之后异步更新 meta.json、DB 索引并入渲染队列（同一篇的排队任务合并，只跑最新版本）→ 返回新 revision。
+- 崩溃语义：rename 成功即保存成功。之后的索引更新丢了，重启由 `notebook reindex` 从 front-matter 补回，正文不丢、revision 不回退。
+- revision 不匹配返回 409，前端当前只提示"别处改过"（逃生口在评审 D4/#12，v3 补）。
 
 **渲染 worker**（单 goroutine 串行，简单、够用）：
 1. goldmark 解析 markdown（`WithUnsafe(false)`，raw HTML 一律转义；GFM 表格/任务列表/脚注/删除线全开）。
@@ -111,7 +130,9 @@ notes_fts(note_id, title, body)   -- FTS5（不可用则退化为 LIKE 查询）
 - **已有上一版成品**：旧成品原样保留，不覆盖；DB 记 `failed` + 原因，编辑页徽标显示失败，`/n/{id}` 继续返回旧文件（此时"陈旧"是明确的失败态，而非正常窗口）。
 - 重试：编辑页的"重新生成"按钮，或 `notebook render --stale`。
 
-**查看**：`GET /n/{id}` 直接 `http.ServeFile` 返回 `index.html`（不经模板、不加任何包装），所以线上看到的就是磁盘上那份文件；`assets/` 同源直出（改 `Content-Type`、禁目录列举）。
+**查看**：`GET /n/{id}/` 直接 `http.ServeFile` 返回 `index.html`（不经模板、不加任何包装），所以线上看到的就是磁盘上那份文件。不带斜杠的 `/n/{id}` **301** 到带斜杠的形态——成品里的 `assets/x.png` 是相对路径，否则会解析成 `/n/assets/x.png` 而 404。
+
+**鉴权**：`/n/{id}/` 与 `/n/{id}/assets/*` 都要求登录且 `note.owner == session.userID`，不匹配一律 **404**（不是 403，避免探测 id 是否存在）。要给不能登录的人看，唯一出口是 `bundle.zip`。
 
 **陈旧窗口是接受的**：自动保存后成品要等渲染完成（0.5–1.5s），这段时间 `/n/{id}` 返回的是旧成品。理由：看成品的人只有作者本人，而作者此刻正看着编辑器里的新内容；硬要同步就得把保存拖到 1.5s。为此产品页不复用缓存（`Cache-Control: no-cache`，编辑页跳转时带 `?v=<revision>`），避免浏览器拿旧缓存。
 
@@ -135,6 +156,7 @@ notes_fts(note_id, title, body)   -- FTS5（不可用则退化为 LIKE 查询）
 - CSRF：`SameSite=Lax` + 所有写操作要求自定义头 `X-Requested-With: fetch`（跨站表单无法携带）。
 - 密码：argon2id（`golang.org/x/crypto/argon2`），参数 m=64MB,t=1,p=4。
 - 会话：7 天滑动过期；登出删记录；改密踢掉该用户全部会话。
+- 管理员权力留痕：重置密码 / 停用 / 删除他人笔记都写 `audit_log`；被重置的用户下次登录看到"你的密码在 X 时被管理员重置"。界面不提供浏览他人笔记，但磁盘层面管理员全权（见 §2 反目标）。
 - 上传：类型嗅探 + 大小上限 + 禁止 SVG（内联脚本风险）。
 
 ## 10. 部署
@@ -147,7 +169,10 @@ notes_fts(note_id, title, body)   -- FTS5（不可用则退化为 LIKE 查询）
 ```
 - `systemctl --user enable --now notebook` + `loginctl enable-linger ubuntu`。
 - **默认只监听回环**，本机访问走 `ssh -L 8087:127.0.0.1:8087 rocai_server`；如果要公网/域名，再在自己家目录放一个 Caddy 二进制做 TLS 反代（无 sudo 也能跑），这一条留作部署时的可选项。
-- 备份：`data/` 整个目录 `tar` 即可（源 + 成品 + 图），无需数据库导出；`notebook reindex` 可从目录重建 SQLite。
+- **备份是功能，不是建议**：`notebook backup` 一次做三件事——`VACUUM INTO` 出 DB 快照；把 `data/notes` 与 `data/trash` 打包成 `data/backups/<YYYY-MM-DD>.tar.zst`（保留 30 份）；把快照同步到异地（默认 `rsync` 到第二台机器或对象存储，地址写在配置里）。
+- 调度：systemd timer 每日 03:00 跑；失败写日志，并在下次登录时提示"已 N 天没有成功备份"。
+- **演练**：每月 1 号自动把最新备份解到临时目录，跑一次 `notebook reindex --dry-run` 校验（front-matter 可解析、目录结构完整），结果写审计日志。没演练过的备份等于没有备份。
+- 恢复：`notebook restore <snapshot>` 把目录和 DB 放回去再 reindex；恢复前先把当前 `data/` 改名留底。
 
 ## 11. 失败模式
 
@@ -156,6 +181,8 @@ notes_fts(note_id, title, body)   -- FTS5（不可用则退化为 LIKE 查询）
 | chromium 挂/超时 | 该图降级为源码块 + 页面提示，状态 failed，笔记仍可读可存；可重试 |
 | 渲染中用户再次保存 | 队列合并，只渲染最新 revision |
 | 磁盘写满 | 写前置检查 + 明确 500 文案；旧成品保留 |
+| 崩在 rename 之后、索引更新之前 | 重启后 reindex 以 front-matter 为准补齐，正文不丢、revision 不回退 |
+| 超过 24h 没有成功备份 | 登录页横幅提示；`notebook backup --now` 可手动补 |
 | 数据库损坏 | `reindex` 从 `meta.json` 与目录重建；users/sessions 需备份 |
 | 两个人同时编辑同一篇 | revision 冲突 409，前端提示刷新（不做合并） |
 
@@ -163,15 +190,18 @@ notes_fts(note_id, title, body)   -- FTS5（不可用则退化为 LIKE 查询）
 
 - 单元：goldmark 渲染 golden 测试（含表格/脚注/任务列表/raw HTML 转义）；mermaid 块提取与占位替换；auth（argon2、会话过期、限速）；路径穿越；上传嗅探。
 - 集成：`httptest` 跑完整"建号→登录→建笔记→保存→取成品"，断言磁盘上出现的文件与 HTML 结构；mermaid 渲染用假渲染器（接口注入）避免测试依赖 chromium。
+- 集成：A 登录后访问 B 的 `/n/{id}/` 与 assets 必须 404；未登录访问 `/n/{id}/` 跳登录。
+- 集成：模拟"rename 成功后进程被杀"→ 重启 reindex → 正文是最新的、revision 正确。
+- 集成：backup → 清空 data → restore → reindex → 笔记数量与内容一致。
 - 手动 smoke：真实 chromium 渲一张 flowchart 与一张 sequence，检查 SVG 内联、file:// 打开正常。
 
 ## 13. 里程碑
 
-- **M1 骨架**：Go 模块、embed、SQLite 迁移、登录/登出/会话、`-init-admin`。
+- **M1 骨架**：Go 模块、embed、SQLite 迁移、登录/登出/会话、`-init-admin`、**note.md front-matter 与单一提交点**、`/n/{id}/` 的鉴权。
 - **M2 笔记**：列表、编辑页（CodeMirror + 预览）、保存/409、上传。
 - **M3 渲染管线**：goldmark + chroma + chromedp + 成品生成 + 降级；查看页。
 - **M4 管理**：用户管理页、搜索、reindex 命令。
-- **M5 部署**：VPS 装 Go、拷 chromium、systemd user、SSH 隧道联调。
+- **M5 部署与备份**：VPS 装 Go、拷 chromium、systemd user、SSH 隧道联调、`notebook backup` + timer + 一次真实 restore 演练。
 
 ## 14. 留给实现者的决定
 
