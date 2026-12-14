@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -11,6 +12,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -609,7 +611,7 @@ func TestDeleteIsSoftAndRestore(t *testing.T) {
 		t.Fatal("soft delete must set deletedAt in the front matter")
 	}
 	if doc.Front.Revision != 2 {
-		t.Fatalf("delete revision = %d, want 2", doc.Front.Revision)
+		t.Fatalf("delete revision = %d, want the live rev 1 bumped to 2", doc.Front.Revision)
 	}
 	if row := readIndexRow(t, e.DB, created.ID); !row.DeletedAt.Valid {
 		t.Fatal("soft delete must set notes.deleted_at")
@@ -618,11 +620,23 @@ func TestDeleteIsSoftAndRestore(t *testing.T) {
 		t.Fatalf("deleted note listed: %+v", list.Items)
 	}
 
-	// The detail view still resolves the trashed note so the client can offer
-	// restore; it reports deletedAt to make the state explicit.
-	got := decodeJSON[noteJSON](t, serveAs(e, u, http.MethodGet, "/api/notes/"+created.ID))
-	if got.DeletedAt == nil {
-		t.Fatal("GET of a deleted note must report deletedAt")
+	// Every route except restore treats a trashed note as gone. Restore is the
+	// only caller that may resolve it; the others 404 so a deleted note does
+	// not leak back into the editor.
+	for _, req := range []struct {
+		method, path, body string
+	}{
+		{http.MethodGet, "/api/notes/" + created.ID, ""},
+		{http.MethodPut, "/api/notes/" + created.ID, jsonBody(t, map[string]any{"revision": 2, "body": "resurrect"})},
+		{http.MethodDelete, "/api/notes/" + created.ID, ""},
+		{http.MethodPost, "/api/notes/" + created.ID + "/fork", ""},
+	} {
+		if rec := serveAs(e, u, req.method, req.path, req.body); rec.Code != http.StatusNotFound {
+			t.Fatalf("%s of a deleted note: %d %s, want 404", req.method, rec.Code, rec.Body.String())
+		}
+	}
+	if doc := readNoteDoc(e, u, created.ID); doc.Body != "body" || doc.Front.Revision != 2 {
+		t.Fatalf("rejected routes changed the trashed note: %+v", doc.Front)
 	}
 
 	rec = serveAs(e, u, http.MethodPost, "/api/notes/"+created.ID+"/restore")
@@ -643,6 +657,111 @@ func TestDeleteIsSoftAndRestore(t *testing.T) {
 	rec = serveAs(e, u, http.MethodPost, "/api/notes/"+created.ID+"/restore")
 	if rec.Code != http.StatusConflict {
 		t.Fatalf("restore of a live note: %d %s, want 409", rec.Code, rec.Body.String())
+	}
+}
+
+func TestConcurrentUpdateHasExactlyOneWinner(t *testing.T) {
+	e := newTestServer(t)
+	u := e.newUser("alice", "pw", "")
+	created := e.createNote(u, "race", "v1")
+	cookie := sessionCookieFor(e, u)
+
+	const writers = 24
+	bodies := make([]string, writers)
+	for i := range bodies {
+		bodies[i] = jsonBody(t, map[string]any{"revision": 1, "body": fmt.Sprintf("writer-%d", i)})
+	}
+
+	codes := make(chan int, writers)
+	var wg sync.WaitGroup
+	for i := 0; i < writers; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			req := newRequest(e, http.MethodPut, "/api/notes/"+created.ID, bodies[i])
+			req.AddCookie(cookie)
+			codes <- serve(e, req).Code
+		}(i)
+	}
+	wg.Wait()
+	close(codes)
+
+	ok, conflict := 0, 0
+	for code := range codes {
+		switch code {
+		case http.StatusOK:
+			ok++
+		case http.StatusPreconditionFailed:
+			conflict++
+		default:
+			t.Fatalf("concurrent update status %d, want 200 or 412", code)
+		}
+	}
+	if ok != 1 || conflict != writers-1 {
+		t.Fatalf("200s=%d 412s=%d, want exactly one winner among %d writers", ok, conflict, writers)
+	}
+	doc := readNoteDoc(e, u, created.ID)
+	if doc.Front.Revision != 2 {
+		t.Fatalf("file revision = %d, want the rev 1 save bumped exactly once", doc.Front.Revision)
+	}
+	if row := readIndexRow(t, e.DB, created.ID); row.Revision != 2 {
+		t.Fatalf("index revision = %d, want 2", row.Revision)
+	}
+}
+
+func TestNonCanonicalIDIsNotFound(t *testing.T) {
+	e := newTestServer(t)
+	u := e.newUser("alice", "pw", "")
+	created := e.createNote(u, "case", "body")
+	lower := strings.ToLower(created.ID)
+	if lower == created.ID {
+		t.Skip("generated ULID has no letters to lowercase")
+	}
+
+	for _, req := range []struct {
+		method, path, body string
+	}{
+		{http.MethodGet, "/api/notes/" + lower, ""},
+		{http.MethodPut, "/api/notes/" + lower, jsonBody(t, map[string]any{"revision": 1, "body": "x"})},
+		{http.MethodDelete, "/api/notes/" + lower, ""},
+		{http.MethodPost, "/api/notes/" + lower + "/fork", ""},
+		{http.MethodPost, "/api/notes/" + lower + "/restore", ""},
+	} {
+		if rec := serveAs(e, u, req.method, req.path, req.body); rec.Code != http.StatusNotFound {
+			t.Fatalf("%s with a lowercase id: %d %s, want 404", req.method, rec.Code, rec.Body.String())
+		}
+	}
+	if doc := readNoteDoc(e, u, created.ID); doc.Front.Revision != 1 || doc.Body != "body" {
+		t.Fatalf("lowercase id changed the note: %+v body=%q", doc.Front, doc.Body)
+	}
+}
+
+func TestForcedOverwritesKeepEveryConflictCopy(t *testing.T) {
+	e := newTestServer(t)
+	u := e.newUser("alice", "pw", "")
+	created := e.createNote(u, "T", "v1")
+
+	for i, body := range []string{"v2", "v3"} {
+		rec := serveAs(e, u, http.MethodPut, "/api/notes/"+created.ID+"?force=1",
+			jsonBody(t, map[string]any{"body": body}))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("force overwrite %d: %d %s", i, rec.Code, rec.Body.String())
+		}
+	}
+
+	copies := conflictCopies(t, noteDirOf(e, u, created.ID))
+	if len(copies) != 2 {
+		t.Fatalf("conflict copies = %d, want 2 (one per forced overwrite): %v", len(copies), copies)
+	}
+	kept := map[string]bool{}
+	for _, path := range copies {
+		kept[readNoteFile(t, path).Body] = true
+	}
+	if !kept["v1"] || !kept["v2"] {
+		t.Fatalf("conflict copy bodies = %v, want the replaced v1 and v2", kept)
+	}
+	if doc := readNoteDoc(e, u, created.ID); doc.Body != "v3" || doc.Front.Revision != 3 {
+		t.Fatalf("live note = %q rev %d, want v3 rev 3", doc.Body, doc.Front.Revision)
 	}
 }
 

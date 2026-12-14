@@ -209,12 +209,25 @@ func (s *Server) getNote(w http.ResponseWriter, r *http.Request, u auth.User) {
 	if !ok {
 		return
 	}
+	if doc.Front.DeletedAt != nil {
+		// A trashed note is gone for every route except restore; restore is the
+		// only caller allowed to resolve it.
+		writeError(w, http.StatusNotFound, "not_found", "note not found")
+		return
+	}
 	writeNoteJSON(w, http.StatusOK, newNotePayload(doc))
 }
 
 func (s *Server) updateNote(w http.ResponseWriter, r *http.Request, u auth.User) {
+	unlock := s.lockNote(r.PathValue("id"))
+	defer unlock()
+
 	doc, path, ok := s.resolveNote(w, r, u)
 	if !ok {
+		return
+	}
+	if doc.Front.DeletedAt != nil {
+		writeError(w, http.StatusNotFound, "not_found", "note not found")
 		return
 	}
 
@@ -278,18 +291,21 @@ func (s *Server) updateNote(w http.ResponseWriter, r *http.Request, u auth.User)
 }
 
 func (s *Server) deleteNote(w http.ResponseWriter, r *http.Request, u auth.User) {
+	unlock := s.lockNote(r.PathValue("id"))
+	defer unlock()
+
 	doc, path, ok := s.resolveNote(w, r, u)
 	if !ok {
 		return
 	}
 	if doc.Front.DeletedAt != nil {
-		// Already in the trash: deleting is idempotent and must not bump the
-		// revision again.
-		w.WriteHeader(http.StatusNoContent)
+		writeError(w, http.StatusNotFound, "not_found", "note not found")
 		return
 	}
 
 	now := time.Now().UTC()
+	// Bump the revision on delete: an editor still holding the live revision
+	// must get a 412 instead of resurrecting the note with a stale save.
 	next := doc
 	next.Front.Revision = doc.Front.Revision + 1
 	next.Front.UpdatedAt = now
@@ -310,14 +326,17 @@ func (s *Server) deleteNote(w http.ResponseWriter, r *http.Request, u auth.User)
 // task, so restoring is just clearing deletedAt; Task 10 owns the physical
 // trash move and needs no HTTP change here.
 func (s *Server) handleRestore(w http.ResponseWriter, r *http.Request) {
-	if !requireMethods(w, r, http.MethodPost) {
-		return
-	}
 	u, ok := auth.UserFrom(r.Context())
 	if !ok {
 		writeError(w, http.StatusUnauthorized, "unauthorized", "authentication required")
 		return
 	}
+	if !requireMethods(w, r, http.MethodPost) {
+		return
+	}
+	unlock := s.lockNote(r.PathValue("id"))
+	defer unlock()
+
 	doc, path, ok := s.resolveNote(w, r, u)
 	if !ok {
 		return
@@ -328,6 +347,8 @@ func (s *Server) handleRestore(w http.ResponseWriter, r *http.Request) {
 	}
 
 	now := time.Now().UTC()
+	// Restore bumps the revision too, so a client that cached the trashed note's
+	// revision cannot keep saving against it after it comes back.
 	next := doc
 	next.Front.Revision = doc.Front.Revision + 1
 	next.Front.UpdatedAt = now
@@ -348,14 +369,17 @@ func (s *Server) handleRestore(w http.ResponseWriter, r *http.Request) {
 // still save its own copy. The new note is owned by the caller, copies the body
 // and the assets directory, and starts at revision 1 with a fresh ULID.
 func (s *Server) handleFork(w http.ResponseWriter, r *http.Request) {
-	if !requireMethods(w, r, http.MethodPost) {
-		return
-	}
 	u, ok := auth.UserFrom(r.Context())
 	if !ok {
 		writeError(w, http.StatusUnauthorized, "unauthorized", "authentication required")
 		return
 	}
+	if !requireMethods(w, r, http.MethodPost) {
+		return
+	}
+	unlock := s.lockNote(r.PathValue("id"))
+	defer unlock()
+
 	doc, path, ok := s.resolveNote(w, r, u)
 	if !ok {
 		return
@@ -413,6 +437,14 @@ func (s *Server) handleFork(w http.ResponseWriter, r *http.Request) {
 func (s *Server) resolveNote(w http.ResponseWriter, r *http.Request, u auth.User) (note.Doc, string, bool) {
 	id := r.PathValue("id")
 	if !note.ValidULID(id) {
+		writeError(w, http.StatusNotFound, "not_found", "note not found")
+		return note.Doc{}, "", false
+	}
+	if id != strings.ToUpper(id) {
+		// ULIDs are canonical uppercase Crockford base32. A lowercase id is not
+		// an alias: on a case-insensitive filesystem it would reach the same
+		// directory yet fail the front-matter identity check, so reject it here
+		// before any store or filesystem lookup.
 		writeError(w, http.StatusNotFound, "not_found", "note not found")
 		return note.Doc{}, "", false
 	}

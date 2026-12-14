@@ -86,10 +86,27 @@ func BackupConflict(path string, now time.Time) (string, error) {
 	defer src.Close()
 
 	dir := filepath.Dir(path)
-	dstPath := filepath.Join(dir, fmt.Sprintf("%s%d%s", conflictPrefix, now.Unix(), conflictSuffix))
-	dst, err := os.OpenFile(dstPath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, noteFileMode)
-	if err != nil {
-		return "", fmt.Errorf("note: backup %s: %w", path, err)
+	// O_EXCL keeps every backup: two forced overwrites in the same second must
+	// produce two copies (note.conflict-<unix>.md, then ...-1.md) instead of the
+	// second truncating the first, which is often the loser's only escape hatch.
+	base := fmt.Sprintf("%s%d", conflictPrefix, now.Unix())
+	var (
+		dstPath string
+		dst     *os.File
+	)
+	for n := 0; ; n++ {
+		name := base + conflictSuffix
+		if n > 0 {
+			name = fmt.Sprintf("%s-%d%s", base, n, conflictSuffix)
+		}
+		dstPath = filepath.Join(dir, name)
+		dst, err = os.OpenFile(dstPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, noteFileMode)
+		if err == nil {
+			break
+		}
+		if !errors.Is(err, os.ErrExist) {
+			return "", fmt.Errorf("note: backup %s: %w", path, err)
+		}
 	}
 	cleanup := func() {
 		dst.Close()

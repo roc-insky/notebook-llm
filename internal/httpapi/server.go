@@ -3,6 +3,7 @@ package httpapi
 import (
 	"net/http"
 	"strings"
+	"sync"
 
 	"notebook/internal/auth"
 	"notebook/internal/config"
@@ -21,6 +22,21 @@ type Server struct {
 	db      *store.DB
 	limiter *loginLimiter
 	handler http.Handler
+
+	// noteLocks serializes the read-modify-write of one note. The API is a
+	// single-process writer, so a per-id mutex closes the lost-update window
+	// between reading the current revision and renaming the new file into
+	// place. Entries are never evicted: deleting a lock that another goroutine
+	// is about to wait on would reintroduce the race it prevents.
+	noteLocks sync.Map // map[string]*sync.Mutex
+}
+
+// lockNote takes the per-note write lock and returns its release function.
+func (s *Server) lockNote(id string) func() {
+	m, _ := s.noteLocks.LoadOrStore(id, &sync.Mutex{})
+	mu := m.(*sync.Mutex)
+	mu.Lock()
+	return mu.Unlock
 }
 
 // New builds the HTTP handler. Routes that mutate state pass through the
