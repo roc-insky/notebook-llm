@@ -94,11 +94,11 @@ if (article) {
     await renderMermaid(sources, myToken);
   };
 
-  const unavailable = () => {
+  const unavailable = (reason?: string) => {
     token += 1;
     const note = document.createElement("p");
     note.className = "preview-unavailable";
-    note.textContent = "预览暂不可用";
+    note.textContent = reason || "预览暂不可用";
     article.replaceChildren(note);
   };
 
@@ -115,10 +115,10 @@ if (article) {
 
   window.addEventListener("message", (event) => {
     if (event.origin !== location.origin || event.source !== window.parent) return;
-    const data = event.data as { type?: unknown; html?: unknown } | null;
+    const data = event.data as { type?: unknown; html?: unknown; reason?: unknown } | null;
     if (!data || typeof data !== "object") return;
     if (data.type === "unavailable") {
-      unavailable();
+      unavailable(typeof data.reason === "string" ? data.reason : undefined);
       return;
     }
     if (data.type === "render" && typeof data.html === "string") {

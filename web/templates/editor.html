@@ -5,6 +5,7 @@
     <input class="note-title-input" id="note-title" type="text" value="{{.Note.Title}}" aria-label="标题" maxlength="200" placeholder="未命名">
     <span class="word-count" id="word-count" aria-hidden="true"></span>
     <span class="render-badge" id="render-badge" data-status="{{.Note.RenderStatus}}">{{.Note.RenderLabel}}</span>
+    <button class="btn-quiet" type="button" id="render-retry" hidden>重试生成</button>
     <span class="save-state idle" id="save-state" data-state="saved" role="status" aria-live="polite"></span>
     <button class="btn-quiet" type="button" id="save-now" title="保存（⌘S）">保存</button>
     <a class="view-link" href="{{.Note.ArtifactURL}}" target="_blank" rel="noopener" id="view-link" aria-label="在新标签页查看成品">看</a>

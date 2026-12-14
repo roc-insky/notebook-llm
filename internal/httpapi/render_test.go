@@ -177,4 +177,3 @@ func TestRenderStatusReportsEffectiveState(t *testing.T) {
 		t.Fatalf("anonymous GET = %d, want 401", rec.Code)
 	}
 }
-

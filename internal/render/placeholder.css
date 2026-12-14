@@ -66,6 +66,7 @@ pre.mermaid-src { font-size: 13px; color: var(--ink-2); }
 .footnotes ol { padding-left: 1.4em; }
 .footnote-backref { text-decoration: none; }
 .pending { color: var(--ink-2); font-size: 15px; }
+.render-error { margin: 1em 0; padding: .8em 1em; background: var(--code-bg); border-radius: 3px; font-size: 13px; white-space: pre-wrap; overflow-wrap: anywhere; color: var(--ink-2); }
 @media print {
   html, body { background: #fff; color: #000; }
   body { padding: 0; }

@@ -8,6 +8,7 @@ package httpapi_test
 
 import (
 	"bytes"
+	"context"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -231,6 +232,38 @@ func TestArtifactPlaceholderWhileIndexMissing(t *testing.T) {
 	}
 	if !strings.Contains(rec.Body.String(), "&lt;script&gt;") {
 		t.Fatalf("escaped title missing:\n%s", rec.Body.String())
+	}
+}
+
+// TestArtifactFailedRenderIsStated: a note with no artifact whose last render
+// failed must not keep promising "正文生成中" with a refresh every three seconds.
+// The reader gets the failure once, and the owner gets the reason on the page.
+func TestArtifactFailedRenderIsStated(t *testing.T) {
+	e := newTestServer(t)
+	alice := e.newUser("alice", "pw", "")
+	n := e.createNote(alice, "坏掉的图表", "body")
+	if _, err := e.DB.Exec(context.Background(),
+		"UPDATE notes SET render_status = 'failed', render_error = ? WHERE id = ?",
+		"chromium <missing>", n.ID); err != nil {
+		t.Fatalf("mark failed: %v", err)
+	}
+
+	rec := serveAs(e, alice, http.MethodGet, artifactPath(n.ID))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("failed page: %d %s, want 200", rec.Code, rec.Body.String())
+	}
+	assertArtifactHeaders(t, rec)
+	body := rec.Body.String()
+	for _, want := range []string{"坏掉的图表", "渲染失败", "chromium &lt;missing&gt;"} {
+		if !strings.Contains(body, want) {
+			t.Errorf("failed page missing %q: %s", want, body)
+		}
+	}
+	if strings.Contains(body, "http-equiv=\"refresh\"") {
+		t.Error("failed page still auto-refreshes, promising a page that is not coming")
+	}
+	if strings.Contains(body, "<script>") {
+		t.Errorf("failed page contains a script:\n%s", body)
 	}
 }
 

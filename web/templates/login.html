@@ -15,7 +15,8 @@
       </div>
       <button class="btn btn-primary" type="submit">登录</button>
     </form>
-    <p class="hint">忘记密码请联系管理员</p>
+    {{if .Empty}}<p class="hint">还没有任何账号。在服务器上运行 <code>notebook user add -username 你的名字 -admin</code> 创建第一个账号。</p>
+    {{else}}<p class="hint">忘记密码请联系管理员</p>{{end}}
   </div>
 </main>
 {{end}}

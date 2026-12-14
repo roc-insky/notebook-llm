@@ -50,8 +50,8 @@ func TestLoginPageIsAnonymous(t *testing.T) {
 		t.Fatalf("status = %d, want 200", rec.Code)
 	}
 	body := rec.Body.String()
-	if !strings.Contains(body, "忘记密码请联系管理员") {
-		t.Fatalf("login page missing the password hint")
+	if !strings.Contains(body, "还没有任何账号") || !strings.Contains(body, "notebook user add") {
+		t.Fatalf("empty install must explain how to create the first account")
 	}
 	if !strings.Contains(body, `name="next" value="/edit/abc"`) {
 		t.Fatalf("login page lost the next target")
@@ -253,11 +253,32 @@ func TestListAndEditorPages(t *testing.T) {
 	}
 }
 
+func TestLoginPageHintWithAccounts(t *testing.T) {
+	e := newTestServer(t)
+	e.newUser("alice", "pw", "")
+	rec := serve(e, newRequest(e, http.MethodGet, "/login"))
+	body := rec.Body.String()
+	if !strings.Contains(body, "忘记密码请联系管理员") {
+		t.Fatalf("login page missing the password hint")
+	}
+	if strings.Contains(body, "还没有任何账号") {
+		t.Fatalf("login page claims an empty install with one account")
+	}
+}
+
+func TestPreviewFrameRequiresLogin(t *testing.T) {
+	e := newTestServer(t)
+	if rec := serve(e, newRequest(e, http.MethodGet, "/preview-frame")); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("anonymous preview frame = %d, want 401", rec.Code)
+	}
+}
+
 func TestPreviewFrameIsStandalone(t *testing.T) {
 	e := newTestServer(t)
+	alice := e.newUser("alice", "pw", "")
 	id := "01ARZ3NDEKTSV4RRFFQ69G5FAV"
 
-	rec := serve(e, newRequest(e, http.MethodGet, "/preview-frame?note="+id))
+	rec := serveAs(e, alice, http.MethodGet, "/preview-frame?note="+id)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d, want 200", rec.Code)
 	}
@@ -273,7 +294,7 @@ func TestPreviewFrameIsStandalone(t *testing.T) {
 		t.Fatalf("preview CSP must allow this origin to embed it: %q", csp)
 	}
 
-	rec = serve(e, newRequest(e, http.MethodGet, "/preview-frame"))
+	rec = serveAs(e, alice, http.MethodGet, "/preview-frame")
 	if !strings.Contains(rec.Body.String(), `data-assets-base=""`) {
 		t.Fatalf("preview frame without a note id should have no assets base")
 	}

@@ -38,8 +38,10 @@ const noteSummaryColumns = "id, user_id, title, created_at, updated_at, revision
 
 // UpsertNote writes n into the derived index. It is safe to call for both a
 // create and an update: the conflict clause rewrites the content columns and
-// never touches the render columns (rendered_revision, render_status,
-// render_error, render_started_at), which the render worker owns.
+// leaves rendered_revision alone. It does move the render bookkeeping when the
+// revision advances: content that changed invalidates both a ready artifact and
+// a recorded failure, so the row goes back to queued and the error clears. The
+// worker still owns the transitions after that (rendering -> ready/failed).
 //
 // The update is guarded by "excluded.revision >= notes.revision" so a slow
 // write can never roll the index back to an older revision; that refusal
@@ -67,7 +69,16 @@ func (db *DB) UpsertNote(ctx context.Context, n Note) error {
 			"body_text = excluded.body_text, "+
 			"deleted_at = excluded.deleted_at, "+
 			"size_bytes = excluded.size_bytes, "+
-			"has_mermaid = excluded.has_mermaid "+
+			"has_mermaid = excluded.has_mermaid, "+
+			// A newer revision means the note's content changed, so any earlier
+			// render result (ready or failed) describes text that no longer
+			// exists. Queue the new revision here instead of waiting for the
+			// worker: without this, a failed render would stick forever, and a
+			// note saved after the renderer is fixed would keep serving the old
+			// artifact with the old error.
+			"render_status = CASE WHEN excluded.revision > notes.revision THEN 'queued' ELSE notes.render_status END, "+
+			"render_error = CASE WHEN excluded.revision > notes.revision THEN NULL ELSE notes.render_error END, "+
+			"render_started_at = CASE WHEN excluded.revision > notes.revision THEN NULL ELSE notes.render_started_at END "+
 			"WHERE excluded.revision >= notes.revision",
 		n.ID, n.UserID, n.Title, formatTime(n.CreatedAt), formatTime(n.UpdatedAt), n.Revision,
 		n.BodyText, nullableTime(n.DeletedAt), n.SizeBytes, boolToInt(n.HasMermaid))

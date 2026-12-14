@@ -410,6 +410,25 @@ func (s *Server) handleRestore(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "internal_error", "internal error")
 		return
 	}
+	if liveHas {
+		// A render that raced a delete can leave the live directory behind with
+		// only index.html in it. note.md is the truth, so a directory without it
+		// is an orphan: keeping it would make this restore a permanent 409 that
+		// no refresh can fix. Remove it and fall back to the trashed copy.
+		if _, err := os.Stat(filepath.Join(liveDir, noteFileName)); errors.Is(err, fs.ErrNotExist) {
+			slog.Warn("removing orphan note directory without note.md", "note", id)
+			if err := os.RemoveAll(liveDir); err != nil {
+				slog.Error("remove orphan note directory", "note", id, "error", err)
+				writeError(w, http.StatusInternalServerError, "internal_error", "internal error")
+				return
+			}
+			liveHas = false
+		} else if err != nil {
+			slog.Error("stat note.md while restoring", "note", id, "error", err)
+			writeError(w, http.StatusInternalServerError, "internal_error", "internal error")
+			return
+		}
+	}
 	if liveHas && trashHas {
 		// Never merge or guess: a live directory and a trashed copy of the same
 		// note is a state only a human should resolve.

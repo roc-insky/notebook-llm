@@ -96,8 +96,8 @@ func newWorkerEnv(t *testing.T) *workerEnv {
 	return &workerEnv{t: t, dataDir: dir, db: db, mm: mm, w: w}
 }
 
-// save writes note.md and indexes it, exactly like the HTTP layer: content
-// columns only, render columns untouched.
+// save writes note.md and indexes it, exactly like the HTTP layer: it goes
+// through store.UpsertNote, so a new revision also requeues the render.
 func (f *workerEnv) save(id string, rev int, body string) {
 	f.t.Helper()
 	dir, err := note.NoteDir(f.dataDir, workerTestUser, id)
@@ -339,8 +339,12 @@ func TestWorkerCASRefusesStaleWriteBack(t *testing.T) {
 	if r.rendered.Valid {
 		t.Fatalf("rendered_revision = %d, want NULL", r.rendered.Int64)
 	}
-	if r.status != "rendering" {
-		t.Fatalf("status = %q, want rendering until the caller requeues", r.status)
+	// Saving revision 2 also moves the row back to queued: the render result for
+	// revision 1 is stale by definition, so the worker must not treat it as
+	// publishing anything. (MarkRenderQueued below is then a no-op, kept to prove
+	// the caller's requeue path stays harmless.)
+	if r.status != "queued" {
+		t.Fatalf("status = %q, want queued after a newer save", r.status)
 	}
 
 	if err := f.db.MarkRenderQueued(context.Background(), workerTestNote); err != nil {
@@ -348,6 +352,33 @@ func TestWorkerCASRefusesStaleWriteBack(t *testing.T) {
 	}
 	if got := f.renderState(workerTestNote).status; got != "queued" {
 		t.Fatalf("status after requeue = %q, want queued", got)
+	}
+}
+
+// TestWorkerDoesNotRecreateDeletedNoteDir covers a delete that lands between
+// the pre-write re-read and the write. The worker does not hold the HTTP layer's
+// per-note lock, and note.WriteFileAtomic creates its parent directory, so an
+// unguarded write would resurrect data/notes/<user>/<id> with a stray
+// index.html and a restore would then conflict forever. The worker must requeue
+// and leave the filesystem alone instead.
+func TestWorkerDoesNotRecreateDeletedNoteDir(t *testing.T) {
+	f := newWorkerEnv(t)
+	f.save(workerTestNote, 1, "v1")
+	dir := filepath.Dir(f.notePath(workerTestNote))
+	f.w.testHookAfterReread = func() {
+		if err := os.RemoveAll(dir); err != nil {
+			t.Errorf("simulate delete: %v", err)
+		}
+	}
+
+	if found, err := f.w.processNext(context.Background()); err != nil || !found {
+		t.Fatalf("processNext = %v, %v; want the job", found, err)
+	}
+	if r := f.renderState(workerTestNote); r.status != "queued" || r.rendered.Valid {
+		t.Fatalf("render row = %+v, want queued with no artifact", r)
+	}
+	if _, err := os.Stat(dir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("worker recreated the deleted note directory: %v", err)
 	}
 }
 
@@ -510,8 +541,17 @@ func TestWorkerRendersReadyRowWithNewerRevision(t *testing.T) {
 	}
 
 	f.save(workerTestNote, 2, "v2")
+	if r := f.renderState(workerTestNote); r.status != "queued" || r.rendered.Int64 != 1 || r.revision != 2 {
+		t.Fatalf("after rev2 save: %+v, want queued rendered=1 revision=2", r)
+	}
+	// A row can also be ready-and-stale (a save that predates the requeue-on-save
+	// rule, or a restored index). The pending predicate must still pick it up.
+	if _, err := f.db.Exec(context.Background(),
+		"UPDATE notes SET render_status = 'ready' WHERE id = ?", workerTestNote); err != nil {
+		t.Fatalf("flip row to ready: %v", err)
+	}
 	if r := f.renderState(workerTestNote); r.status != "ready" || r.rendered.Int64 != 1 || r.revision != 2 {
-		t.Fatalf("after rev2 save: %+v, want ready rendered=1 revision=2", r)
+		t.Fatalf("after flip: %+v, want ready rendered=1 revision=2", r)
 	}
 
 	if found, err := f.w.processNext(context.Background()); err != nil || !found {

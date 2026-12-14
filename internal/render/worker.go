@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"html"
 	"log/slog"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -54,7 +55,7 @@ const (
 
 	// revisionOutOfSyncMessage is the render_error shown when the retry budget
 	// above is exhausted; it names the only repair path.
-	revisionOutOfSyncMessage = "revision out of sync; run notebook reindex"
+	revisionOutOfSyncMessage = "revision out of sync; stop the service and run notebook reindex"
 
 	// maxRenderErrorBytes bounds render_error. It is shown to the owner, so it
 	// must stay useful but never become a log dump.
@@ -278,9 +279,25 @@ func (w *Worker) render(ctx context.Context, job store.RenderJob) error {
 		hook()
 	}
 
+	// Deleting a note moves its directory to the trash, and the worker does not
+	// hold the HTTP layer's per-note lock, so the directory can vanish between
+	// the re-read above and the write below. Refuse to recreate it: an index.html
+	// with no note.md would resurrect data/notes/<user>/<id>, and a later restore
+	// would then dead-end on "note directory already exists".
+	if _, err := os.Stat(notePath); err != nil {
+		return w.requeue(ctx, job)
+	}
 	indexPath := filepath.Join(dir, "index.html")
 	if err := note.WriteFileAtomic(indexPath, page, 0o600); err != nil {
 		return w.fail(ctx, job, fmt.Errorf("write index.html: %w", err))
+	}
+	// The same race can land after the write. Undo the artifact rather than leave
+	// an orphan directory behind; os.Remove on a directory only succeeds when it
+	// is empty, so a concurrent save's files are never touched.
+	if _, err := os.Stat(notePath); err != nil {
+		_ = os.Remove(indexPath)
+		_ = os.Remove(dir)
+		return w.requeue(ctx, job)
 	}
 
 	// CAS after writing: the DB update is conditional on the row still being at

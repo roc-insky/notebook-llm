@@ -58,7 +58,14 @@ func (s *Server) handleRenderStatus(w http.ResponseWriter, r *http.Request, u au
 	}
 
 	state, err := s.db.RenderStateByID(r.Context(), doc.Front.ID)
-	if err != nil {
+	switch {
+	case errors.Is(err, store.ErrNotFound):
+		// The note exists on disk (resolveNote proved it) but has no index row:
+		// indexNote is best-effort, so this is a known, repairable state, not a
+		// server error. Report "queued" — reindex or the next save restores the
+		// row and the worker builds the artifact.
+		state = store.RenderState{}
+	case err != nil:
 		slog.Error("read render state", "note", doc.Front.ID, "error", err)
 		writeError(w, http.StatusInternalServerError, "internal_error", "internal error")
 		return

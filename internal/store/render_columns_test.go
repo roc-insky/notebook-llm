@@ -164,3 +164,65 @@ func TestSyncRevisionFromFileRejectsInvalidFrontMatter(t *testing.T) {
 		t.Fatalf("row = %+v, %v; want revision 1 untouched", n, err)
 	}
 }
+
+// TestUpsertNoteRequeuesFailedRenderOnNewRevision is the fix for the dead end
+// where a single failed render (bad chromium path, for instance) stuck a note
+// forever: the rendered artifact was old, the row said "failed", and only a
+// manual API call could ever reset it. A save is a new input, so it must queue
+// the new revision and clear the recorded failure.
+func TestUpsertNoteRequeuesFailedRenderOnNewRevision(t *testing.T) {
+	db := openTestDB(t)
+	ctx := context.Background()
+	now := time.Date(2026, 12, 14, 10, 0, 0, 0, time.UTC)
+
+	if err := db.UpsertNote(ctx, store.Note{
+		ID: syncTestNoteID, UserID: "u1", Title: "t", CreatedAt: now, UpdatedAt: now, Revision: 1,
+	}); err != nil {
+		t.Fatalf("UpsertNote rev1: %v", err)
+	}
+	if _, err := db.Exec(ctx,
+		"UPDATE notes SET render_status = 'failed', render_error = 'boom', "+
+			"render_started_at = ?, rendered_revision = 1 WHERE id = ?",
+		now.Format(time.RFC3339), syncTestNoteID); err != nil {
+		t.Fatalf("mark failed: %v", err)
+	}
+
+	later := now.Add(time.Minute)
+	if err := db.UpsertNote(ctx, store.Note{
+		ID: syncTestNoteID, UserID: "u1", Title: "t2", CreatedAt: now, UpdatedAt: later, Revision: 2,
+	}); err != nil {
+		t.Fatalf("UpsertNote rev2: %v", err)
+	}
+
+	var status string
+	var errText, started sql.NullString
+	var rendered sql.NullInt64
+	if err := db.QueryRowContext(ctx,
+		"SELECT render_status, render_error, render_started_at, rendered_revision FROM notes WHERE id = ?",
+		syncTestNoteID).Scan(&status, &errText, &started, &rendered); err != nil {
+		t.Fatalf("read row: %v", err)
+	}
+	if status != "queued" {
+		t.Fatalf("render_status = %q, want queued after a new revision", status)
+	}
+	if errText.Valid || started.Valid {
+		t.Fatalf("error/started = %v/%v, want both cleared", errText, started)
+	}
+	if !rendered.Valid || rendered.Int64 != 1 {
+		t.Fatalf("rendered_revision = %+v, want the last good artifact kept at 1", rendered)
+	}
+
+	// A same-revision upsert (reindex replaying the same file) must not disturb
+	// a row the worker owns.
+	if _, err := db.Exec(ctx, "UPDATE notes SET render_status = 'rendering' WHERE id = ?", syncTestNoteID); err != nil {
+		t.Fatalf("mark rendering: %v", err)
+	}
+	if err := db.UpsertNote(ctx, store.Note{
+		ID: syncTestNoteID, UserID: "u1", Title: "t2", CreatedAt: now, UpdatedAt: later, Revision: 2,
+	}); err != nil {
+		t.Fatalf("UpsertNote same revision: %v", err)
+	}
+	if status, _ = syncTestRenderColumns(t, db); status != "rendering" {
+		t.Fatalf("render_status = %q, want rendering untouched by a same-revision upsert", status)
+	}
+}

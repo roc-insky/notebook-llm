@@ -38,6 +38,7 @@ function start(root: HTMLElement) {
   const stateEl = document.getElementById("save-state") as HTMLElement;
   const saveButton = document.getElementById("save-now") as HTMLButtonElement | null;
   const badge = document.getElementById("render-badge") as HTMLElement | null;
+  const retryButton = document.getElementById("render-retry") as HTMLButtonElement | null;
   const wordCount = document.getElementById("word-count") as HTMLElement | null;
   const panes = document.getElementById("panes") as HTMLElement;
   const banner = document.getElementById("conflict-banner") as HTMLElement;
@@ -167,7 +168,34 @@ function start(root: HTMLElement) {
     };
     badge.dataset.status = status;
     badge.textContent = labels[status] ?? "待更新";
+    // 失败之后唯一能做的事是重来一次，入口就放在徽标旁边，而不是让人去找文档。
+    if (retryButton) retryButton.hidden = status !== "failed";
   };
+
+  // 页面是服务端渲染的：徽标和重试入口的初始状态得按 data-status 摆一次，
+  // 否则一条早已失败的笔记要等到下一次保存或轮询才会出现「重试生成」。
+  if (badge?.dataset.status) setBadge(badge.dataset.status);
+
+  // 重试走和自动保存相同的队列：POST 只是把这一版重新排上，工人在后台渲染。
+  retryButton?.addEventListener("click", async () => {
+    retryButton.disabled = true;
+    try {
+      const res = await fetch(`/api/notes/${encodeURIComponent(noteId)}/render`, {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "X-Requested-With": "fetch" },
+      });
+      if (res.ok) {
+        if (badge) badge.title = "";
+        setBadge("queued");
+        pollRenderStatus();
+      }
+    } catch {
+      // 网络失败就保持原状，用户可以再点一次。
+    } finally {
+      retryButton.disabled = false;
+    }
+  });
 
   // 保存之后成品还在队列里，徽标不能一直停在「待更新」：轮询渲染状态，
   // 直到就绪、失败，或者用户又改了（新的一次保存会重新开始）。
@@ -368,9 +396,9 @@ function start(root: HTMLElement) {
   let previewHtml: string | null = null;
   let previewMermaid: string[] = [];
 
-  const markPreviewUnavailable = () => {
+  const markPreviewUnavailable = (reason?: string) => {
     previewBroken = true;
-    preview.contentWindow?.postMessage({ type: "unavailable" }, location.origin);
+    preview.contentWindow?.postMessage({ type: "unavailable", reason }, location.origin);
   };
 
   const sendPreview = () => {
@@ -394,6 +422,17 @@ function start(root: HTMLElement) {
       });
       if (res.status === 404 || res.status === 405 || res.status === 501) {
         markPreviewUnavailable();
+        return;
+      }
+      if (res.status === 413) {
+        // 服务端对预览有 256 KiB 上限。静默冻结预览会让人以为编辑器坏了，
+        // 所以把原因写进预览框。previewBroken 保持 false，正文缩小后下一次
+        // 输入会重新请求并恢复预览。
+        previewBody = null;
+        preview.contentWindow?.postMessage(
+          { type: "unavailable", reason: "正文超过 256 KB，预览已暂停。缩短后会自动恢复。" },
+          location.origin,
+        );
         return;
       }
       if (!res.ok) return;

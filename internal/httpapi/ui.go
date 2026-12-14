@@ -225,6 +225,10 @@ type loginPage struct {
 	Error    string
 	Next     string
 	Username string
+	// Empty is true when no account exists yet. A fresh install has no way to
+	// sign in from the browser, so the page has to say how to create the first
+	// user instead of letting the operator guess.
+	Empty bool
 }
 
 func (s *Server) handleLoginPage(w http.ResponseWriter, r *http.Request) {
@@ -241,12 +245,19 @@ func (s *Server) renderLogin(w http.ResponseWriter, r *http.Request, status int,
 		http.Error(w, "页面渲染失败", http.StatusInternalServerError)
 		return
 	}
+	empty := false
+	if s.db != nil {
+		if users, err := s.db.ListUsers(r.Context()); err == nil && len(users) == 0 {
+			empty = true
+		}
+	}
 	writePage(w, status, "login", fmt.Sprintf(appCSP, nonce), loginPage{
 		Title:    "登录 · 笔记",
 		Nonce:    nonce,
 		Error:    message,
 		Next:     safeNext(next),
 		Username: username,
+		Empty:    empty,
 	})
 }
 
@@ -702,6 +713,15 @@ type previewFrameData struct {
 }
 
 func (s *Server) handlePreviewFrame(w http.ResponseWriter, r *http.Request) {
+	// The frame renders markdown handed to it by the editor, so it is not a
+	// public document: an anonymous visitor has no reason to load it.
+	if _, ok := auth.UserFrom(r.Context()); !ok {
+		http.Error(w, "authentication required", http.StatusUnauthorized)
+		return
+	}
+	if !requireMethods(w, r, http.MethodGet, http.MethodHead) {
+		return
+	}
 	assetsBase := ""
 	if id := r.URL.Query().Get("note"); note.ValidULID(id) {
 		// Relative image sources in the rendered markdown are served by the

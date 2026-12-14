@@ -54,6 +54,27 @@ func Placeholder(title string) []byte {
 	return b.Bytes()
 }
 
+// Failed is the page served when a note has no artifact and the last render
+// failed. The placeholder's auto-refresh would promise a page that is never
+// coming; this one states the failure once and leaves reloading to the reader.
+// It carries no script and no error details beyond the escaped message.
+func Failed(title, detail string) []byte {
+	var b bytes.Buffer
+	b.Grow(len(placeholderCSS) + len(detail) + 2048)
+	writeHead(&b, title, "")
+	writeStyle(&b, placeholderCSS)
+	b.WriteString("</head>\n<body>\n<main>\n<h1>")
+	b.WriteString(html.EscapeString(title))
+	b.WriteString("</h1>\n<p class=\"pending\">这一页还没能生成：渲染失败了。</p>\n")
+	if detail != "" {
+		b.WriteString("<pre class=\"render-error\">")
+		b.WriteString(html.EscapeString(detail))
+		b.WriteString("</pre>\n")
+	}
+	b.WriteString("<p class=\"pending\">修好之后在编辑器里点「重试」，或保存一次笔记。</p>\n</main>\n</body>\n</html>\n")
+	return b.Bytes()
+}
+
 // writeHead writes the doctype through the title element; the inline
 // stylesheet is written by writeStyle. extraHead is inserted last, so
 // Placeholder can add its refresh meta.

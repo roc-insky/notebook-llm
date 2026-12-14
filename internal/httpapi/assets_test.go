@@ -20,6 +20,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"notebook/internal/note"
 	"notebook/internal/store"
@@ -409,9 +410,22 @@ func TestRestoreConflictsWithExistingLiveDir(t *testing.T) {
 	if rec := serveAs(e, alice, http.MethodDelete, "/api/notes/"+n.ID); rec.Code != http.StatusNoContent {
 		t.Fatalf("delete = %d %s", rec.Code, rec.Body.String())
 	}
-	// Something now occupies the live path. Restore must never merge into it.
-	if err := os.MkdirAll(noteDirOf(e, alice, n.ID), 0o700); err != nil {
+	// Something now occupies the live path with a note.md of its own. Restore
+	// must never merge into a real live note.
+	live := noteDirOf(e, alice, n.ID)
+	if err := os.MkdirAll(live, 0o700); err != nil {
 		t.Fatalf("recreate live dir: %v", err)
+	}
+	now := time.Now().UTC()
+	conflict := note.Doc{
+		Front: note.Front{
+			ID: n.ID, Title: "conflict", Owner: alice.ID,
+			CreatedAt: now, UpdatedAt: now, Revision: 4,
+		},
+		Body: "a newer live copy",
+	}
+	if _, err := note.WriteAtomic(filepath.Join(live, noteFileName), conflict); err != nil {
+		t.Fatalf("write live note: %v", err)
 	}
 	rec := serveAs(e, alice, http.MethodPost, "/api/notes/"+n.ID+"/restore")
 	if rec.Code != http.StatusConflict {
@@ -420,6 +434,35 @@ func TestRestoreConflictsWithExistingLiveDir(t *testing.T) {
 	// The trashed copy is untouched.
 	if doc := readNoteFile(t, filepath.Join(trashDirOf(e, alice, n.ID), noteFileName)); doc.Front.DeletedAt == nil {
 		t.Fatal("failed restore damaged the trashed note")
+	}
+}
+
+func TestRestoreRemovesOrphanLiveDirWithoutNote(t *testing.T) {
+	e := newTestServer(t)
+	alice := e.newUser("alice", "pw", "")
+	n := e.createNote(alice, "orphan", "body")
+	if rec := serveAs(e, alice, http.MethodDelete, "/api/notes/"+n.ID); rec.Code != http.StatusNoContent {
+		t.Fatalf("delete = %d %s", rec.Code, rec.Body.String())
+	}
+	// A render that raced the delete can leave this behind: index.html and no
+	// note.md. It is not a live note, so it must not block the restore forever.
+	live := noteDirOf(e, alice, n.ID)
+	if err := os.MkdirAll(live, 0o700); err != nil {
+		t.Fatalf("recreate live dir: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(live, "index.html"), []byte("stale"), 0o600); err != nil {
+		t.Fatalf("write orphan artifact: %v", err)
+	}
+
+	rec := serveAs(e, alice, http.MethodPost, "/api/notes/"+n.ID+"/restore")
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("restore over orphan dir = %d %s, want 201", rec.Code, rec.Body.String())
+	}
+	if doc := readNoteFile(t, filepath.Join(live, noteFileName)); doc.Front.DeletedAt != nil {
+		t.Fatal("restore must clear deletedAt in the front matter")
+	}
+	if _, err := os.Stat(filepath.Join(live, "index.html")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("orphan artifact survived the restore: %v", err)
 	}
 }
 

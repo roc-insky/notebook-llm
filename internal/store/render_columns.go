@@ -76,4 +76,3 @@ func (db *DB) RenderStateByID(ctx context.Context, id string) (RenderState, erro
 	}
 	return state, nil
 }
-

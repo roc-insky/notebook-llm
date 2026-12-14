@@ -151,16 +151,18 @@ func (db *DB) DeleteNoteRowIfDeleted(ctx context.Context, id string, deletedAt t
 	return n > 0, nil
 }
 
-// QueueStaleRenders marks every live note whose artifact is missing or older
-// than its revision as queued. This is the convergence step after a restore:
-// rendered_revision is derived from an artifact that may not have come back
-// with the backup, so any disagreement is repaired by the worker.
+// QueueStaleRenders marks every live note whose artifact is missing, older than
+// its revision, or whose last render failed as queued. This is the convergence
+// step after a restore and the repair behind `notebook render -stale`: a failed
+// render is otherwise only retried through the per-note API, which the CLI
+// cannot reach while the service holds the data directory.
 func (db *DB) QueueStaleRenders(ctx context.Context) (int64, error) {
 	res, err := db.ExecContext(ctx, `
 		UPDATE notes
 		SET render_status = 'queued', render_started_at = NULL, render_error = NULL
 		WHERE deleted_at IS NULL
-		  AND (rendered_revision IS NULL OR rendered_revision != revision)`)
+		  AND (rendered_revision IS NULL OR rendered_revision != revision
+		       OR render_status = 'failed')`)
 	if err != nil {
 		return 0, fmt.Errorf("queue stale renders: %w", err)
 	}

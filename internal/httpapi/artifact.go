@@ -147,6 +147,16 @@ func (s *Server) serveArtifactPage(w http.ResponseWriter, r *http.Request, doc n
 		http.ServeFile(w, r, indexPath)
 		return
 	}
+	// A failed render never produces a page, and the placeholder's automatic
+	// refresh would promise one forever. Say so instead, once: the reader (and
+	// the owner in the editor) can retry from there.
+	if s.db != nil {
+		if state, err := s.db.RenderStateByID(r.Context(), doc.Front.ID); err == nil && state.Status == "failed" {
+			http.ServeContent(w, r, artifactFileName, time.Time{},
+				bytes.NewReader(render.Failed(doc.Front.Title, state.RenderError)))
+			return
+		}
+	}
 	// The placeholder is generated per request: it carries the note title, and
 	// holding it in memory would only cache a title that is about to change.
 	http.ServeContent(w, r, artifactFileName, time.Time{},
