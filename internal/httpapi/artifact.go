@@ -23,6 +23,7 @@ import (
 	"path"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
 	"notebook/internal/auth"
@@ -187,18 +188,57 @@ func (s *Server) handleAsset(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Preflight the request through the same filesystem the FileServer will use.
+	// Invalid names, symlinks and directories become 404s in the JSON envelope
+	// the rest of the API speaks, rather than FileServer's plain-text 404 or a
+	// directory listing.
+	name := r.PathValue("name")
+	resolved, err := fsys.resolve("/" + name)
+	var info os.FileInfo
+	if err == nil {
+		info, err = os.Lstat(resolved)
+		if err == nil && (info.IsDir() || !info.Mode().IsRegular()) {
+			err = fs.ErrNotExist
+		}
+	}
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) || errors.Is(err, fs.ErrInvalid) {
+			writeError(w, http.StatusNotFound, "not_found", "asset not found")
+			return
+		}
+		slog.Error("resolve asset", "note", doc.Front.ID, "error", err)
+		writeError(w, http.StatusInternalServerError, "internal_error", "internal error")
+		return
+	}
+
 	h := w.Header()
 	h.Set("X-Content-Type-Options", "nosniff")
 	// Uploads replace files in place under the same name, so the browser must
 	// revalidate instead of keeping a stale copy of an asset that has changed.
 	h.Set("Cache-Control", "no-cache")
-	if inlineAssetExts[strings.ToLower(path.Ext(r.PathValue("name")))] {
+	if inlineAssetExts[strings.ToLower(path.Ext(name))] {
 		h.Set("Content-Disposition", "inline")
 	} else {
 		h.Set("Content-Disposition", "attachment")
 	}
+	// http.FileServer treats a name ending in index.html as a directory index
+	// and redirects it to "./", which would hand a browser a directory URL and
+	// lose a file the page references by name. Every name here is just a file,
+	// so that one is served directly.
+	if path.Base(name) == "index.html" {
+		f, err := os.Open(resolved)
+		if err != nil {
+			slog.Error("open asset", "note", doc.Front.ID, "error", err)
+			writeError(w, http.StatusInternalServerError, "internal_error", "internal error")
+			return
+		}
+		defer f.Close()
+		http.ServeContent(w, r, path.Base(name), info.ModTime(), f)
+		return
+	}
 	// StripPrefix shifts the request into the note's assets directory; the
-	// filesystem below refuses anything that resolves outside it.
+	// filesystem below refuses anything that resolves outside it, and the only
+	// paths that reach this point are regular files.
 	http.StripPrefix(prefix, http.FileServer(fsys)).ServeHTTP(w, r)
 }
 
@@ -244,7 +284,22 @@ type assetFS struct {
 
 // newAssetFS opens dir for serving. A missing directory is reported as
 // fs.ErrNotExist so the caller can answer 404 rather than 500.
+//
+// The directory itself must be real: adopting a symlink here would make its
+// target the serving root, and everything under it would be served as if it
+// belonged to the note. Only the link is refused — symlinked ancestors are fine
+// and are normalized below.
 func newAssetFS(dir string) (assetFS, error) {
+	info, err := os.Lstat(dir)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return assetFS{}, fs.ErrNotExist
+		}
+		return assetFS{}, err
+	}
+	if info.Mode()&fs.ModeSymlink != 0 || !info.IsDir() {
+		return assetFS{}, fs.ErrNotExist
+	}
 	root, err := filepath.EvalSymlinks(dir)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
@@ -252,33 +307,61 @@ func newAssetFS(dir string) (assetFS, error) {
 		}
 		return assetFS{}, err
 	}
-	info, err := os.Stat(root)
-	if err != nil {
-		return assetFS{}, err
-	}
-	if !info.IsDir() {
-		return assetFS{}, fs.ErrNotExist
-	}
 	return assetFS{root: root}, nil
 }
 
-// Open implements http.FileSystem. http.FileServer calls it with a cleaned,
-// slash-separated path that starts with "/".
-func (a assetFS) Open(name string) (http.File, error) {
+// resolve maps a FileServer name to the real file behind it. Every refusal is
+// fs.ErrNotExist: the FileServer turns that into a 404, and no other error
+// should tell a caller what it does not need to know.
+//
+// A symlink is refused even when it points inside the assets directory. The
+// response disposition is chosen from the URL's extension while the content
+// type comes from the file's name, so x.png -> evil.html would otherwise be
+// served inline as HTML in the note's origin.
+func (a assetFS) resolve(name string) (string, error) {
 	rel := strings.TrimPrefix(name, "/")
 	if rel == "" || rel == "." {
-		return os.Open(a.root)
+		return a.root, nil
 	}
-	if !fs.ValidPath(rel) {
-		return nil, fs.ErrNotExist
+	// fs.ValidPath rejects dot-dot elements and empty ones, but accepts a NUL
+	// byte, which the OS then rejects with EINVAL.
+	if !fs.ValidPath(rel) || strings.ContainsRune(rel, 0) {
+		return "", fs.ErrNotExist
 	}
-	resolved, err := filepath.EvalSymlinks(filepath.Join(a.root, filepath.FromSlash(rel)))
+	want := filepath.Join(a.root, filepath.FromSlash(rel))
+	resolved, err := filepath.EvalSymlinks(want)
 	if err != nil {
-		// A dangling link and a missing file are both absent, which is how the
-		// FileServer turns them into a 404.
-		return nil, err
+		if errors.Is(err, fs.ErrNotExist) || errors.Is(err, fs.ErrInvalid) || errors.Is(err, syscall.EINVAL) {
+			return "", fs.ErrNotExist
+		}
+		return "", err
+	}
+	if resolved != want {
+		return "", fs.ErrNotExist
 	}
 	if !withinDir(a.root, resolved) {
+		return "", fs.ErrNotExist
+	}
+	return resolved, nil
+}
+
+// Open implements http.FileSystem. http.FileServer calls it with a cleaned,
+// slash-separated path that starts with "/". Directories are refused as well:
+// the route has no business serving a listing, and FileServer renders one for
+// any directory it is allowed to open.
+func (a assetFS) Open(name string) (http.File, error) {
+	resolved, err := a.resolve(name)
+	if err != nil {
+		return nil, err
+	}
+	info, err := os.Stat(resolved)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil, fs.ErrNotExist
+		}
+		return nil, err
+	}
+	if info.IsDir() || !info.Mode().IsRegular() {
 		return nil, fs.ErrNotExist
 	}
 	return os.Open(resolved)

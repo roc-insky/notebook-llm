@@ -325,12 +325,10 @@ func TestArtifactUploadedHTMLIsAttachment(t *testing.T) {
 		}
 	}
 
+	// A directory is not an asset: no listing, whatever the disposition says.
 	dir := serveAs(e, alice, http.MethodGet, artifactPath(n.ID)+"assets/")
-	if dir.Code != http.StatusOK {
-		t.Fatalf("assets directory: %d, want 200", dir.Code)
-	}
-	if got := dir.Header().Get("Content-Disposition"); got != "attachment" {
-		t.Fatalf("assets directory index: Content-Disposition = %q, want attachment", got)
+	if dir.Code != http.StatusNotFound {
+		t.Fatalf("assets directory: %d %s, want 404", dir.Code, dir.Body.String())
 	}
 }
 
@@ -395,18 +393,140 @@ func TestArtifactAssetSymlinkEscapeIsNotFound(t *testing.T) {
 		}
 	}
 
-	// The rule is containment, not "no symlinks": a link that resolves inside
-	// the note's assets directory is still a legitimate asset.
+	// Even a link that stays inside the directory is refused. The disposition
+	// is chosen from the URL's extension while the content type comes from the
+	// file's name, so a link is a way to make one name mean another file.
 	real := writeAssetFile(e, alice, n.ID, "real.png", pngMagic)
 	if err := os.Symlink(real, filepath.Join(assetsDir, "alias.png")); err != nil {
 		t.Fatalf("symlink alias: %v", err)
 	}
 	rec := serveAs(e, alice, http.MethodGet, artifactPath(n.ID)+"assets/alias.png")
-	if rec.Code != http.StatusOK {
-		t.Fatalf("inside symlink: %d %s, want 200", rec.Code, rec.Body.String())
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("inside symlink: %d %s, want 404", rec.Code, rec.Body.String())
 	}
-	if !bytes.Equal(rec.Body.Bytes(), pngMagic) {
-		t.Fatalf("inside symlink bytes = %q", rec.Body.Bytes())
+	if bytes.Contains(rec.Body.Bytes(), pngMagic) {
+		t.Fatalf("inside symlink served the target: %q", rec.Body.Bytes())
+	}
+}
+
+// TestArtifactSymlinkedAssetCannotChangeType is the regression the review
+// asked for: x.png -> evil.html must not be served as inline PNG-ish content
+// while the body is HTML. The URL extension picks the disposition, so a link is
+// a way to make the URL name and the file name disagree; links are refused.
+func TestArtifactSymlinkedAssetCannotChangeType(t *testing.T) {
+	e := newTestServer(t)
+	alice := e.newUser("alice", "pw", "")
+	n := e.createNote(alice, "confused", "body")
+	assetsDir := filepath.Join(noteDirOf(e, alice, n.ID), assetsName)
+	payload := []byte("<!doctype html><script>alert(1)</script>")
+	writeAssetFile(e, alice, n.ID, "evil.html", payload)
+	if err := os.Symlink(filepath.Join(assetsDir, "evil.html"), filepath.Join(assetsDir, "x.png")); err != nil {
+		t.Fatalf("symlink x.png: %v", err)
+	}
+
+	rec := serveAs(e, alice, http.MethodGet, artifactPath(n.ID)+"assets/x.png")
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("x.png -> evil.html: %d %s, want 404", rec.Code, rec.Body.String())
+	}
+	if strings.Contains(rec.Body.String(), "<script>") {
+		t.Fatalf("symlinked asset served its HTML target: %s", rec.Body.String())
+	}
+	if got := rec.Header().Get("Content-Disposition"); strings.EqualFold(got, "inline") {
+		t.Fatalf("symlinked asset answered inline")
+	}
+}
+
+// TestArtifactSymlinkedAssetsDirectoryIs404: the assets directory itself must be
+// a real directory. Adopting a symlink as the serving root would serve whatever
+// it points at.
+func TestArtifactSymlinkedAssetsDirectoryIs404(t *testing.T) {
+	e := newTestServer(t)
+	alice := e.newUser("alice", "pw", "")
+	n := e.createNote(alice, "rootlink", "body")
+	assetsDir := filepath.Join(noteDirOf(e, alice, n.ID), assetsName)
+	if err := os.RemoveAll(assetsDir); err != nil {
+		t.Fatalf("clear assets: %v", err)
+	}
+	outside := t.TempDir()
+	const marker = "OUTSIDE-ASSETS-MARKER"
+	if err := os.WriteFile(filepath.Join(outside, "secret.txt"), []byte(marker), 0o600); err != nil {
+		t.Fatalf("write outside file: %v", err)
+	}
+	if err := os.Symlink(outside, assetsDir); err != nil {
+		t.Fatalf("symlink assets: %v", err)
+	}
+
+	for _, target := range []string{
+		artifactPath(n.ID) + "assets/secret.txt",
+		artifactPath(n.ID) + "assets/",
+	} {
+		rec := serveAs(e, alice, http.MethodGet, target)
+		if rec.Code != http.StatusNotFound {
+			t.Fatalf("GET %s: %d %s, want 404", target, rec.Code, rec.Body.String())
+		}
+		if strings.Contains(rec.Body.String(), marker) {
+			t.Fatalf("GET %s served content outside the note", target)
+		}
+	}
+}
+
+// TestArtifactDirectoryIs404: nothing under assets/ that resolves to a
+// directory is served, so FileServer never renders a listing and never redirects
+// a directory URL.
+func TestArtifactDirectoryIs404(t *testing.T) {
+	e := newTestServer(t)
+	alice := e.newUser("alice", "pw", "")
+	n := e.createNote(alice, "dirs", "body")
+	writeAssetFile(e, alice, n.ID, "sub/index.html", []byte("<!doctype html><script>alert(1)</script>"))
+
+	for _, target := range []string{
+		artifactPath(n.ID) + "assets/",
+		artifactPath(n.ID) + "assets/sub",
+		artifactPath(n.ID) + "assets/sub/",
+	} {
+		rec := serveAs(e, alice, http.MethodGet, target)
+		if rec.Code != http.StatusNotFound {
+			t.Fatalf("GET %s: %d %s, want 404", target, rec.Code, rec.Body.String())
+		}
+		code, _ := decodeErrorBody(t, rec)
+		if code != "not_found" {
+			t.Fatalf("GET %s: error code %q, want not_found (JSON envelope)", target, code)
+		}
+		if strings.Contains(rec.Body.String(), "<script>") {
+			t.Fatalf("GET %s listed the directory: %s", target, rec.Body.String())
+		}
+	}
+
+	// A file inside a directory is still an asset, with the download disposition.
+	rec := serveAs(e, alice, http.MethodGet, artifactPath(n.ID)+"assets/sub/index.html")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("nested file: %d %s, want 200", rec.Code, rec.Body.String())
+	}
+	if got := rec.Header().Get("Content-Disposition"); got != "attachment" {
+		t.Fatalf("nested file: Content-Disposition = %q, want attachment", got)
+	}
+}
+
+// TestArtifactInvalidAssetNamesAre404: names the filesystem cannot represent
+// (a NUL byte) are 404s in the JSON envelope, not 500s from EvalSymlinks.
+func TestArtifactInvalidAssetNamesAre404(t *testing.T) {
+	e := newTestServer(t)
+	alice := e.newUser("alice", "pw", "")
+	n := e.createNote(alice, "names", "body")
+	writeAssetFile(e, alice, n.ID, "pic.png", pngMagic)
+
+	for _, target := range []string{
+		artifactPath(n.ID) + "assets/pic.png%00.txt",
+		artifactPath(n.ID) + "assets/%00",
+	} {
+		rec := serveAs(e, alice, http.MethodGet, target)
+		if rec.Code != http.StatusNotFound {
+			t.Fatalf("GET %s: %d %s, want 404", target, rec.Code, rec.Body.String())
+		}
+		code, _ := decodeErrorBody(t, rec)
+		if code != "not_found" {
+			t.Fatalf("GET %s: error code %q, want not_found", target, code)
+		}
 	}
 }
 
