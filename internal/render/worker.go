@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"html"
 	"log/slog"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -91,6 +92,10 @@ type Worker struct {
 	// artifact rename. Tests use it to land a save inside that window;
 	// production never sets it.
 	testHookAfterReread func()
+
+	// imageClient performs remote image downloads. nil means the hardened
+	// default (public addresses only); tests inject an httptest client.
+	imageClient *http.Client
 }
 
 // NewWorker builds a render worker for the note tree under dataDir (the same
@@ -251,9 +256,23 @@ func (w *Worker) render(ctx context.Context, job store.RenderJob) error {
 		return w.syncRevisionFromFile(ctx, job, doc.Front)
 	}
 
-	body, mermaidSrcs, err := Markdown([]byte(doc.Body))
+	// A note deleted while it sat in the queue must not download anything: the
+	// assets would be written into a directory the trash move is about to take
+	// (or just took), and cleaning that up is the worker's job below. Checking
+	// here keeps the common case cheap.
+	if _, err := os.Stat(notePath); err != nil {
+		return w.requeue(ctx, job)
+	}
+	assetsDir := filepath.Join(dir, "assets")
+	images := NewImageFetcher(assetsDir)
+	images.Client = w.imageClient
+	body, mermaidSrcs, err := MarkdownWithImages(ctx, []byte(doc.Body), images)
 	if err != nil {
 		return w.fail(ctx, job, fmt.Errorf("markdown: %w", err))
+	}
+	for _, failure := range images.Failures() {
+		// Bounded by the fetcher's per-note cap; the page keeps the remote URL.
+		slog.Warn("render worker: remote image left remote", "note", job.NoteID, "detail", failure)
 	}
 
 	svgs, err := w.renderDiagrams(ctx, mermaidSrcs)
@@ -285,6 +304,7 @@ func (w *Worker) render(ctx context.Context, job store.RenderJob) error {
 	// with no note.md would resurrect data/notes/<user>/<id>, and a later restore
 	// would then dead-end on "note directory already exists".
 	if _, err := os.Stat(notePath); err != nil {
+		removeCreatedAssets(images.Created(), dir, assetsDir)
 		return w.requeue(ctx, job)
 	}
 	indexPath := filepath.Join(dir, "index.html")
@@ -296,7 +316,7 @@ func (w *Worker) render(ctx context.Context, job store.RenderJob) error {
 	// is empty, so a concurrent save's files are never touched.
 	if _, err := os.Stat(notePath); err != nil {
 		_ = os.Remove(indexPath)
-		_ = os.Remove(dir)
+		removeCreatedAssets(images.Created(), dir, assetsDir)
 		return w.requeue(ctx, job)
 	}
 
@@ -323,6 +343,19 @@ func (w *Worker) render(ctx context.Context, job store.RenderJob) error {
 	}
 	w.clearRevisionAttempts(job.NoteID)
 	return nil
+}
+
+// removeCreatedAssets undoes the downloads of a render that lost the note to a
+// concurrent delete. Only files this render created are removed: a cached image
+// belongs to an earlier render and the trash copy may still need nothing from
+// this directory. os.Remove on a directory only succeeds when it is empty, so a
+// concurrent save's files are never touched.
+func removeCreatedAssets(created []string, noteDir, assetsDir string) {
+	for _, path := range created {
+		_ = os.Remove(path)
+	}
+	_ = os.Remove(assetsDir)
+	_ = os.Remove(noteDir)
 }
 
 // markRenderReady runs the write-back CAS on a context detached from shutdown,

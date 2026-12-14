@@ -112,6 +112,10 @@ func newMarkdown() goldmark.Markdown {
 		goldmark.WithParserOptions(
 			parser.WithASTTransformers(
 				util.Prioritized(&mermaidTransformer{}, 100),
+				// After mermaid extraction, before URL filtering: the localizer
+				// only ever turns an absolute http(s) source into a relative
+				// assets/ path, which the filters then see as safe.
+				util.Prioritized(imageLocalizer{}, 150),
 				util.Prioritized(&linkAttributes{}, 200),
 			),
 		),

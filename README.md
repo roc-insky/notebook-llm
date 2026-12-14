@@ -5,6 +5,7 @@
 - 登录、多用户、每人只能看到自己的笔记；管理员在 `/admin/users` 建号、重置密码、停用账号。
 - 编辑器左写 Markdown、右实时预览（≥1024px 分栏，更窄时上下堆叠或切换）。
 - 成品页支持标题、表格、代码高亮（Chroma）、脚注、图片，以及保存时由无头 Chrome 渲染成内联 SVG 的 Mermaid 图。
+- 外链图片在渲染时下载进该笔记的 `assets/`，成品只引用本地副本；源 `note.md` 保留原始 URL。下载失败或响应不是图片时保留远端 URL（成品显示破图），只下载 http(s) 公网地址。
 - 保存是原子写：`note.md` 用临时文件 + fsync + rename 落盘，`data/` 里的正文与成品就是真相；`notebook.db` 存账号、会话、审计和**可重建的**笔记索引。
 
 ## 快速开始
@@ -29,7 +30,7 @@ data/
   notes/<userID>/<noteID>/
     note.md                        # 唯一真相：front-matter + 正文
     index.html                     # 渲染成品（零 JS，内联 CSS 与 SVG）
-    assets/                        # 上传的图片，文件名是 sha256 前 16 位 + slug + 真实扩展名
+    assets/                        # 上传与下载的外链图片，文件名是 sha256 前 16 位 + slug + 真实扩展名
   trash/<userID>/<noteID>/         # 回收站，同一套结构
   backups/<UTC 时间戳>/             # notebook backup 的快照
   notebook.lock                    # 数据目录 flock，保证同一时刻只有一个进程

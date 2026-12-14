@@ -259,6 +259,7 @@ deletedAt: null          # 非空即在回收站
 - **渲染失败是可见状态**：没有成品且 `render_status='failed'` 时，`/n/{id}/` 返回零 JS 的失败页（含 `render_error` 与重试指引），不再显示「正文生成中」。保存出新 revision、编辑器里的「重试生成」、或停服务后 `notebook render -stale` 都会把它重新排队。
 - **渲染器隔离**：每次渲染用独立 `--user-data-dir` 临时目录；host resolver 规则把一切外部主机映射为 NOTFOUND；单张 mermaid 失败只留占位符，整页失败保留旧成品。
 - **资产**：文件名 `<sha256 前 16>-<slug>.<ext>`，扩展名只来自内容嗅探；PNG/JPEG/WebP/GIF 之外一律 415（SVG 也在内）。
+- **外链图片**：渲染 worker（不是保存路径）把 `![x](https://…)` 下载进该笔记 `assets/`，成品改引用本地副本，源 `note.md` 保留原 URL。扩展名同样只来自嗅探；同一 URL 重渲直接按文件名复用，不需要 DB 或 sidecar，离线也能重渲。每篇 ≤32 张、单张 ≤10 MiB、单请求 10s、整轮 30s；失败保留原 URL 并记 warn，不伪造本地文件。SSRF：仅 http(s)、拒带凭据的 URL，连接时校验解析后的 IP（拒回环、私网、链路本地、CGNAT、组播、未指定与文档保留段），重定向 ≤3 且逐跳重验。预览端点不下载，所以编辑时外链图仍显示不出来。
 - **列表**：`?q=` 是 `title LIKE OR body_text LIKE`（转义 `%`/`_`），只有 `limit`（默认 50、上限 200），没有 cursor 分页。
 - **回收站**：不自动过期，`notebook purge -older-than DAYS`（默认 30）显式清理；`note.conflict-*.md` 不归 purge 管。
 - **备份**：快照 = `notebook.db`（VACUUM INTO）+ `notes.tar.zst`（只含 `notes/`，不含 `trash/`）+ `manifest.json`；保留 14 份；`-offsite DIR` 是对该目录的本地拷贝，不是远端同步。
