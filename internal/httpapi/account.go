@@ -218,7 +218,8 @@ func (s *Server) handleAccountSubmit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !auth.VerifyPassword(user.Hash, current) {
-		s.renderAccount(w, r, u, http.StatusForbidden, "wrong password", false)
+		// 表单是中文的，错误也得是中文；措辞仍不区分「密码错」和「账号没了」。
+		s.renderAccount(w, r, u, http.StatusForbidden, "当前密码不正确。", false)
 		return
 	}
 	if code, _ := validateNewPassword(current, next); code != "" {

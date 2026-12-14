@@ -286,7 +286,7 @@ func TestAccountFormRejectsInvalidInput(t *testing.T) {
 		wantStatus           int
 		wantSub              string
 	}{
-		{"wrong current", "not-the-password", "new-password-1", "new-password-1", http.StatusForbidden, "wrong password"},
+		{"wrong current", "not-the-password", "new-password-1", "new-password-1", http.StatusForbidden, "当前密码不正确"},
 		{"too short", "alice-pass-1", "short-123", "short-123", http.StatusBadRequest, "10"},
 		{"same as current", "alice-pass-1", "alice-pass-1", "alice-pass-1", http.StatusBadRequest, "相同"},
 		{"repeat mismatch", "alice-pass-1", "new-password-1", "new-password-2", http.StatusBadRequest, "两次"},

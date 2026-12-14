@@ -538,6 +538,40 @@ a:hover { text-decoration: underline; text-underline-offset: 2px; }
 
 .hint { color: var(--ink-2); font-size: 12px; margin: 40px 0 0; }
 
+/* ---------- 用户管理 ---------- */
+
+.admin-create {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 16px;
+  align-items: flex-end;
+  margin: 0 0 10px;
+}
+
+.admin-create .field { margin: 0; }
+.admin-create .field .input { width: auto; min-width: 180px; }
+.admin-create .btn { padding: 8px 14px; }
+
+.notice-title { margin: 0 0 6px; color: var(--ink); }
+
+.temp-pass { margin: 0 0 10px; }
+
+.temp-pass code {
+  font-family: var(--mono);
+  font-size: 19px;
+  letter-spacing: .06em;
+  color: var(--ink);
+  background: var(--code-bg);
+  border-radius: 4px;
+  padding: 3px 8px;
+  word-break: break-all;
+}
+
+.notice-foot { margin: 0; }
+
+.table td.actions form { display: inline; }
+.table td.actions form + form { margin-left: 10px; }
+
 .auth-foot { margin-top: 36px; font-size: 12px; color: var(--ink-2); }
 
 /* ---------- 响应式 ---------- */
@@ -553,6 +587,8 @@ a:hover { text-decoration: underline; text-underline-offset: 2px; }
 
 @media (max-width: 767px) {
   .appbar { padding: 0 16px; gap: 14px; }
+  .admin-create { flex-direction: column; align-items: stretch; }
+  .admin-create .field .input { width: 100%; }
   .page { padding: 28px 18px 72px; }
   .note-row { gap: 10px; }
   .note-meta { gap: 10px; align-items: center; }

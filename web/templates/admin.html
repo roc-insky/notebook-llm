@@ -4,12 +4,45 @@
   <div class="page-head">
     <h1 class="page-title">用户</h1>
   </div>
-  <p class="lede">账号由管理员在服务端创建。这里只读。</p>
+
+  {{if .OK}}<p class="form-ok" role="status">{{.OK}}</p>{{end}}
+  {{if .Error}}<p class="form-error" role="alert">{{.Error}}</p>{{end}}
+
+  {{if .TempPassword}}
+  <div class="notice" role="status">
+    <p class="notice-title">{{.NoticeTitle}}</p>
+    <p class="temp-pass"><code>{{.TempPassword}}</code></p>
+    <p class="notice-foot">这串密码只会显示这一次，关掉页面就找不回来了。把它交给 <strong>{{.TempUsername}}</strong>，对方登录后可在「账号」页改成自己的密码。</p>
+  </div>
+  {{end}}
+
+  <form class="admin-create" method="post" action="/admin/users" novalidate>
+    <div class="field">
+      <label for="newUsername">用户名</label>
+      <input class="input" id="newUsername" name="username" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" required>
+    </div>
+    <div class="field">
+      <label for="newRole">角色</label>
+      <select class="input" id="newRole" name="role">
+        <option value="user">成员</option>
+        <option value="admin">管理员</option>
+      </select>
+    </div>
+    <button class="btn btn-primary" type="submit">创建账号</button>
+  </form>
+  <p class="hint">用户名 3–32 个字符，只能用 a–z、0–9、下划线或连字符。初始密码由系统生成。</p>
 
   {{if .Users}}
   <table class="table">
     <thead>
-      <tr><th scope="col">用户名</th><th scope="col">角色</th><th scope="col">状态</th><th scope="col">创建时间</th><th scope="col">最近登录</th></tr>
+      <tr>
+        <th scope="col">用户名</th>
+        <th scope="col">角色</th>
+        <th scope="col">状态</th>
+        <th scope="col">创建</th>
+        <th scope="col">最近登录</th>
+        <th scope="col"><span class="sr-only">操作</span></th>
+      </tr>
     </thead>
     <tbody>
       {{range .Users}}
@@ -19,12 +52,22 @@
         <td>{{.Status}}</td>
         <td><time datetime="{{.CreatedDatetime}}">{{.Created}}</time></td>
         <td>{{if .LastLogin}}<time datetime="{{.LastLoginDatetime}}">{{.LastLogin}}</time>{{else}}从未登录{{end}}</td>
+        <td class="actions">
+          <form method="post" action="/admin/users/{{.ID}}/reset">
+            <button class="btn-quiet" type="submit">重置密码</button>
+          </form>
+          <form method="post" action="/admin/users/{{.ID}}/toggle">
+            {{if .Disabled}}<button class="btn-quiet" type="submit">启用</button>{{else}}<button class="btn-quiet btn-danger" type="submit">停用</button>{{end}}
+          </form>
+        </td>
       </tr>
       {{end}}
     </tbody>
   </table>
   {{else}}
-  <p class="empty">还没有其他用户</p>
+  <p class="empty">还没有其他用户。用上面的表单建第一个。</p>
   {{end}}
+
+  <p class="hint">停用会立刻退出对方的登录状态。重置密码只改密码，不停用账号。</p>
 </main>
 {{end}}
