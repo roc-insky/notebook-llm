@@ -7,7 +7,7 @@
 
 ## 结论
 
-**31 条，3 CRITICAL。** 三条 CRITICAL 都不是「实现时注意点」，是**照文档写就会出事**：成品路由没有鉴权、崩溃点没有单一提交点、唯一副本没有备份。文档的功能骨架是清楚的，缺的是**状态机、提交点、边界条件**这三层——它们恰好是测试写不出来的那部分。
+**34 条，3 CRITICAL。** 三条 CRITICAL 都不是「实现时注意点」，是**照文档写就会出事**：成品路由没有鉴权、崩溃点没有单一提交点、唯一副本没有备份。文档的功能骨架是清楚的，缺的是**状态机、提交点、边界条件**这三层——它们恰好是测试写不出来的那部分。
 
 ## CRITICAL
 
@@ -23,7 +23,7 @@
 §10 的「`data/` 整个目录 tar 即可」是手动指令，不是方案：没有频率、没有异地、没有校验、没有恢复演练。而 §2 说「外部 git 可以兜底」——那个 git 仓库在文档里从未被创建。误覆盖（无版本历史）+ `purge --older-than 0` + VPS 丢盘，三种方式都能让笔记永久消失，而卖点正是「十年后还能打开」。
 → 内置 `notebook backup`：`VACUUM INTO` 出 DB 快照 + restic/硬链接快照 `data/`，每日 cron + 异地 + 保留 N 份 + **每月自动 restore 到临时目录并跑一次 reindex 校验**；`purge` 改二次确认并先进 `trash/expired/`。
 
-## HIGH（11 条）
+## HIGH（12 条）
 
 4. **`/n/{id}` 的相对图片路径解析错**（§7 L114、L118、§8 L127）。HTML 在 `http://host/n/01ABC` 下，`assets/x.png` 解析成 `/n/assets/x.png`——所有笔记共用一个 assets 命名空间，必然 404 或串图；而 `file://` 下同一份 HTML 又是对的。→ 路由改 `/n/{id}/`（`/n/{id}` 301 到带斜杠），assets 注册在 `/n/{id}/assets/`；编辑页预览把图片改写成绝对 URL `/api/notes/{id}/assets/...`；不要用 `<base>` 修，CSP `base-uri 'none'` 会拦。
 5. **CSP `img-src 'self'` 在 `file://` 下可能全裂**（§7 L106、§12）。`file://` 是不透明源，`'self'` 很可能匹配不到相对路径图片——正好打穿「双击可打开」这条核心承诺。§12 的 smoke 只验了内联 SVG，而 SVG 根本不走 img-src。→ M3 用真 Chromium 跑一次「带图笔记 file:// 打开」；被拦就二选一并写进文档：生成时内联成 `data:`，或 `img-src 'self' data: file:`。
@@ -38,7 +38,7 @@
 14. **渲染管线三处照抄会编译不过或行为不符**（§7.1、§7.4、§2）。① `html.WithUnsafe(false)` 编译不过（该 option 无参数），且默认行为是**丢弃** raw HTML 输出 `<!-- raw HTML omitted -->`，不是「转义」——§12 的 golden 断言会失败；② `extension.GFM` 只含 Linkify/Table/Strikethrough/TaskList，**没有 Footnote**，脚注要单独加；③ chroma 放在 goldmark 之后没有意义：第 1 步已出 HTML，第 4 步没有代码块可高亮，而且 mermaid 块会先被当代码高亮掉、第 2 步抽不出来。→ 用 goldmark-highlighting 扩展（`WithClasses(true)`），自定义 Highlighter 跳过 `language-mermaid`，mermaid 在 AST 层抽；脚注单加 `extension.Footnote`。
 15. **API 表缺失一半**（§7、§8）。有 PUT/DELETE/assets/preview/bundle，没有 `POST /api/notes`（创建）、`GET /api/notes`（列表/搜索/分页）、`GET /api/notes/{id}`（编辑器加载）、restore、改密、admin 建号/停用/重置；PUT 的请求体（title？markdown？是否只传变更）完全没定义。→ 补一节 API 表（method/path/鉴权/请求体/响应/错误码）+ 统一错误体与 400/401/404/409/412/413/429。
 
-## MED（12 条）
+## MED（16 条）
 
 16. revision 语义未定（起点/单调性/失败是否消耗）；`If-Match: 7` 不是合法 ETag（必须带引号），标准语义失败是 412 而不是 409；「校验 → 写 → +1」不是原子的，两个标签页同带 7 会 lost update。→ 定义 revision 从 0 起单调；发 `ETag: "7"`（或自定义 `X-Note-Revision`）全文统一；用 `UPDATE ... WHERE revision=?` + `RowsAffected()==0` 判冲突。
 17. `stale` 一词三义（正常待渲染窗口 / 失败保留旧版 / CLI `--stale`），schema 里没有落点，`render --stale` 无从筛选。→ 废弃该词，改 `renderedRevision` + `lastRenderError{code,message,at}`；`render --stale` 定义为 `renderedRevision < revision OR status='failed'`。
