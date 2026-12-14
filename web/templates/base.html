@@ -19,6 +19,7 @@
     <a href="/" {{if eq .Nav "notes"}}aria-current="page"{{end}}>全部笔记</a>
     <a href="/trash" {{if eq .Nav "trash"}}aria-current="page"{{end}}>回收站</a>
     {{if .IsAdmin}}<a href="/admin/users" {{if eq .Nav "admin"}}aria-current="page"{{end}}>用户</a>{{end}}
+    <a href="/account" {{if eq .Nav "account"}}aria-current="page"{{end}}>账号</a>
   </nav>
   <span class="spacer"></span>
   <span class="who">{{.Username}}</span>

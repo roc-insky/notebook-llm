@@ -533,6 +533,18 @@ a:hover { text-decoration: underline; text-underline-offset: 2px; }
 
 .form-error { color: var(--danger); font-size: 13px; margin: 0 0 18px; }
 
+.form-ok { color: var(--accent); font-size: 13px; margin: 0 0 18px; }
+
+.notice {
+  font-size: 13px;
+  color: var(--ink-2);
+  border-left: 2px solid var(--accent);
+  padding: 2px 0 2px 10px;
+  margin: 0 0 24px;
+}
+
+.account-form { max-width: 316px; }
+
 .hint { color: var(--ink-2); font-size: 12px; margin: 40px 0 0; }
 
 .auth-foot { margin-top: 36px; font-size: 12px; color: var(--ink-2); }
@@ -591,6 +603,14 @@ a:hover { text-decoration: underline; text-underline-offset: 2px; }
   .btn { padding: 11px 16px; }
   .viewtoggle button { min-width: 44px; padding: 0 6px; }
   .note-title-input { font-size: 16px; }
+}
+
+/* Four nav links plus the admin link do not fit a 390px appbar with the
+   username showing; the account page still names the signed-in user. */
+@media (max-width: 480px) {
+  .appbar { gap: 12px; }
+  .appbar nav { gap: 12px; }
+  .appbar .who { display: none; }
 }
 
 @media (prefers-reduced-motion: reduce) {
