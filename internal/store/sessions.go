@@ -48,50 +48,109 @@ func (db *DB) CreateSession(ctx context.Context, userID string, ttl time.Duratio
 	return token, nil
 }
 
-// SessionUser resolves a raw token to its user and slides the idle expiry when
-// it has drifted far enough to matter. Unknown, expired and disabled sessions
-// all report ErrNotFound so callers cannot distinguish them.
-func (db *DB) SessionUser(ctx context.Context, token string) (User, error) {
+// Session is a resolved, live session. TTL is the idle window the session was
+// issued with (derived from created_at/expires_at), which the HTTP layer needs
+// to re-issue the cookie with the same lifetime when the expiry slides. Slid
+// reports whether this lookup moved expires_at.
+type Session struct {
+	User User
+	TTL  time.Duration
+	Slid bool
+}
+
+// SessionInfo resolves a raw token to its session and slides the idle expiry
+// when it has drifted far enough to matter. Unknown, expired and disabled
+// sessions all report ErrNotFound so callers cannot distinguish them. An
+// expired row is deleted on the way out.
+func (db *DB) SessionInfo(ctx context.Context, token string) (Session, error) {
 	var (
 		u        User
+		created  string
 		expires  string
 		disabled int
 	)
 	if token == "" {
-		return User{}, ErrNotFound
+		return Session{}, ErrNotFound
 	}
 	err := db.QueryRowContext(ctx,
-		`SELECT s.expires_at, u.id, u.username, u.role, u.disabled
+		`SELECT s.created_at, s.expires_at, u.id, u.username, u.role, u.disabled
 		   FROM sessions s JOIN users u ON u.id = s.user_id
 		  WHERE s.id = ?`, hashSessionToken(token)).
-		Scan(&expires, &u.ID, &u.Username, &u.Role, &disabled)
+		Scan(&created, &expires, &u.ID, &u.Username, &u.Role, &disabled)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
-			return User{}, ErrNotFound
+			return Session{}, ErrNotFound
 		}
-		return User{}, fmt.Errorf("store: SessionUser: %w", err)
+		return Session{}, fmt.Errorf("store: SessionInfo: %w", err)
 	}
 
 	now := time.Now().UTC()
 	exp, err := parseTime(expires)
 	if err != nil {
-		return User{}, fmt.Errorf("store: SessionUser: %w", err)
+		return Session{}, fmt.Errorf("store: SessionInfo: %w", err)
 	}
-	if !exp.After(now) || disabled != 0 {
-		return User{}, ErrNotFound
+	createdAt, err := parseTime(created)
+	if err != nil {
+		return Session{}, fmt.Errorf("store: SessionInfo: %w", err)
+	}
+	if !exp.After(now) {
+		// Reap the dead row while it is in hand: sessions are otherwise only
+		// deleted by logout or the startup sweep.
+		if _, err := db.Exec(ctx, "DELETE FROM sessions WHERE id = ? AND expires_at <= ?",
+			hashSessionToken(token), formatTime(now)); err != nil {
+			return Session{}, fmt.Errorf("store: SessionInfo: delete expired: %w", err)
+		}
+		return Session{}, ErrNotFound
+	}
+	if disabled != 0 {
+		return Session{}, ErrNotFound
+	}
+
+	// Preserve the session's own idle window rather than assuming SessionTTL:
+	// a short-lived session must not be promoted to a week by one request.
+	ttl := exp.Sub(createdAt)
+	if ttl <= 0 || ttl > SessionTTL {
+		ttl = SessionTTL
+	}
+	info := Session{
+		User: User{ID: u.ID, Username: u.Username, Role: u.Role},
+		TTL:  ttl,
 	}
 
 	// Slide only when the stored expiry is more than an hour behind the ideal
 	// idle deadline; this keeps the common case write-free.
-	if target := now.Add(SessionTTL); target.Sub(exp) > sessionSlideThreshold {
+	if target := now.Add(ttl); target.Sub(exp) > sessionSlideThreshold {
 		if _, err := db.Exec(ctx, "UPDATE sessions SET expires_at = ? WHERE id = ?",
 			formatTime(target), hashSessionToken(token)); err != nil {
-			return User{}, fmt.Errorf("store: SessionUser: slide: %w", err)
+			return Session{}, fmt.Errorf("store: SessionInfo: slide: %w", err)
 		}
+		info.Slid = true
 	}
+	return info, nil
+}
 
-	u.Disabled = false
-	return u, nil
+// SessionUser is SessionInfo without the slide metadata.
+func (db *DB) SessionUser(ctx context.Context, token string) (User, error) {
+	info, err := db.SessionInfo(ctx, token)
+	if err != nil {
+		return User{}, err
+	}
+	return info.User, nil
+}
+
+// DeleteExpiredSessions removes every session whose idle deadline has passed,
+// returning how many rows went away. The server sweeps at startup so rows left
+// behind by a previous process do not accumulate.
+func (db *DB) DeleteExpiredSessions(ctx context.Context, now time.Time) (int64, error) {
+	res, err := db.Exec(ctx, "DELETE FROM sessions WHERE expires_at <= ?", formatTime(now.UTC()))
+	if err != nil {
+		return 0, fmt.Errorf("store: DeleteExpiredSessions: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return 0, fmt.Errorf("store: DeleteExpiredSessions: %w", err)
+	}
+	return n, nil
 }
 
 // DeleteSession removes one session. Missing or empty tokens are a no-op so

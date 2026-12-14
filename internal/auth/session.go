@@ -62,9 +62,13 @@ func RequireUser(next http.Handler) http.Handler {
 
 // CheckOrigin enforces same-origin semantics for state-changing requests.
 // allowedHost overrides the request Host when the deployment sits behind a
-// proxy; empty means "compare with r.Host". An absent Origin is allowed:
-// curl, CLI clients and some proxies omit it, and the session cookie is
-// SameSite=Lax in any case.
+// proxy; empty means "compare with r.Host".
+//
+// Accepted Origin shapes are exactly scheme://host[:port] with an http or
+// https scheme, no userinfo, path, query or fragment. An absent Origin is
+// allowed: curl, CLI clients and some proxies omit it, and the session cookie
+// is SameSite=Lax in any case. A present Origin must match the Host, and
+// Sec-Fetch-Site: cross-site is always rejected.
 func CheckOrigin(r *http.Request, allowedHost string) error {
 	if strings.EqualFold(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")), "cross-site") {
 		return ErrCrossOrigin
@@ -74,7 +78,9 @@ func CheckOrigin(r *http.Request, allowedHost string) error {
 	if !present {
 		return nil
 	}
-	if len(origins) == 0 {
+	// Exactly one value. Multiple Origin headers are a smuggling attempt, and
+	// a repeated header from a broken proxy must fail closed.
+	if len(origins) != 1 {
 		return ErrCrossOrigin
 	}
 	origin := strings.TrimSpace(origins[0])
@@ -82,7 +88,9 @@ func CheckOrigin(r *http.Request, allowedHost string) error {
 		return ErrCrossOrigin
 	}
 	u, err := url.Parse(origin)
-	if err != nil || u.Host == "" {
+	if err != nil || u.Host == "" || u.User != nil ||
+		(u.Scheme != "http" && u.Scheme != "https") ||
+		u.Path != "" || u.RawQuery != "" || u.Fragment != "" {
 		return ErrCrossOrigin
 	}
 

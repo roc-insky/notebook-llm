@@ -32,6 +32,10 @@ func TestCheckOrigin(t *testing.T) {
 		{name: "suffix trick", host: "127.0.0.1:8087", origin: "http://127.0.0.1:8087.evil.example", hasOrigin: true, wantErr: true},
 		{name: "null origin", host: "127.0.0.1:8087", origin: "null", hasOrigin: true, wantErr: true},
 		{name: "malformed origin", host: "127.0.0.1:8087", origin: "http://", hasOrigin: true, wantErr: true},
+		{name: "non-http scheme", host: "127.0.0.1:8087", origin: "ftp://127.0.0.1:8087", hasOrigin: true, wantErr: true},
+		{name: "userinfo in origin", host: "127.0.0.1:8087", origin: "http://user@127.0.0.1:8087", hasOrigin: true, wantErr: true},
+		{name: "origin with path", host: "127.0.0.1:8087", origin: "http://127.0.0.1:8087/evil", hasOrigin: true, wantErr: true},
+		{name: "origin with query", host: "127.0.0.1:8087", origin: "http://127.0.0.1:8087/?x=1", hasOrigin: true, wantErr: true},
 		{name: "present but empty origin", host: "127.0.0.1:8087", origin: "", hasOrigin: true, wantErr: true},
 		{name: "sec-fetch-site cross-site", host: "127.0.0.1:8087", origin: "http://127.0.0.1:8087", hasOrigin: true, secFetch: "cross-site", wantErr: true},
 		{name: "sec-fetch-site cross-site without origin", host: "127.0.0.1:8087", secFetch: "cross-site", wantErr: true},
@@ -62,6 +66,18 @@ func TestCheckOrigin(t *testing.T) {
 				t.Fatalf("error %q does not identify a cross-origin request", err)
 			}
 		})
+	}
+}
+
+func TestCheckOriginRejectsMultipleOriginHeaders(t *testing.T) {
+	r := httptest.NewRequest(http.MethodPost, "/api/login", nil)
+	r.Host = "127.0.0.1:8087"
+	// A single request must carry at most one Origin value; duplicates are a
+	// smuggling attempt, not a same-origin request.
+	r.Header.Add("Origin", "http://127.0.0.1:8087")
+	r.Header.Add("Origin", "http://127.0.0.1:8087")
+	if err := auth.CheckOrigin(r, ""); err == nil {
+		t.Fatal("multiple Origin headers accepted")
 	}
 }
 

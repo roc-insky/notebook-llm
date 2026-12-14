@@ -190,8 +190,28 @@ func TestLogoutDeletesSessionAndClearsCookie(t *testing.T) {
 		t.Fatalf("me after logout = %d, want 401", rec.Code)
 	}
 
-	if rec := serve(e, newRequest(e, http.MethodPost, "/api/logout")); rec.Code != http.StatusUnauthorized {
-		t.Fatalf("logout without a session = %d, want 401", rec.Code)
+	// Logout is idempotent: a stale cookie, an unknown cookie or no cookie at
+	// all still clears the cookie and returns 204.
+	for name, cookie := range map[string]*http.Cookie{
+		"no cookie":       nil,
+		"unknown cookie":  {Name: auth.CookieName, Value: "not-a-session"},
+		"expired session": {Name: auth.CookieName, Value: "expired-token"},
+	} {
+		req := newRequest(e, http.MethodPost, "/api/logout")
+		if cookie != nil {
+			req.AddCookie(cookie)
+		}
+		rec := serve(e, req)
+		if rec.Code != http.StatusNoContent {
+			t.Fatalf("%s logout = %d (%s), want 204", name, rec.Code, rec.Body.String())
+		}
+		cleared, ok := findCookie(rec, auth.CookieName)
+		if !ok {
+			t.Fatalf("%s logout did not clear the cookie", name)
+		}
+		if cleared.Value != "" || cleared.MaxAge != -1 {
+			t.Fatalf("%s clearing cookie = value %q, MaxAge %d", name, cleared.Value, cleared.MaxAge)
+		}
 	}
 }
 
@@ -270,6 +290,111 @@ func TestWriteRequestsRejectCrossSite(t *testing.T) {
 	}
 	if n := countSessions(t, e.DB); n != 1 {
 		t.Fatalf("cross-site logout deleted the session (%d left)", n)
+	}
+
+	// The check is mux-wide but only applies to state-changing methods: a
+	// cross-site GET still works because it cannot change state.
+	req = newRequest(e, http.MethodGet, "/api/me")
+	req.AddCookie(c)
+	req.Header.Set("Origin", "http://evil.example")
+	if rec := serve(e, req); rec.Code != http.StatusOK {
+		t.Fatalf("cross-site GET = %d, want 200", rec.Code)
+	}
+}
+
+func TestSessionCookieIsReissuedWhenExpirySlides(t *testing.T) {
+	e := newTestServer(t)
+	e.newUser("alice", "secret", store.RoleUser)
+
+	rec := login(e, "alice", "secret")
+	c, ok := findCookie(rec, auth.CookieName)
+	if !ok {
+		t.Fatal("login did not set a cookie")
+	}
+
+	// Five days into a seven-day session: two days remain, so the next
+	// authenticated request slides the server-side expiry and must also
+	// refresh the browser's Max-Age, otherwise the cookie dies on day seven
+	// even though the user is active.
+	now := time.Now().UTC()
+	e.backdateSession(c.Value, now.Add(-5*24*time.Hour), now.Add(2*24*time.Hour))
+
+	req := newRequest(e, http.MethodGet, "/api/me")
+	req.AddCookie(c)
+	rec = serve(e, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("/api/me status = %d (%s), want 200", rec.Code, rec.Body.String())
+	}
+	reissued, ok := findCookie(rec, auth.CookieName)
+	if !ok {
+		t.Fatalf("sliding request did not re-issue the cookie: %v", rec.Header().Values("Set-Cookie"))
+	}
+	if reissued.Value != c.Value {
+		t.Fatalf("re-issued cookie value = %q, want unchanged %q", reissued.Value, c.Value)
+	}
+	if reissued.MaxAge != 604800 {
+		t.Fatalf("re-issued MaxAge = %d, want 604800", reissued.MaxAge)
+	}
+	if !reissued.HttpOnly || reissued.Path != "/" || reissued.SameSite != http.SameSiteLaxMode || reissued.Secure {
+		t.Fatalf("re-issued cookie attributes changed: %+v", reissued)
+	}
+
+	// The just-slid session is within the one-hour threshold, so the next
+	// request must not write or re-issue anything.
+	req = newRequest(e, http.MethodGet, "/api/me")
+	req.AddCookie(c)
+	rec = serve(e, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("second /api/me status = %d, want 200", rec.Code)
+	}
+	if _, ok := findCookie(rec, auth.CookieName); ok {
+		t.Fatalf("steady request re-issued the cookie: %v", rec.Header().Values("Set-Cookie"))
+	}
+}
+
+func TestLoginRejectsOversizedBody(t *testing.T) {
+	e := newTestServer(t)
+	body := `{"username":"` + strings.Repeat("a", (1<<20)+1) + `"}`
+	rec := serve(e, newRequest(e, http.MethodPost, "http://127.0.0.1:8087/api/login", body))
+	if rec.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("oversized body status = %d (%s), want 413", rec.Code, rec.Body.String())
+	}
+	if code, _ := decodeErrorBody(t, rec); code != "payload_too_large" {
+		t.Fatalf("oversized body code = %q, want payload_too_large", code)
+	}
+}
+
+func TestLoopbackLoginFailuresDoNotLockOutOtherUsers(t *testing.T) {
+	e := newTestServer(t)
+	e.newUser("alice", "secret", store.RoleUser)
+
+	failFromLoopback := func(username string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8087/api/login",
+			strings.NewReader(fmt.Sprintf(`{"username":%q,"password":"wrong"}`, username)))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Origin", "http://127.0.0.1:8087")
+		// Behind the ssh tunnel every peer is 127.0.0.1.
+		req.RemoteAddr = "127.0.0.1:54321"
+		return serve(e, req)
+	}
+
+	for i := 0; i < 10; i++ {
+		if rec := failFromLoopback(fmt.Sprintf("ghost-%d", i)); rec.Code != http.StatusUnauthorized {
+			t.Fatalf("loopback failure %d = %d, want 401", i+1, rec.Code)
+		}
+	}
+
+	req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8087/api/login",
+		strings.NewReader(`{"username":"alice","password":"secret"}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Origin", "http://127.0.0.1:8087")
+	req.RemoteAddr = "127.0.0.1:54321"
+	rec := serve(e, req)
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("legitimate loopback login = %d (%s), want 204", rec.Code, rec.Body.String())
+	}
+	if _, ok := findCookie(rec, auth.CookieName); !ok {
+		t.Fatal("legitimate loopback login set no cookie")
 	}
 }
 

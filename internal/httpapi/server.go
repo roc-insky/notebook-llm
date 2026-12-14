@@ -1,9 +1,13 @@
 package httpapi
 
 import (
+	"context"
+	"errors"
+	"log"
 	"net/http"
 	"strings"
 	"sync"
+	"time"
 
 	"notebook/internal/auth"
 	"notebook/internal/config"
@@ -39,9 +43,10 @@ func (s *Server) lockNote(id string) func() {
 	return mu.Unlock
 }
 
-// New builds the HTTP handler. Routes that mutate state pass through the
-// origin check and every API route resolves the session cookie before reaching
-// its handler.
+// New builds the HTTP handler. The session and origin middleware are applied
+// once around the whole mux (see withOriginCheck) so a newly registered write
+// route cannot silently opt out of CSRF defence; auth.RequireUser stays on the
+// individual routes that need an authenticated principal.
 func New(cfg config.Config, deps Deps) *Server {
 	s := &Server{
 		cfg:     cfg,
@@ -49,18 +54,30 @@ func New(cfg config.Config, deps Deps) *Server {
 		limiter: newLoginLimiter(),
 	}
 
+	if s.db != nil {
+		// Drop rows left behind by a previous process. Expired sessions are
+		// otherwise only removed by logout or when their cookie is presented.
+		if n, err := s.db.DeleteExpiredSessions(context.Background(), time.Now().UTC()); err != nil {
+			log.Printf("httpapi: delete expired sessions: %v", err)
+		} else if n > 0 {
+			log.Printf("httpapi: deleted %d expired sessions", n)
+		}
+	}
+
 	mux := http.NewServeMux()
 	mux.Handle("/healthz", http.HandlerFunc(handleHealthz))
-	mux.Handle("/api/login", s.withOriginCheck(s.withSession(http.HandlerFunc(s.handleLogin))))
-	mux.Handle("/api/logout", s.withOriginCheck(s.withSession(auth.RequireUser(http.HandlerFunc(s.handleLogout)))))
-	mux.Handle("/api/me", s.withOriginCheck(s.withSession(auth.RequireUser(http.HandlerFunc(s.handleMe)))))
-	mux.Handle("/api/notes", s.withOriginCheck(s.withSession(auth.RequireUser(http.HandlerFunc(s.handleNotes)))))
-	mux.Handle("/api/notes/{id}", s.withOriginCheck(s.withSession(auth.RequireUser(http.HandlerFunc(s.handleNote)))))
-	mux.Handle("/api/notes/{id}/fork", s.withOriginCheck(s.withSession(auth.RequireUser(http.HandlerFunc(s.handleFork)))))
-	mux.Handle("/api/notes/{id}/restore", s.withOriginCheck(s.withSession(auth.RequireUser(http.HandlerFunc(s.handleRestore)))))
+	mux.Handle("/api/login", http.HandlerFunc(s.handleLogin))
+	mux.Handle("/api/logout", http.HandlerFunc(s.handleLogout))
+	mux.Handle("/api/me", auth.RequireUser(http.HandlerFunc(s.handleMe)))
+	mux.Handle("/api/notes", auth.RequireUser(http.HandlerFunc(s.handleNotes)))
+	mux.Handle("/api/notes/{id}", auth.RequireUser(http.HandlerFunc(s.handleNote)))
+	mux.Handle("/api/notes/{id}/fork", auth.RequireUser(http.HandlerFunc(s.handleFork)))
+	mux.Handle("/api/notes/{id}/restore", auth.RequireUser(http.HandlerFunc(s.handleRestore)))
 	mux.Handle("/", http.HandlerFunc(handleShell))
 
-	s.handler = mux
+	// Order matters: the origin check runs first so a cross-site write is
+	// rejected before the session lookup touches the database.
+	s.handler = s.withOriginCheck(s.withSession(mux))
 	return s
 }
 
@@ -69,7 +86,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 // withSession resolves the session cookie, if any, into the request context.
-// It never rejects: routes that need a user wrap themselves in auth.RequireUser.
+// It leaves anonymous requests alone (routes that need a user wrap themselves
+// in auth.RequireUser) but reports a genuine database failure as 500 rather
+// than pretending the caller is logged out.
 func (s *Server) withSession(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if s.db == nil {
@@ -81,22 +100,47 @@ func (s *Server) withSession(next http.Handler) http.Handler {
 			next.ServeHTTP(w, r)
 			return
 		}
-		u, err := s.db.SessionUser(r.Context(), c.Value)
+		info, err := s.db.SessionInfo(r.Context(), c.Value)
 		if err != nil {
-			next.ServeHTTP(w, r)
+			if errors.Is(err, store.ErrNotFound) {
+				next.ServeHTTP(w, r)
+				return
+			}
+			log.Printf("httpapi: resolve session: %v", err)
+			writeError(w, http.StatusInternalServerError, "internal_error", "internal error")
 			return
 		}
+		// The browser's cookie carries the Max-Age set at login. When the
+		// server slides expires_at it must re-issue the cookie too, otherwise
+		// an active user is logged out exactly seven days after logging in.
+		// Login and logout manage their own cookie, so skip them.
+		if info.Slid && !managesOwnCookie(r.URL.Path) {
+			auth.SetSessionCookie(w, r, c.Value, info.TTL)
+		}
 		ctx := auth.WithUser(r.Context(), auth.User{
-			ID:       u.ID,
-			Username: u.Username,
-			Role:     u.Role,
+			ID:       info.User.ID,
+			Username: info.User.Username,
+			Role:     info.User.Role,
 		})
 		next.ServeHTTP(w, r.WithContext(ctx))
 	})
 }
 
+// managesOwnCookie reports the routes whose handlers set or clear the session
+// cookie themselves, where the sliding re-issue would only add a duplicate
+// Set-Cookie header.
+func managesOwnCookie(path string) bool {
+	return path == "/api/login" || path == "/api/logout"
+}
+
 // withOriginCheck rejects state-changing requests that a browser marks as
-// cross-origin. Reads are exempt: they cannot be used to change state.
+// cross-origin. It is installed once around the whole mux, so every current and
+// future route is covered by construction.
+//
+// Rule: GET and HEAD pass without an origin check because reads cannot change
+// state. Every other method must omit Origin (curl, CLI, proxies that strip it)
+// or present an Origin whose host equals the request Host; Sec-Fetch-Site:
+// cross-site is rejected in all cases.
 func (s *Server) withOriginCheck(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet && r.Method != http.MethodHead {

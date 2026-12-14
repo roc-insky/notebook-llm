@@ -133,6 +133,17 @@ func sessionCookieFor(e *testEnv, u store.User) *http.Cookie {
 	return &http.Cookie{Name: auth.CookieName, Value: e.session(u)}
 }
 
+// backdateSession rewrites a session's timestamps. Tests use it to model a
+// session that was issued earlier and has slid behind its ideal expiry.
+func (e *testEnv) backdateSession(token string, created, expires time.Time) {
+	e.T.Helper()
+	if _, err := e.DB.Exec(context.Background(),
+		"UPDATE sessions SET created_at = ?, expires_at = ? WHERE id = ?",
+		created.UTC().Format(time.RFC3339), expires.UTC().Format(time.RFC3339), sessionID(token)); err != nil {
+		e.T.Fatalf("backdate session: %v", err)
+	}
+}
+
 // findCookie returns the named cookie from a response.
 func findCookie(rec *httptest.ResponseRecorder, name string) (*http.Cookie, bool) {
 	for _, c := range rec.Result().Cookies() {

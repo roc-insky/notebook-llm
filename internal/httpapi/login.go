@@ -42,19 +42,26 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	dec := json.NewDecoder(r.Body)
 	var creds credentials
 	if err := dec.Decode(&creds); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid_json", "request body must be a JSON object")
+		writeLoginDecodeError(w, err, "request body must be a JSON object")
 		return
 	}
 	if err := dec.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
-		writeError(w, http.StatusBadRequest, "invalid_json", "request body must be a single JSON object")
+		writeLoginDecodeError(w, err, "request body must be a single JSON object")
 		return
 	}
 
 	username := strings.TrimSpace(creds.Username)
-	ipKey := "ip:" + clientIP(r)
+	peer := clientIP(r)
+	ipKey := "ip:" + peer
+	if isLoopback(peer) {
+		// Behind the ssh tunnel every peer is 127.0.0.1, so an IP bucket
+		// would lock every account out after five bad guesses by anyone.
+		// The per-username bucket is the real defence there.
+		ipKey = ""
+	}
 	userKey := "user:" + username
 
-	if !s.limiter.allow(ipKey) || !s.limiter.allow(userKey) {
+	if (ipKey != "" && !s.limiter.allow(ipKey)) || !s.limiter.allow(userKey) {
 		w.Header().Set("Retry-After", strconv.Itoa(int(loginWindow/time.Second)))
 		writeError(w, http.StatusTooManyRequests, "too_many_attempts", "too many failed login attempts; try again later")
 		return
@@ -100,7 +107,9 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	s.limiter.reset(ipKey)
+	if ipKey != "" {
+		s.limiter.reset(ipKey)
+	}
 	s.limiter.reset(userKey)
 	auth.SetSessionCookie(w, r, token, store.SessionTTL)
 	w.WriteHeader(http.StatusNoContent)
@@ -109,9 +118,22 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 // loginFailed records the failure and emits the single 401 body used both for
 // an unknown user and a wrong password.
 func (s *Server) loginFailed(w http.ResponseWriter, ipKey, userKey string) {
-	s.limiter.fail(ipKey)
+	if ipKey != "" {
+		s.limiter.fail(ipKey)
+	}
 	s.limiter.fail(userKey)
 	writeError(w, http.StatusUnauthorized, "invalid_credentials", "invalid username or password")
+}
+
+// writeLoginDecodeError maps an oversized body to 413; every other decode
+// failure is the usual 400 invalid_json envelope.
+func writeLoginDecodeError(w http.ResponseWriter, err error, message string) {
+	var tooLarge *http.MaxBytesError
+	if errors.As(err, &tooLarge) {
+		writeError(w, http.StatusRequestEntityTooLarge, "payload_too_large", "request body too large")
+		return
+	}
+	writeError(w, http.StatusBadRequest, "invalid_json", message)
 }
 
 func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
@@ -123,13 +145,15 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 	if c, err := r.Cookie(auth.CookieName); err == nil {
 		token = c.Value
 	}
+	// Clear first: logout is idempotent, so even with a stale, unknown or
+	// missing cookie the browser must end up without one.
+	auth.ClearSessionCookie(w, r)
 	if s.db != nil {
 		if err := s.db.DeleteSession(r.Context(), token); err != nil {
 			writeError(w, http.StatusInternalServerError, "internal_error", "internal error")
 			return
 		}
 	}
-	auth.ClearSessionCookie(w, r)
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -151,6 +175,14 @@ func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 		"username": u.Username,
 		"role":     u.Role,
 	})
+}
+
+// isLoopback reports whether peer is a loopback address. The deployment is
+// reached through an ssh tunnel, so real clients appear as 127.0.0.1 and must
+// not share one rate-limit bucket.
+func isLoopback(peer string) bool {
+	ip := net.ParseIP(peer)
+	return ip != nil && ip.IsLoopback()
 }
 
 // clientIP extracts the peer address. It deliberately ignores X-Forwarded-For:
