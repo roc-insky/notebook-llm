@@ -22,7 +22,7 @@
 
 **非目标（v1 明确不做）**
 - 多人协作编辑、实时同步、评论。
-- 版本历史 / 回滚（源 mardown 在磁盘上，外部 git 可以兜底）。
+- 版本历史 / 回滚（源 markdown 在磁盘上，外部 git 可以兜底）。
 - 公开分享链接、匿名访问、API token。
 - 旧 `.daily` 笔记的反向转换/导入（它们保持只读归档）。
 - 移动端 App、离线 PWA、插件系统、主题市场。
@@ -142,7 +142,7 @@ notes_fts(note_id, title, body)   -- FTS5（不可用则退化为 LIKE 查询）
 ```
 /opt/notebook/notebook             # 二进制（root 装，a+x）
 /opt/notebook/chrome/              # chrome-headless-shell 整目录（a+rX）
-/home/ubuntu/notebook-data/        # data/（ubuntn 拥有）
+/home/ubuntu/notebook-data/        # data/（ubuntu 拥有）
 ~/.config/systemd/user/notebook.service   # 监听 127.0.0.1:8087
 ```
 - `systemctl --user enable --now notebook` + `loginctl enable-linger ubuntu`。
