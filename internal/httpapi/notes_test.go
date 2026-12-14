@@ -232,8 +232,10 @@ func TestCreateNoteWritesFileAndIndex(t *testing.T) {
 	if row.UserID != u.ID || row.Title != "KYA 架构" || row.Revision != 1 {
 		t.Fatalf("index row = %+v", row)
 	}
-	if row.BodyText != body || row.SizeBytes != int64(len(body)) {
-		t.Fatalf("index row body/size = %q/%d", row.BodyText, row.SizeBytes)
+	// body_text is the visible text, not the markdown source: the index is for
+	// search, while size_bytes measures the file's body as written.
+	if want := "标题\n\n正文 with markdown"; row.BodyText != want || row.SizeBytes != int64(len(body)) {
+		t.Fatalf("index row body/size = %q/%d, want %q/%d", row.BodyText, row.SizeBytes, want, len(body))
 	}
 	if row.HasMermaid || row.DeletedAt.Valid {
 		t.Fatalf("index row mermaid/deleted = %v/%v", row.HasMermaid, row.DeletedAt)

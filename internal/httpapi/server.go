@@ -11,12 +11,19 @@ import (
 
 	"notebook/internal/auth"
 	"notebook/internal/config"
+	"notebook/internal/render"
 	"notebook/internal/store"
 )
 
-// Deps carries the collaborators handlers need. Later tasks add fields.
+// Deps carries the collaborators handlers need.
+//
+// Queue is optional: a server built without a render worker (unit tests, or a
+// read-only deployment) still serves every route, and the manual retry falls
+// back to moving the row itself. A wired server passes the worker so a retry
+// also wakes it instead of waiting for the next poll.
 type Deps struct {
-	DB *store.DB
+	DB    *store.DB
+	Queue render.Queue
 }
 
 // Server is the HTTP handler tree. It owns the database, the login rate
@@ -24,6 +31,7 @@ type Deps struct {
 type Server struct {
 	cfg     config.Config
 	db      *store.DB
+	queue   render.Queue
 	limiter *loginLimiter
 	handler http.Handler
 
@@ -51,6 +59,7 @@ func New(cfg config.Config, deps Deps) *Server {
 	s := &Server{
 		cfg:     cfg,
 		db:      deps.DB,
+		queue:   deps.Queue,
 		limiter: newLoginLimiter(),
 	}
 

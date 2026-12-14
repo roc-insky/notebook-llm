@@ -38,7 +38,13 @@ func (s *Server) handleRender(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if err := s.db.EnqueueRender(r.Context(), doc.Front.ID); err != nil {
+	var err error
+	if s.queue != nil {
+		err = s.queue.Retry(doc.Front.ID)
+	} else {
+		err = s.db.EnqueueRender(r.Context(), doc.Front.ID)
+	}
+	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			writeError(w, http.StatusNotFound, "not_found", "note not found")
 			return

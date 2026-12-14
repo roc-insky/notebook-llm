@@ -26,7 +26,9 @@ import (
 	"unicode/utf8"
 
 	"notebook/internal/auth"
+	"notebook/internal/mdtext"
 	"notebook/internal/note"
+	"notebook/internal/render"
 	"notebook/internal/store"
 )
 
@@ -658,20 +660,28 @@ func (s *Server) indexNote(ctx context.Context, doc note.Doc) {
 	// and a missing row for no reason.
 	ctx = context.WithoutCancel(ctx)
 	err := s.db.UpsertNote(ctx, store.Note{
-		ID:         doc.Front.ID,
-		UserID:     doc.Front.Owner,
-		Title:      doc.Front.Title,
-		CreatedAt:  doc.Front.CreatedAt,
-		UpdatedAt:  doc.Front.UpdatedAt,
-		Revision:   doc.Front.Revision,
-		BodyText:   doc.Body,
+		ID:        doc.Front.ID,
+		UserID:    doc.Front.Owner,
+		Title:     doc.Front.Title,
+		CreatedAt: doc.Front.CreatedAt,
+		UpdatedAt: doc.Front.UpdatedAt,
+		Revision:  doc.Front.Revision,
+		// body_text is visible text, not markdown: search results must match
+		// what the reader sees, and reindex derives the same text from the file.
+		BodyText:   mdtext.Plain(doc.Body),
 		DeletedAt:  doc.Front.DeletedAt,
 		SizeBytes:  int64(len(doc.Body)),
-		HasMermaid: hasMermaidFence(doc.Body),
+		HasMermaid: mdtext.HasMermaid(doc.Body),
 	})
 	if err != nil {
 		slog.Error("note index update failed; reindex rebuilds it",
 			"note", doc.Front.ID, "revision", doc.Front.Revision, "error", err)
+		return
+	}
+	if s.queue != nil && doc.Front.DeletedAt == nil {
+		// Wake the worker now instead of waiting for its next poll. The database
+		// is the queue, so a dropped wakeup loses nothing.
+		s.queue.Enqueue(render.Job{NoteID: doc.Front.ID, UserID: doc.Front.Owner, Revision: doc.Front.Revision})
 	}
 }
 
@@ -836,22 +846,6 @@ func copyNoteAssets(srcDir, dstDir string) error {
 	})
 }
 
-// hasMermaidFence reports whether body contains a mermaid fenced code block,
-// which is what the index's has_mermaid flag feeds to the list UI.
-func hasMermaidFence(body string) bool {
-	for _, line := range strings.Split(body, "\n") {
-		line = strings.TrimSuffix(line, "\r")
-		trimmed := strings.TrimLeft(line, " ")
-		if len(line)-len(trimmed) > 3 {
-			continue
-		}
-		if strings.HasPrefix(trimmed, "```mermaid") || strings.HasPrefix(trimmed, "~~~mermaid") {
-			return true
-		}
-	}
-	return false
-}
-
 func newNotePayload(doc note.Doc) notePayload {
 	return notePayload{
 		ID:         doc.Front.ID,
@@ -862,7 +856,7 @@ func newNotePayload(doc note.Doc) notePayload {
 		UpdatedAt:  doc.Front.UpdatedAt,
 		DeletedAt:  doc.Front.DeletedAt,
 		SizeBytes:  int64(len(doc.Body)),
-		HasMermaid: hasMermaidFence(doc.Body),
+		HasMermaid: mdtext.HasMermaid(doc.Body),
 	}
 }
 
