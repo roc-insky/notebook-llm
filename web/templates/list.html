@@ -38,12 +38,6 @@
 
   {{if .NoMatch}}<p class="empty">没有匹配「{{.Query}}」的笔记</p>{{end}}
 
-  <form class="create-inline" id="new-note" method="post" action="/api/notes">
-    <label class="sr-only" for="new-note-title">新笔记标题</label>
-    <input class="input" id="new-note-title" name="title" type="text" placeholder="新笔记标题，回车创建" maxlength="200" autocomplete="off">
-    <button class="btn" type="submit">新建</button>
-  </form>
-
   <p class="list-error" id="list-error" role="alert" hidden></p>
 </main>
 <script type="module" src="{{asset "app.js"}}"></script>

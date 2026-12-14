@@ -551,5 +551,12 @@ function start(root: HTMLElement) {
     stateEl.textContent = "";
     stateEl.classList.add("idle");
   }
-  if (window.matchMedia("(min-width: 768px)").matches) view.focus();
+  // 新建的笔记标题是服务端给的「未命名」：把焦点放进标题并全选，
+  // 直接打字就是给它起名，不用先删掉占位文字。
+  if (titleInput.value === "未命名" && view.state.doc.length === 0) {
+    titleInput.focus();
+    titleInput.select();
+  } else if (window.matchMedia("(min-width: 768px)").matches) {
+    view.focus();
+  }
 }

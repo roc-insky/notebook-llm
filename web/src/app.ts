@@ -28,22 +28,16 @@ const send = (method: string, url: string, body?: unknown): Promise<Response> =>
     body: body === undefined ? undefined : JSON.stringify(body),
   });
 
-const newNoteForm = document.getElementById("new-note") as HTMLFormElement | null;
-const newNoteTitle = document.getElementById("new-note-title") as HTMLInputElement | null;
+// 新建笔记直接落到编辑器，标题在那边改：一个按钮就该一步完成新建，
+// 不是把焦点扔到页面底部的另一个输入框。
+const newNoteButton = document.getElementById("new-note-jump") as HTMLButtonElement | null;
 
-if (newNoteForm && newNoteTitle) {
-  document.getElementById("new-note-jump")?.addEventListener("click", () => {
-    newNoteTitle.focus();
-    newNoteTitle.scrollIntoView({ block: "nearest" });
-  });
-
-  newNoteForm.addEventListener("submit", async (event) => {
-    event.preventDefault();
-    const submit = newNoteForm.querySelector("button[type=submit]") as HTMLButtonElement | null;
-    if (submit) submit.disabled = true;
+if (newNoteButton) {
+  newNoteButton.addEventListener("click", async () => {
+    newNoteButton.disabled = true;
     hideError();
     try {
-      const res = await send("POST", "/api/notes", { title: newNoteTitle.value.trim() });
+      const res = await send("POST", "/api/notes", {});
       if (res.status === 401) {
         location.href = loginHref();
         return;
@@ -61,7 +55,7 @@ if (newNoteForm && newNoteTitle) {
     } catch {
       showError("新建失败：连不上服务。检查服务是否在运行，然后重试。");
     } finally {
-      if (submit) submit.disabled = false;
+      newNoteButton.disabled = false;
     }
   });
 }
