@@ -38,16 +38,24 @@ scripts/deploy.sh --skip-chrome   # 只升级二进制和 units
 首次部署后需要创建管理员（服务必须先停，数据目录的 flock 是排它的）：
 
 ```sh
-# root 在服务器上：
-systemctl --user -M ubuntu@ stop notebook.service   # 或 runuser -u ubuntu -- env XDG_RUNTIME_DIR=... systemctl --user stop notebook.service
-runuser -u ubuntu -- /opt/notebook/notebook user add \
-  -data /home/ubuntu/notebook-data -username admin -admin
-# 把打印出的临时密码写进 0600 文件，不要贴进聊天、日志或 git：
-install -m 0600 /dev/null /root/notebook-admin-password
-# （把密码写进去）然后重启服务
+# root 在服务器上。所有 user / reindex / backup / restore 命令都要对数据目录加
+# 排它 flock，所以必须先停服务；这也是部署脚本启动服务后 user add 会报
+# "another notebook process holds the data directory" 的原因。
+uid=$(id -u ubuntu)
+svc() { runuser -u ubuntu -- env XDG_RUNTIME_DIR="/run/user/$uid" \
+  DBUS_SESSION_BUS_ADDRESS="unix:path/run/user/$uid/bus" systemctl --user "$@"; }
+
+svc stop notebook.service
+pw=$(runuser -u ubuntu -- /opt/notebook/notebook user add \
+  -data /home/ubuntu/notebook-data -username admin -admin)
+printf '%s' "$pw" > /root/notebook-admin-password   # 0600；不要打印、不要进 git
+chmod 0600 /root/notebook-admin-password
+unset pw
+svc start notebook.service
 ```
 
-登录后第一件事是改密码（界面里的账号设置），临时密码随即作废。
+登录后第一件事是改密码（界面里的账号设置），临时密码随即作废。改密码、列出用户、
+禁用用户同样要先停服务（`user reset-password` / `user list` / `user disable`）。
 
 ## 查看状态与日志
 
@@ -86,7 +94,8 @@ ss -ltnp | grep 8087     # 确认只有 127.0.0.1:8087，没有 0.0.0.0
 
 ## 备份
 
-每天 03:00 由 `notebook-backup.timer` 触发 `notebook-backup.service`。因为
+每天 03:00（服务器本地时区，这台机器当前是 UTC）由 `notebook-backup.timer` 触发
+`notebook-backup.service`。因为
 `notebook backup` 和 `notebook serve` 都要对数据目录加排它 flock，包装脚本
 `/opt/notebook/notebook-backup.sh` 的做法是：停服务 → 备份 → 若之前是 active 则
 重启。停机窗口通常只有几秒。
