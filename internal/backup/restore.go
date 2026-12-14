@@ -14,9 +14,14 @@ import (
 	"time"
 
 	"notebook/internal/config"
+	"notebook/internal/datalock"
 	"notebook/internal/reindex"
 	"notebook/internal/store"
 )
+
+// restoreStagePattern names the temporary directory a restore assembles next to
+// the data directory. The leading dot keeps it out of a plain ls.
+const restoreStagePattern = ".notebook-restore-*"
 
 // RestoreOptions controls a restore.
 type RestoreOptions struct {
@@ -33,10 +38,17 @@ func Restore(ctx context.Context, cfg config.Config, snapshotPath string) error 
 
 // RestoreWithOptions is Restore with explicit options.
 //
-// Safety sequence: the manifest digests are verified on a staged copy before
-// any live path is touched, so a truncated or tampered snapshot cannot destroy
-// the current data. With force, the old directory is renamed to a sibling
-// data.bak-<timestamp>, which stays available for manual recovery.
+// Safety sequence: the whole replacement — database, note tree and rebuilt
+// index — is assembled and verified in a staging directory next to the target
+// before the target is touched. Every failure before the final swap therefore
+// leaves the current data directory exactly as it was, and retrying does not
+// need -force: there is nothing half-created to replace. With force, the old
+// directory is renamed to a sibling data.bak-<timestamp>, which stays available
+// for manual recovery.
+//
+// A data directory in use by another notebook process is refused (see
+// internal/datalock): swapping the tree under a running server would lose every
+// write made after the snapshot.
 func RestoreWithOptions(ctx context.Context, cfg config.Config, snapshotPath string, opt RestoreOptions) error {
 	if strings.TrimSpace(cfg.DataDir) == "" {
 		return errors.New("restore: empty data directory")
@@ -73,9 +85,21 @@ func RestoreWithOptions(ctx context.Context, cfg config.Config, snapshotPath str
 		return fmt.Errorf("restore: %s is not empty; pass -force to replace it", dataDir)
 	}
 
+	// Lock the directory being replaced before staging anything. The emptiness
+	// check runs first because taking the lock creates notebook.lock inside an
+	// existing directory, which would make an empty target look non-empty.
+	oldLock, err := datalock.AcquireExisting(dataDir)
+	if err != nil {
+		return fmt.Errorf("restore: %w", err)
+	}
+	defer oldLock.Close()
+
 	// Stage verified copies next to the data directory. The current tree stays
-	// untouched until both members match the manifest.
-	stage, err := os.MkdirTemp(filepath.Dir(dataDir), ".notebook-restore-*")
+	// untouched until the stage is complete and verified.
+	if err := os.MkdirAll(filepath.Dir(dataDir), 0o755); err != nil {
+		return fmt.Errorf("restore: create parent directory: %w", err)
+	}
+	stage, err := os.MkdirTemp(filepath.Dir(dataDir), restoreStagePattern)
 	if err != nil {
 		return fmt.Errorf("restore: create staging dir: %w", err)
 	}
@@ -91,40 +115,67 @@ func RestoreWithOptions(ctx context.Context, cfg config.Config, snapshotPath str
 		}
 	}
 
-	backupPath := ""
+	// Build the replacement inside the stage: note tree first, then the index
+	// rebuilt from it, exactly as a real data directory would look after
+	// reindex. Any failure here leaves the target untouched and retryable
+	// without -force.
+	if err := extractNotesArchive(ctx, stage, filepath.Join(stage, notesMemberName)); err != nil {
+		return err
+	}
+	// The archive was staged only to be extracted. A live data directory keeps no
+	// snapshot members, so the installed tree must not gain one.
+	if err := os.Remove(filepath.Join(stage, notesMemberName)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("restore: remove staged archive: %w", err)
+	}
+	stageDB := filepath.Join(stage, dbMemberName)
+	db, err := store.Open(stageDB)
+	if err != nil {
+		return fmt.Errorf("restore: open staged database: %w", err)
+	}
+	if err := db.Migrate(); err != nil {
+		_ = db.Close()
+		return fmt.Errorf("restore: migrate staged database: %w", err)
+	}
+	if _, err := reindex.Run(ctx, stage, db); err != nil {
+		_ = db.Close()
+		return fmt.Errorf("restore: reindex staged notes: %w", err)
+	}
+	if err := db.Close(); err != nil {
+		return fmt.Errorf("restore: close staged database: %w", err)
+	}
+	// Closing checkpoints the WAL; drop any file the checkpoint left behind so
+	// the installed directory has the same shape a fresh one would.
+	for _, suffix := range []string{"-wal", "-shm"} {
+		if err := os.Remove(stageDB + suffix); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("restore: remove staged journal: %w", err)
+		}
+	}
+
+	// Lock the stage before the swap so the data directory is already locked at
+	// the instant it appears under its final name.
+	stageLock, err := datalock.Acquire(stage)
+	if err != nil {
+		return fmt.Errorf("restore: lock staged data: %w", err)
+	}
+	defer stageLock.Close()
+
+	var backupPath string
 	if exists && !empty {
 		backupPath = uniqueSibling(dataDir)
 		if err := os.Rename(dataDir, backupPath); err != nil {
 			return fmt.Errorf("restore: move current data aside: %w", err)
 		}
+	} else if exists {
+		// An existing empty directory, plus the lock file AcquireExisting created
+		// in it, has to go so the stage can take its place with one rename.
+		if err := os.RemoveAll(dataDir); err != nil {
+			return fmt.Errorf("restore: clear empty data directory: %w", err)
+		}
 	}
-	if err := os.MkdirAll(dataDir, 0o755); err != nil {
-		return restoreFailed(err, backupPath)
+	if err := os.Rename(stage, dataDir); err != nil {
+		return restoreFailed(fmt.Errorf("restore: install data directory: %w", err), backupPath)
 	}
-	if err := os.Rename(filepath.Join(stage, dbMemberName), filepath.Join(dataDir, dbMemberName)); err != nil {
-		return restoreFailed(fmt.Errorf("restore: install database: %w", err), backupPath)
-	}
-	if err := extractNotesArchive(ctx, dataDir, filepath.Join(stage, notesMemberName)); err != nil {
-		return restoreFailed(err, backupPath)
-	}
-
-	// The JSON index is derived; rebuild it from the restored files before any
-	// server can open the database.
-	db, err := store.Open(filepath.Join(dataDir, dbMemberName))
-	if err != nil {
-		return restoreFailed(fmt.Errorf("restore: open restored database: %w", err), backupPath)
-	}
-	if err := db.Migrate(); err != nil {
-		_ = db.Close()
-		return restoreFailed(fmt.Errorf("restore: migrate: %w", err), backupPath)
-	}
-	if _, err := reindex.Run(ctx, dataDir, db); err != nil {
-		_ = db.Close()
-		return restoreFailed(fmt.Errorf("restore: reindex: %w", err), backupPath)
-	}
-	if err := db.Close(); err != nil {
-		return restoreFailed(fmt.Errorf("restore: close: %w", err), backupPath)
-	}
+	// The stage now lives at dataDir; the deferred RemoveAll(stage) is a no-op.
 	return nil
 }
 

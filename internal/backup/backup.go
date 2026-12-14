@@ -38,6 +38,10 @@ const (
 // It is a variable so the build can stamp it later.
 var Version = "dev"
 
+// nowFunc is time.Now, replaced in tests that need several snapshots to share
+// one second and therefore exercise the numeric-suffix naming.
+var nowFunc = time.Now
+
 // Member describes one file inside a snapshot.
 type Member struct {
 	Size   int64  `json:"size"`
@@ -85,7 +89,7 @@ func Create(ctx context.Context, cfg config.Config) (Snapshot, error) {
 		return Snapshot{}, fmt.Errorf("backup: database %s: %w", dbPath, err)
 	}
 
-	createdAt := time.Now().UTC().Truncate(time.Second)
+	createdAt := nowFunc().UTC().Truncate(time.Second)
 	snapshotDir, err := newSnapshotDir(dataDir, createdAt)
 	if err != nil {
 		return Snapshot{}, err
@@ -142,7 +146,9 @@ func Create(ctx context.Context, cfg config.Config) (Snapshot, error) {
 	}
 
 	cleanup = false
-	if err := prune(dataDir, keepSnapshots); err != nil {
+	// Prune only once the new snapshot is complete: the snapshot just printed
+	// to stdout must never be one of the directories retention removes.
+	if err := prune(dataDir, keepSnapshots, snapshotDir); err != nil {
 		// The new snapshot is safe; retention housekeeping is best effort.
 		slog.Warn("backup: prune old snapshots", "error", err)
 	}
@@ -172,8 +178,15 @@ func newSnapshotDir(dataDir string, createdAt time.Time) (string, error) {
 	}
 }
 
-// prune removes the oldest snapshot directories, keeping the newest keep.
-func prune(dataDir string, keep int) error {
+// prune removes the oldest snapshot directories, keeping the newest keep plus
+// protect, the snapshot Create just finished.
+//
+// Ordering is by directory modification time, not by name. Names are not
+// chronology: a snapshot made in a second whose directory was pruned reuses the
+// bare timestamp name, and "-2" sorts before "-10", so a name-ordered sort can
+// put the newest snapshot at the deleted end. mtime is when the directory was
+// created; ties fall back to the name so the order stays deterministic.
+func prune(dataDir string, keep int, protect string) error {
 	backups := filepath.Join(dataDir, "backups")
 	entries, err := os.ReadDir(backups)
 	if err != nil {
@@ -182,20 +195,48 @@ func prune(dataDir string, keep int) error {
 		}
 		return err
 	}
-	var dirs []string
-	for _, e := range entries {
-		if e.IsDir() {
-			dirs = append(dirs, e.Name())
-		}
+	type snapshotDir struct {
+		path string
+		mod  time.Time
 	}
-	sort.Sort(sort.Reverse(sort.StringSlice(dirs)))
-	for i, name := range dirs {
-		if i < keep {
+	var dirs []snapshotDir
+	for _, e := range entries {
+		if !e.IsDir() {
 			continue
 		}
-		if err := os.RemoveAll(filepath.Join(backups, name)); err != nil {
+		info, err := e.Info()
+		if err != nil {
 			return err
 		}
+		dirs = append(dirs, snapshotDir{path: filepath.Join(backups, e.Name()), mod: info.ModTime()})
+	}
+	sort.Slice(dirs, func(i, j int) bool {
+		if !dirs[i].mod.Equal(dirs[j].mod) {
+			return dirs[i].mod.Before(dirs[j].mod)
+		}
+		return dirs[i].path < dirs[j].path
+	})
+
+	protect = filepath.Clean(protect)
+	others := 0
+	for _, d := range dirs {
+		if d.path != protect {
+			others++
+		}
+	}
+	toDelete := others - keep
+	// Walk oldest first; the protected snapshot is skipped wherever it sits.
+	for _, d := range dirs {
+		if toDelete <= 0 {
+			break
+		}
+		if d.path == protect {
+			continue
+		}
+		if err := os.RemoveAll(d.path); err != nil {
+			return err
+		}
+		toDelete--
 	}
 	return nil
 }
@@ -241,9 +282,17 @@ type PurgeStats struct {
 	Files int
 }
 
+// purgeHookAfterScan, when non-nil, runs once after Purge has listed the
+// candidates and before it removes any of them. Tests use it to land a restore
+// inside that window; production never sets it.
+var purgeHookAfterScan func()
+
 // Purge permanently deletes trashed notes whose deleted_at is at or before
-// now-olderThan. The directory goes first, then the derived row; a failure
-// leaves the row, which reindex can clean up later.
+// now-olderThan. The row is removed first with a compare-and-swap on the
+// deleted_at this pass observed; only a winning delete removes the directory.
+// A note restored between the scan and the delete therefore keeps both its row
+// and its directory, while a failure after the row is gone leaves an orphan
+// directory that the next reindex and purge recognise as trash again.
 func Purge(ctx context.Context, cfg config.Config, olderThan time.Duration) (PurgeStats, error) {
 	var st PurgeStats
 	if strings.TrimSpace(cfg.DataDir) == "" {
@@ -266,26 +315,43 @@ func Purge(ctx context.Context, cfg config.Config, olderThan time.Duration) (Pur
 		return st, err
 	}
 	cutoff := time.Now().UTC().Add(-olderThan)
+	type candidate struct {
+		row store.IndexRow
+		dir string
+	}
+	var candidates []candidate
 	for _, row := range rows {
 		if row.DeletedAt == nil || row.DeletedAt.After(cutoff) {
 			continue
-		}
-		if err := ctx.Err(); err != nil {
-			return st, err
 		}
 		dir, err := note.TrashDir(dataDir, row.UserID, row.ID)
 		if err != nil {
 			return st, fmt.Errorf("purge: note %s: %w", row.ID, err)
 		}
-		files, err := countFiles(dir)
-		if err != nil {
-			return st, fmt.Errorf("purge: count %s: %w", dir, err)
-		}
-		if err := os.RemoveAll(dir); err != nil {
-			return st, fmt.Errorf("purge: remove %s: %w", dir, err)
-		}
-		if _, err := db.DeleteNoteRow(ctx, row.ID); err != nil {
+		candidates = append(candidates, candidate{row: row, dir: dir})
+	}
+	if purgeHookAfterScan != nil {
+		purgeHookAfterScan()
+	}
+	for _, c := range candidates {
+		if err := ctx.Err(); err != nil {
 			return st, err
+		}
+		files, err := countFiles(c.dir)
+		if err != nil {
+			return st, fmt.Errorf("purge: count %s: %w", c.dir, err)
+		}
+		won, err := db.DeleteNoteRowIfDeleted(ctx, c.row.ID, *c.row.DeletedAt)
+		if err != nil {
+			return st, err
+		}
+		if !won {
+			// The note was restored (or re-deleted at another instant) after
+			// the scan; it is live data again, not ours to remove.
+			continue
+		}
+		if err := os.RemoveAll(c.dir); err != nil {
+			return st, fmt.Errorf("purge: remove %s: %w", c.dir, err)
 		}
 		st.Notes++
 		st.Files += files

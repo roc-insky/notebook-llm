@@ -4,6 +4,7 @@ import (
 	"archive/tar"
 	"bytes"
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -13,6 +14,7 @@ import (
 	"github.com/klauspost/compress/zstd"
 
 	"notebook/internal/config"
+	"notebook/internal/datalock"
 	"notebook/internal/note"
 	"notebook/internal/reindex"
 	"notebook/internal/store"
@@ -150,6 +152,13 @@ func TestRestoreRoundTripsNotes(t *testing.T) {
 	if err != nil || !bytes.Equal(asset, assetBytes) {
 		t.Fatalf("restored asset = %q, %v", asset, err)
 	}
+	// The installed tree must look like a live data directory: the snapshot
+	// members and journals are staging artifacts.
+	for _, unwanted := range []string{notesMemberName, dbMemberName + "-wal", dbMemberName + "-shm"} {
+		if _, err := os.Stat(filepath.Join(target, unwanted)); !os.IsNotExist(err) {
+			t.Fatalf("restored data directory contains %s (stat error %v)", unwanted, err)
+		}
+	}
 
 	db := openTestDB(t, target)
 	defer db.Close()
@@ -205,8 +214,11 @@ func TestRestoreRefusesTamperedMember(t *testing.T) {
 	}
 }
 
-func TestRestoreRejectsTraversalMember(t *testing.T) {
-	ctx := context.Background()
+// maliciousSnapshot builds a snapshot whose note archive contains a member
+// escaping the data directory. Member digests are correct, so it fails only at
+// extraction time, after staging has begun.
+func maliciousSnapshot(t *testing.T) string {
+	t.Helper()
 	snapDir := filepath.Join(t.TempDir(), "snap")
 	if err := os.MkdirAll(snapDir, 0o700); err != nil {
 		t.Fatal(err)
@@ -237,10 +249,15 @@ func TestRestoreRejectsTraversalMember(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	return snapDir
+}
 
+func TestRestoreRejectsTraversalMember(t *testing.T) {
+	ctx := context.Background()
+	snapDir := maliciousSnapshot(t)
 	parent := t.TempDir()
 	target := filepath.Join(parent, "data")
-	err = Restore(ctx, config.Config{DataDir: target}, snapDir)
+	err := Restore(ctx, config.Config{DataDir: target}, snapDir)
 	if err == nil || !strings.Contains(err.Error(), "unsafe member") {
 		t.Fatalf("Restore traversal error = %v, want unsafe member", err)
 	}
@@ -331,7 +348,7 @@ func TestPruneKeepsNewestSnapshots(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := prune(dataDir, keepSnapshots); err != nil {
+	if err := prune(dataDir, keepSnapshots, ""); err != nil {
 		t.Fatal(err)
 	}
 	entries, err := os.ReadDir(backups)
@@ -340,6 +357,180 @@ func TestPruneKeepsNewestSnapshots(t *testing.T) {
 	}
 	if len(entries) != keepSnapshots {
 		t.Fatalf("kept %d snapshots, want %d", len(entries), keepSnapshots)
+	}
+}
+
+// TestCreateNeverPrunesTheSnapshotItJustWrote is review item 1. Snapshot
+// directory names have second resolution and a freed name is reused, so the
+// newest snapshot can carry the lexically smallest name. This test reproduces
+// that: seventeen creates in one second free the bare timestamp name (pruning
+// the oldest), the next create reuses it, and prune must not delete it again.
+func TestCreateNeverPrunesTheSnapshotItJustWrote(t *testing.T) {
+	dir, _ := newDataset(t)
+	fixed := t0()
+	origNow := nowFunc
+	nowFunc = func() time.Time { return fixed }
+	t.Cleanup(func() { nowFunc = origNow })
+
+	backups := filepath.Join(dir, "backups")
+	var snaps []Snapshot
+	for i := 0; i < keepSnapshots+3; i++ {
+		snap, err := Create(context.Background(), config.Config{DataDir: dir})
+		if err != nil {
+			t.Fatalf("Create #%d: %v", i, err)
+		}
+		snaps = append(snaps, snap)
+	}
+
+	last := snaps[len(snaps)-1]
+	base := fixed.Format("20060102T150405Z")
+	if got := filepath.Base(last.Path); got != base {
+		t.Fatalf("last snapshot dir = %q, want the reused %q", got, base)
+	}
+	if _, err := os.Stat(filepath.Join(last.Path, dbMemberName)); err != nil {
+		t.Fatalf("the printed snapshot was pruned: %v", err)
+	}
+	entries, err := os.ReadDir(backups)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != keepSnapshots+1 {
+		t.Fatalf("kept %d snapshots, want %d", len(entries), keepSnapshots+1)
+	}
+	// The 14 most recent earlier snapshots are still there; only the two oldest
+	// were retired.
+	for _, snap := range snaps[2 : len(snaps)-1] {
+		if _, err := os.Stat(filepath.Join(snap.Path, dbMemberName)); err != nil {
+			t.Fatalf("recent snapshot %s vanished: %v", filepath.Base(snap.Path), err)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(snaps[1].Path, dbMemberName)); !os.IsNotExist(err) {
+		t.Fatalf("the oldest snapshot %s survived: %v", filepath.Base(snaps[1].Path), err)
+	}
+}
+
+// TestPurgeSkipsNoteRestoredAfterScan is review item 4: Purge removes the row
+// with a compare-and-set on the deleted_at it observed, so a note restored
+// between the scan and the delete keeps its row and its directory.
+func TestPurgeSkipsNoteRestoredAfterScan(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	db := openTestDB(t, dir)
+	id := note.NewID()
+	trashPath := writeTestNote(t, dir, id, 2, ptrTime(time.Now().UTC().Add(-48*time.Hour)), "trashed")
+	if _, err := reindex.Run(ctx, dir, db); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	liveDir, err := note.NoteDir(dir, testUser, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	origHook := purgeHookAfterScan
+	t.Cleanup(func() { purgeHookAfterScan = origHook })
+	purgeHookAfterScan = func() {
+		// A restore lands between the scan and the per-row delete: the note moves
+		// back into the live tree and deleted_at is cleared.
+		if err := os.MkdirAll(filepath.Dir(liveDir), 0o700); err != nil {
+			t.Error(err)
+			return
+		}
+		if err := os.Rename(filepath.Dir(trashPath), liveDir); err != nil {
+			t.Error(err)
+			return
+		}
+		restored, err := store.Open(filepath.Join(dir, "notebook.db"))
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		defer restored.Close()
+		if _, err := restored.Exec(ctx, "UPDATE notes SET deleted_at = NULL WHERE id = ?", id); err != nil {
+			t.Error(err)
+		}
+	}
+
+	st, err := Purge(ctx, config.Config{DataDir: dir}, 24*time.Hour)
+	if err != nil {
+		t.Fatalf("Purge: %v", err)
+	}
+	if st.Notes != 0 || st.Files != 0 {
+		t.Fatalf("purge removed a restored note: %+v", st)
+	}
+	if _, err := os.Stat(filepath.Join(liveDir, "note.md")); err != nil {
+		t.Fatalf("restored note directory was removed: %v", err)
+	}
+	db = openTestDB(t, dir)
+	defer db.Close()
+	row, err := db.NoteByID(ctx, id)
+	if err != nil {
+		t.Fatalf("restored row was deleted: %v", err)
+	}
+	if row.DeletedAt != nil {
+		t.Fatalf("deleted_at = %v, want nil", row.DeletedAt)
+	}
+}
+
+// TestRestoreFailureLeavesTargetRetryable is review item 7: the replacement is
+// assembled and verified in a staging directory, so a failing restore creates
+// nothing at the target and the retry does not need -force.
+func TestRestoreFailureLeavesTargetRetryable(t *testing.T) {
+	ctx := context.Background()
+	bad := maliciousSnapshot(t)
+	parent := t.TempDir()
+	target := filepath.Join(parent, "data")
+	err := Restore(ctx, config.Config{DataDir: target}, bad)
+	if err == nil || !strings.Contains(err.Error(), "unsafe member") {
+		t.Fatalf("restore of traversal snapshot = %v, want unsafe member", err)
+	}
+	if _, statErr := os.Stat(target); !os.IsNotExist(statErr) {
+		t.Fatalf("failed restore left %s behind: %v", target, statErr)
+	}
+	entries, err := os.ReadDir(parent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		t.Fatalf("failed restore left %s behind", e.Name())
+	}
+
+	goodDir, _ := newDataset(t)
+	good, err := Create(ctx, config.Config{DataDir: goodDir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := Restore(ctx, config.Config{DataDir: target}, good.Path); err != nil {
+		t.Fatalf("retry without -force: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(target, dbMemberName)); err != nil {
+		t.Fatalf("retried restore missing database: %v", err)
+	}
+}
+
+// TestRestoreRefusesLiveDataDirectory is review item 2 at package level: a
+// directory another notebook process holds is refused instead of swapped out
+// from under it.
+func TestRestoreRefusesLiveDataDirectory(t *testing.T) {
+	ctx := context.Background()
+	dir, _ := newDataset(t)
+	snap, err := Create(ctx, config.Config{DataDir: dir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	lock, err := datalock.Acquire(dir)
+	if err != nil {
+		t.Fatalf("Acquire: %v", err)
+	}
+	defer lock.Close()
+	err = RestoreWithOptions(ctx, config.Config{DataDir: dir}, snap.Path, RestoreOptions{Force: true})
+	if err == nil || !errors.Is(err, datalock.ErrLocked) {
+		t.Fatalf("restore of a locked data dir = %v, want ErrLocked", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "notes")); err != nil {
+		t.Fatalf("refused restore touched the live tree: %v", err)
 	}
 }
 

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"time"
 )
 
 // IndexRow is one note row together with the render bookkeeping that reindex
@@ -83,7 +84,24 @@ func (db *DB) UpsertNoteFromFile(ctx context.Context, n Note) error {
 			body_text = excluded.body_text,
 			deleted_at = excluded.deleted_at,
 			size_bytes = excluded.size_bytes,
-			has_mermaid = excluded.has_mermaid`,
+			has_mermaid = excluded.has_mermaid,
+			-- A body (or mermaid) change at the same revision still invalidates
+			-- the artifact: the worker only compares revisions, so leaving the
+			-- row "ready" here would serve the old index.html forever. Drop the
+			-- render bookkeeping whenever the rendered input changed so the
+			-- queue converges the artifact.
+			render_status = CASE
+				WHEN notes.body_text = excluded.body_text AND notes.has_mermaid = excluded.has_mermaid
+				THEN notes.render_status ELSE 'queued' END,
+			rendered_revision = CASE
+				WHEN notes.body_text = excluded.body_text AND notes.has_mermaid = excluded.has_mermaid
+				THEN notes.rendered_revision ELSE NULL END,
+			render_error = CASE
+				WHEN notes.body_text = excluded.body_text AND notes.has_mermaid = excluded.has_mermaid
+				THEN notes.render_error ELSE NULL END,
+			render_started_at = CASE
+				WHEN notes.body_text = excluded.body_text AND notes.has_mermaid = excluded.has_mermaid
+				THEN notes.render_started_at ELSE NULL END`,
 		n.ID, n.UserID, n.Title, formatTime(n.CreatedAt), formatTime(n.UpdatedAt),
 		n.Revision, n.BodyText, nullableTime(n.DeletedAt), n.SizeBytes, boolInt(n.HasMermaid))
 	if err != nil {
@@ -103,6 +121,26 @@ func boolInt(v bool) int {
 // gone; missing rows are not an error so a retried pass stays idempotent.
 func (db *DB) DeleteNoteRow(ctx context.Context, id string) (bool, error) {
 	res, err := db.ExecContext(ctx, `DELETE FROM notes WHERE id = ?`, id)
+	if err != nil {
+		return false, fmt.Errorf("delete note row %s: %w", id, err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	return n > 0, nil
+}
+
+// DeleteNoteRowIfDeleted removes one trashed row, but only while its
+// deleted_at still matches the instant the caller observed. Purge uses it as a
+// compare-and-swap: a note restored between the scan and the delete keeps its
+// row (and therefore its directory), so a purge decided on an older view can
+// never remove the live row of a note that has since come back.
+//
+// The boolean reports whether the row was removed; false means the CAS lost,
+// which callers treat as "skip, someone else owns this note now".
+func (db *DB) DeleteNoteRowIfDeleted(ctx context.Context, id string, deletedAt time.Time) (bool, error) {
+	res, err := db.ExecContext(ctx, `DELETE FROM notes WHERE id = ? AND deleted_at = ?`, id, formatTime(deletedAt))
 	if err != nil {
 		return false, fmt.Errorf("delete note row %s: %w", id, err)
 	}
