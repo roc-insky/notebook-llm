@@ -1,0 +1,379 @@
+package httpapi_test
+
+import (
+	"encoding/json"
+	"net/http"
+	"net/url"
+	"regexp"
+	"strings"
+	"testing"
+)
+
+// nonceFromBody pulls the per-response nonce out of the page so the CSP header
+// can be compared against it.
+func nonceFromBody(t *testing.T, body string) string {
+	t.Helper()
+	m := regexp.MustCompile(`data-nonce="([^"]+)"`).FindStringSubmatch(body)
+	if m == nil {
+		t.Fatalf("page has no data-nonce attribute")
+	}
+	return m[1]
+}
+
+func TestPagesRequireLogin(t *testing.T) {
+	e := newTestServer(t)
+	for _, target := range []string{"/", "/trash", "/admin/users"} {
+		rec := serve(e, newRequest(e, http.MethodGet, target))
+		if rec.Code != http.StatusSeeOther {
+			t.Fatalf("GET %s: status = %d, want 303", target, rec.Code)
+		}
+		loc := rec.Header().Get("Location")
+		want := "/login?next="
+		if target == "/" {
+			// next "/" is the default and is omitted.
+			want = "/login"
+			if loc != want {
+				t.Fatalf("GET %s: Location = %q, want %q", target, loc, want)
+			}
+			continue
+		}
+		if !strings.HasPrefix(loc, want) {
+			t.Fatalf("GET %s: Location = %q, want %s...", target, loc, want)
+		}
+	}
+}
+
+func TestLoginPageIsAnonymous(t *testing.T) {
+	e := newTestServer(t)
+	rec := serve(e, newRequest(e, http.MethodGet, "/login?next=/edit/abc"))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", rec.Code)
+	}
+	body := rec.Body.String()
+	if !strings.Contains(body, "忘记密码请联系管理员") {
+		t.Fatalf("login page missing the password hint")
+	}
+	if !strings.Contains(body, `name="next" value="/edit/abc"`) {
+		t.Fatalf("login page lost the next target")
+	}
+	csp := rec.Header().Get("Content-Security-Policy")
+	if !strings.Contains(csp, "default-src 'none'") || !strings.Contains(csp, "frame-ancestors 'none'") {
+		t.Fatalf("login CSP = %q", csp)
+	}
+	if strings.Contains(csp, "unsafe-inline") {
+		t.Fatalf("login CSP allows inline styles: %q", csp)
+	}
+	if nonce := nonceFromBody(t, body); !strings.Contains(csp, "'nonce-"+nonce+"'") {
+		t.Fatalf("CSP nonce does not match page nonce: %q", csp)
+	}
+}
+
+func TestLoginSubmitFormRedirects(t *testing.T) {
+	e := newTestServer(t)
+	u := e.newUser("alice", "correct horse", "")
+
+	form := url.Values{"username": {"alice"}, "password": {"correct horse"}, "next": {"/trash"}}
+	req := newRequest(e, http.MethodPost, "/login", form.Encode())
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	rec := serve(e, req)
+	if rec.Code != http.StatusSeeOther {
+		t.Fatalf("status = %d, want 303 (body %q)", rec.Code, rec.Body.String())
+	}
+	if loc := rec.Header().Get("Location"); loc != "/trash" {
+		t.Fatalf("Location = %q, want /trash", loc)
+	}
+	cookie, ok := findCookie(rec, "sid")
+	if !ok || cookie.Value == "" {
+		t.Fatalf("login did not set a session cookie")
+	}
+
+	req = newRequest(e, http.MethodGet, "/trash")
+	req.AddCookie(cookie)
+	rec = serve(e, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("trash after login: status = %d, want 200", rec.Code)
+	}
+	if !strings.Contains(rec.Body.String(), "回收站") {
+		t.Fatalf("trash page missing its heading")
+	}
+
+	// The form path must not accept a cross-site next target.
+	form.Set("next", "//evil.example/x")
+	req = newRequest(e, http.MethodPost, "/login", form.Encode())
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	rec = serve(e, req)
+	if loc := rec.Header().Get("Location"); loc != "/" {
+		t.Fatalf("cross-site next: Location = %q, want /", loc)
+	}
+	_ = u
+}
+
+func TestLoginSubmitFormRejectsBadPassword(t *testing.T) {
+	e := newTestServer(t)
+	e.newUser("bob", "right password", "")
+
+	form := url.Values{"username": {"bob"}, "password": {"wrong"}}
+	req := newRequest(e, http.MethodPost, "/login", form.Encode())
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	rec := serve(e, req)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("status = %d, want 401", rec.Code)
+	}
+	if !strings.Contains(rec.Body.String(), "用户名或密码不正确") {
+		t.Fatalf("wrong-password page lost its inline error")
+	}
+	if _, ok := findCookie(rec, "sid"); ok {
+		t.Fatalf("failed login set a session cookie")
+	}
+}
+
+func TestLoginFormIsRateLimited(t *testing.T) {
+	e := newTestServer(t)
+	e.newUser("carol", "right password", "")
+
+	post := func() *http.Request {
+		form := url.Values{"username": {"carol"}, "password": {"wrong"}}
+		req := newRequest(e, http.MethodPost, "/login", form.Encode())
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		return req
+	}
+	for i := 0; i < 5; i++ {
+		serve(e, post())
+	}
+	rec := serve(e, post())
+	if rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("status = %d, want 429", rec.Code)
+	}
+	if rec.Header().Get("Retry-After") == "" {
+		t.Fatalf("429 response has no Retry-After")
+	}
+}
+
+func TestEditorUnknownNoteIs404(t *testing.T) {
+	e := newTestServer(t)
+	u := e.newUser("dave", "pw", "")
+
+	for _, target := range []string{"/edit/not-a-ulid", "/edit/01ARZ3NDEKTSV4RRFFQ69G5FAV"} {
+		rec := serveAs(e, u, http.MethodGet, target)
+		if rec.Code != http.StatusNotFound {
+			t.Fatalf("GET %s: status = %d, want 404", target, rec.Code)
+		}
+		if !strings.Contains(rec.Body.String(), "没有找到这一页") {
+			t.Fatalf("GET %s: missing not-found copy", target)
+		}
+	}
+}
+
+func TestListAndEditorPages(t *testing.T) {
+	e := newTestServer(t)
+	u := e.newUser("erin", "pw", "")
+
+	rec := serveAs(e, u, http.MethodPost, "/api/notes", `{"title":"第一篇"}`)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create note: status = %d, body %q", rec.Code, rec.Body.String())
+	}
+	var created struct {
+		ID string `json:"id"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &created); err != nil || created.ID == "" {
+		t.Fatalf("create note: bad body %q (%v)", rec.Body.String(), err)
+	}
+
+	rec = serveAs(e, u, http.MethodGet, "/")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("list: status = %d", rec.Code)
+	}
+	body := rec.Body.String()
+	if !strings.Contains(body, "第一篇") || !strings.Contains(body, "/edit/"+created.ID) {
+		t.Fatalf("list page missing the note row")
+	}
+	if !strings.Contains(body, `href="/n/`+created.ID+`/"`) {
+		t.Fatalf("list page missing the artifact link")
+	}
+	csp := rec.Header().Get("Content-Security-Policy")
+	if !strings.Contains(csp, "'nonce-"+nonceFromBody(t, body)+"'") {
+		t.Fatalf("list CSP nonce does not match page nonce: %q", csp)
+	}
+
+	rec = serveAs(e, u, http.MethodGet, "/edit/"+created.ID)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("editor: status = %d, body %q", rec.Code, rec.Body.String())
+	}
+	body = rec.Body.String()
+	for _, want := range []string{
+		`data-note-id="` + created.ID + `"`,
+		`data-revision="`,
+		`id="note-body"`,
+		`id="conflict-banner"`,
+		`id="preview"`,
+		`/static/editor.js`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("editor page missing %q", want)
+		}
+	}
+	if strings.Contains(body, "<script>") {
+		t.Fatalf("editor page must not use inline scripts")
+	}
+}
+
+func TestPreviewFrameIsStandalone(t *testing.T) {
+	e := newTestServer(t)
+	id := "01ARZ3NDEKTSV4RRFFQ69G5FAV"
+
+	rec := serve(e, newRequest(e, http.MethodGet, "/preview-frame?note="+id))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", rec.Code)
+	}
+	body := rec.Body.String()
+	if !strings.Contains(body, `data-assets-base="/n/`+id+`/assets/"`) {
+		t.Fatalf("preview frame lost the assets base")
+	}
+	if !strings.Contains(body, "/static/note.css") || !strings.Contains(body, `id="doc"`) {
+		t.Fatalf("preview frame is missing its stylesheet or document node")
+	}
+	csp := rec.Header().Get("Content-Security-Policy")
+	if !strings.Contains(csp, "frame-ancestors 'self'") {
+		t.Fatalf("preview CSP must allow this origin to embed it: %q", csp)
+	}
+
+	rec = serve(e, newRequest(e, http.MethodGet, "/preview-frame"))
+	if !strings.Contains(rec.Body.String(), `data-assets-base=""`) {
+		t.Fatalf("preview frame without a note id should have no assets base")
+	}
+}
+
+func TestTrashPageListsDeletedNotes(t *testing.T) {
+	e := newTestServer(t)
+	u := e.newUser("frank", "pw", "")
+
+	rec := serveAs(e, u, http.MethodPost, "/api/notes", `{"title":"要删的"}`)
+	var created struct {
+		ID string `json:"id"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &created); err != nil || created.ID == "" {
+		t.Fatalf("create note: %q (%v)", rec.Body.String(), err)
+	}
+	if rec := serveAs(e, u, http.MethodDelete, "/api/notes/"+created.ID); rec.Code != http.StatusNoContent {
+		t.Fatalf("delete note: status = %d", rec.Code)
+	}
+
+	rec = serveAs(e, u, http.MethodGet, "/trash")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("trash: status = %d", rec.Code)
+	}
+	body := rec.Body.String()
+	if !strings.Contains(body, "要删的") || !strings.Contains(body, `data-restore-note="`+created.ID+`"`) {
+		t.Fatalf("trash page missing the deleted note row")
+	}
+}
+
+func TestAdminPageIsAdminOnly(t *testing.T) {
+	e := newTestServer(t)
+	admin := e.newUser("root", "pw", "admin")
+	member := e.newUser("gina", "pw", "")
+
+	rec := serveAs(e, member, http.MethodGet, "/admin/users")
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("member on /admin/users: status = %d, want 404", rec.Code)
+	}
+
+	rec = serveAs(e, admin, http.MethodGet, "/admin/users")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("admin on /admin/users: status = %d", rec.Code)
+	}
+	body := rec.Body.String()
+	if !strings.Contains(body, "gina") {
+		t.Fatalf("admin page missing the other account")
+	}
+}
+
+func TestPageAssetsAreVersioned(t *testing.T) {
+	e := newTestServer(t)
+	u := e.newUser("vera", "vera-password", "")
+	body := serveAs(e, u, http.MethodGet, "/").Body.String()
+	m := regexp.MustCompile(`/static/app\.css\?v=([0-9a-f]{10})`).FindStringSubmatch(body)
+	if m == nil {
+		t.Fatalf("list page does not version app.css: %q", body[:200])
+	}
+	rec := serve(e, newRequest(e, http.MethodGet, "/static/app.css?v="+m[1]))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("versioned app.css: status = %d", rec.Code)
+	}
+}
+
+func TestStaticAssetsAreServed(t *testing.T) {
+	e := newTestServer(t)
+
+	rec := serve(e, newRequest(e, http.MethodGet, "/static/app.css"))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("app.css: status = %d", rec.Code)
+	}
+	if ct := rec.Header().Get("Content-Type"); !strings.HasPrefix(ct, "text/css") {
+		t.Fatalf("app.css: Content-Type = %q", ct)
+	}
+	if !strings.Contains(rec.Body.String(), "--paper") {
+		t.Fatalf("app.css is missing its tokens")
+	}
+
+	if cc := rec.Header().Get("Cache-Control"); !strings.Contains(cc, "immutable") {
+		t.Fatalf("app.css: Cache-Control = %q, want immutable", cc)
+	}
+
+	rec = serve(e, newRequest(e, http.MethodGet, "/static/mermaid.min.js"))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("mermaid.min.js: status = %d", rec.Code)
+	}
+	if ct := rec.Header().Get("Content-Type"); !strings.Contains(ct, "javascript") {
+		t.Fatalf("mermaid.min.js: Content-Type = %q", ct)
+	}
+	if rec.Body.Len() < 1_000_000 {
+		t.Fatalf("mermaid.min.js looks truncated: %d bytes", rec.Body.Len())
+	}
+}
+
+func TestUnknownPathRendersNotFoundPage(t *testing.T) {
+	e := newTestServer(t)
+	u := e.newUser("hugo", "pw", "")
+
+	rec := serveAs(e, u, http.MethodGet, "/no-such-page")
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("status = %d, want 404", rec.Code)
+	}
+	if !strings.Contains(rec.Body.String(), "没有找到这一页") {
+		t.Fatalf("unknown path did not render the not-found page")
+	}
+
+	rec = serve(e, newRequest(e, http.MethodGet, "/no-such-page"))
+	if rec.Code != http.StatusSeeOther {
+		t.Fatalf("anonymous unknown path: status = %d, want 303", rec.Code)
+	}
+	if loc := rec.Header().Get("Location"); !strings.HasPrefix(loc, "/login?next=") {
+		t.Fatalf("anonymous unknown path: Location = %q", loc)
+	}
+}
+
+func TestLogoutFormClearsSession(t *testing.T) {
+	e := newTestServer(t)
+	u := e.newUser("ivy", "pw", "")
+	cookie := sessionCookieFor(e, u)
+
+	req := newRequest(e, http.MethodPost, "/logout")
+	req.AddCookie(cookie)
+	rec := serve(e, req)
+	if rec.Code != http.StatusSeeOther {
+		t.Fatalf("status = %d, want 303", rec.Code)
+	}
+	if loc := rec.Header().Get("Location"); loc != "/login" {
+		t.Fatalf("Location = %q, want /login", loc)
+	}
+	if n := countSessions(t, e.DB); n != 0 {
+		t.Fatalf("sessions after logout = %d, want 0", n)
+	}
+	req = newRequest(e, http.MethodGet, "/")
+	req.AddCookie(cookie)
+	rec = serve(e, req)
+	if rec.Code != http.StatusSeeOther {
+		t.Fatalf("session survived logout: status = %d", rec.Code)
+	}
+}

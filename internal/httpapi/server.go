@@ -82,7 +82,18 @@ func New(cfg config.Config, deps Deps) *Server {
 	mux.Handle("/n/{id}", auth.RequireUser(http.HandlerFunc(s.handleArtifactRedirect)))
 	mux.Handle("/n/{id}/", auth.RequireUser(http.HandlerFunc(s.handleArtifact)))
 	mux.Handle("/n/{id}/assets/{name...}", auth.RequireUser(http.HandlerFunc(s.handleAsset)))
-	mux.Handle("/", http.HandlerFunc(handleShell))
+	// HTML surface. The list page owns "/"; everything unmatched renders the
+	// same not-found page instead of leaking the mux's plain-text 404.
+	mux.HandleFunc("GET /login", s.handleLoginPage)
+	mux.HandleFunc("POST /login", s.handleLoginSubmit)
+	mux.HandleFunc("POST /logout", s.handleLogoutPage)
+	mux.HandleFunc("GET /{$}", s.handleListPage)
+	mux.HandleFunc("GET /edit/{id}", s.handleEditorPage)
+	mux.HandleFunc("GET /trash", s.handleTrashPage)
+	mux.HandleFunc("GET /admin/users", s.handleAdminUsersPage)
+	mux.HandleFunc("GET /preview-frame", s.handlePreviewFrame)
+	mux.Handle("/static/", s.handleStatic())
+	mux.HandleFunc("/", s.handlePageNotFound)
 
 	// Order matters: the origin check runs first so a cross-site write is
 	// rejected before the session lookup touches the database.

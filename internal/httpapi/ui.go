@@ -1,0 +1,818 @@
+package httpapi
+
+// The HTML surface: server-rendered pages for the login form, the note list,
+// the editor, the trash and the accounts list. Every page is a small template
+// parsed from web.FS; only the editor ships real JavaScript, and the preview
+// frame keeps that JavaScript away from the page DOM.
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/base64"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"html/template"
+	"io/fs"
+	"log"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"notebook/internal/auth"
+	"notebook/internal/note"
+	"notebook/internal/store"
+	"notebook/web"
+)
+
+// staticFS is dist/ inside the embedded frontend.
+var staticFS = func() fs.FS {
+	sub, err := fs.Sub(web.FS, "dist")
+	if err != nil {
+		// The embed directive guarantees dist/ exists in the binary.
+		panic("httpapi: embedded dist: " + err.Error())
+	}
+	return sub
+}()
+
+// assetVersion is a short digest of everything under dist/. Templates append it
+// as a query string so browsers may cache an asset forever; a new binary means
+// new URLs, and an old tab can never mix yesterday's JavaScript with today's
+// HTML.
+var assetVersion = sync.OnceValue(func() string {
+	h := sha256.New()
+	err := fs.WalkDir(staticFS, ".", func(path string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return err
+		}
+		data, readErr := fs.ReadFile(staticFS, path)
+		if readErr != nil {
+			return readErr
+		}
+		fmt.Fprintf(h, "%s\x00%d\x00", path, len(data))
+		h.Write(data)
+		return nil
+	})
+	if err != nil {
+		// A digest failure must not take the app down; "dev" simply means
+		// browsers revalidate on the next build.
+		return "dev"
+	}
+	return hex.EncodeToString(h.Sum(nil))[:10]
+})
+
+// pageFuncs are available to every page template.
+var pageFuncs = template.FuncMap{
+	"asset": func(name string) string {
+		return "/static/" + name + "?v=" + assetVersion()
+	},
+}
+
+// pages holds one parsed template set per page. Parsing happens once per
+// process; a template error is a build error, not a runtime condition, but it
+// is reported as a 500 rather than crashing a running server.
+var pages = sync.OnceValues(func() (map[string]*template.Template, error) {
+	names := []string{"login", "list", "trash", "admin", "editor", "notfound"}
+	out := make(map[string]*template.Template, len(names)+1)
+	for _, name := range names {
+		t, err := template.New(name).Funcs(pageFuncs).ParseFS(web.FS, "templates/base.html", "templates/"+name+".html")
+		if err != nil {
+			return nil, fmt.Errorf("parse %s: %w", name, err)
+		}
+		out[name] = t
+	}
+	// The preview frame is a document of its own: no app shell, no appbar.
+	frame, err := template.New("preview-frame").Funcs(pageFuncs).ParseFS(web.FS, "templates/preview-frame.html")
+	if err != nil {
+		return nil, fmt.Errorf("parse preview-frame: %w", err)
+	}
+	out["preview-frame"] = frame
+	return out, nil
+})
+
+// appCSP is the application shell policy. style-src carries a nonce so
+// CodeMirror's runtime styles are allowed without a blanket 'unsafe-inline'.
+const appCSP = "default-src 'none'; script-src 'self'; style-src 'self' 'nonce-%s'; " +
+	"img-src 'self' data:; connect-src 'self'; frame-src 'self'; base-uri 'none'; " +
+	"form-action 'self'; frame-ancestors 'none'"
+
+// frameCSP is the policy for /preview-frame. The frame may only be embedded by
+// this origin; mermaid injects its own <style> elements, so inline styles are
+// allowed inside the frame and nowhere else.
+const frameCSP = "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; " +
+	"img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'none'; " +
+	"frame-ancestors 'self'"
+
+// newNonce returns a fresh 144-bit nonce, base64url encoded. It is generated
+// per response from crypto/rand and never derived from the request.
+func newNonce() (string, error) {
+	buf := make([]byte, 18)
+	if _, err := rand.Read(buf); err != nil {
+		return "", err
+	}
+	return base64.RawURLEncoding.EncodeToString(buf), nil
+}
+
+// writePage renders a page template with the common HTML headers. name is the
+// page file under templates/.
+func writePage(w http.ResponseWriter, status int, name, csp string, data any) {
+	all, err := pages()
+	if err != nil {
+		log.Printf("httpapi: load page templates: %v", err)
+		http.Error(w, "页面模板加载失败", http.StatusInternalServerError)
+		return
+	}
+	t, ok := all[name]
+	if !ok {
+		log.Printf("httpapi: unknown page template %q", name)
+		http.Error(w, "页面模板加载失败", http.StatusInternalServerError)
+		return
+	}
+	tmplName := "base.html"
+	if name == "preview-frame" {
+		tmplName = "preview-frame.html"
+	}
+
+	// Render into a buffer first: a template failure must not leave a
+	// half-written page with a 200 status line already on the wire.
+	var buf bytes.Buffer
+	if err := t.ExecuteTemplate(&buf, tmplName, data); err != nil {
+		log.Printf("httpapi: render page %s: %v", name, err)
+		http.Error(w, "页面渲染失败", http.StatusInternalServerError)
+		return
+	}
+
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Referrer-Policy", "no-referrer")
+	w.Header().Set("Content-Security-Policy", csp)
+	w.WriteHeader(status)
+	_, _ = buf.WriteTo(w)
+}
+
+// pageUser returns the authenticated user or redirects an anonymous visitor to
+// the login page with a next target.
+func (s *Server) pageUser(w http.ResponseWriter, r *http.Request) (auth.User, bool) {
+	u, ok := auth.UserFrom(r.Context())
+	if !ok {
+		http.Redirect(w, r, loginRedirectURL(r.URL.RequestURI()), http.StatusSeeOther)
+		return auth.User{}, false
+	}
+	return u, true
+}
+
+// loginRedirectURL builds the login URL for an anonymous visitor. A next of
+// "/" is the default and is left out so the common case stays /login.
+func loginRedirectURL(raw string) string {
+	next := safeNext(raw)
+	if next == "/" {
+		return "/login"
+	}
+	return "/login?next=" + nextQuery(next)
+}
+
+// nextQuery escapes a same-site path for the ?next= parameter.
+func nextQuery(raw string) string {
+	return url.QueryEscape(raw)
+}
+
+// safeNext accepts a same-site path and replaces anything else with "/".
+// It refuses the login page itself so a redirect cannot loop.
+func safeNext(raw string) string {
+	if raw == "" || !strings.HasPrefix(raw, "/") || strings.HasPrefix(raw, "//") {
+		return "/"
+	}
+	if strings.IndexFunc(raw, func(c rune) bool { return c < 0x20 || c == '\\' }) >= 0 {
+		return "/"
+	}
+	if raw == "/login" || strings.HasPrefix(raw, "/login?") || strings.HasPrefix(raw, "/login#") {
+		return "/"
+	}
+	return raw
+}
+
+func (s *Server) handleStatic() http.Handler {
+	fileServer := http.StripPrefix("/static", http.FileServer(http.FS(staticFS)))
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Asset URLs carry assetVersion, so a cached copy can never go stale
+		// against a newer binary.
+		w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		fileServer.ServeHTTP(w, r)
+	})
+}
+
+// ---------- login ----------
+
+type loginPage struct {
+	Title    string
+	Nonce    string
+	Error    string
+	Next     string
+	Username string
+}
+
+func (s *Server) handleLoginPage(w http.ResponseWriter, r *http.Request) {
+	if _, ok := auth.UserFrom(r.Context()); ok {
+		http.Redirect(w, r, safeNext(r.URL.Query().Get("next")), http.StatusSeeOther)
+		return
+	}
+	s.renderLogin(w, r, http.StatusOK, "", r.URL.Query().Get("next"), "")
+}
+
+func (s *Server) renderLogin(w http.ResponseWriter, r *http.Request, status int, message, next, username string) {
+	nonce, err := newNonce()
+	if err != nil {
+		http.Error(w, "页面渲染失败", http.StatusInternalServerError)
+		return
+	}
+	writePage(w, status, "login", fmt.Sprintf(appCSP, nonce), loginPage{
+		Title:    "登录 · 笔记",
+		Nonce:    nonce,
+		Error:    message,
+		Next:     safeNext(next),
+		Username: username,
+	})
+}
+
+func (s *Server) handleLoginSubmit(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, loginBodyLimit)
+	if err := r.ParseForm(); err != nil {
+		status := http.StatusBadRequest
+		message := "请求格式不对，重新输入一次。"
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) {
+			status = http.StatusRequestEntityTooLarge
+			message = "请求过大，精简后重新登录。"
+		}
+		s.renderLogin(w, r, status, message, r.PostFormValue("next"), r.PostFormValue("username"))
+		return
+	}
+
+	username := strings.TrimSpace(r.PostFormValue("username"))
+	password := r.PostFormValue("password")
+	next := safeNext(r.PostFormValue("next"))
+
+	peer := clientIP(r)
+	ipKey := "ip:" + peer
+	if isLoopback(peer) {
+		// Same reasoning as the JSON login: behind the ssh tunnel every peer
+		// is 127.0.0.1, so only the per-username bucket is meaningful.
+		ipKey = ""
+	}
+	userKey := "user:" + username
+
+	if (ipKey != "" && !s.limiter.allow(ipKey)) || !s.limiter.allow(userKey) {
+		w.Header().Set("Retry-After", strconv.Itoa(int(loginWindow/time.Second)))
+		s.renderLogin(w, r, http.StatusTooManyRequests, "尝试次数太多，五分钟后再试。", next, username)
+		return
+	}
+
+	if username == "" || password == "" {
+		s.pageLoginFailed(ipKey, userKey)
+		s.renderLogin(w, r, http.StatusBadRequest, "请输入用户名和密码。", next, username)
+		return
+	}
+	if s.db == nil {
+		http.Error(w, "service unavailable", http.StatusInternalServerError)
+		return
+	}
+
+	u, err := s.db.UserByName(r.Context(), username)
+	switch {
+	case errors.Is(err, store.ErrNotFound):
+		auth.VerifyDummy(password)
+		s.pageLoginFailed(ipKey, userKey)
+		s.renderLogin(w, r, http.StatusUnauthorized, "用户名或密码不正确。", next, username)
+		return
+	case err != nil:
+		http.Error(w, "service unavailable", http.StatusInternalServerError)
+		return
+	}
+
+	if u.Disabled {
+		auth.VerifyPassword(u.Hash, password)
+		s.pageLoginFailed(ipKey, userKey)
+		s.renderLogin(w, r, http.StatusUnauthorized, "用户名或密码不正确。", next, username)
+		return
+	}
+	if !auth.VerifyPassword(u.Hash, password) {
+		s.pageLoginFailed(ipKey, userKey)
+		s.renderLogin(w, r, http.StatusUnauthorized, "用户名或密码不正确。", next, username)
+		return
+	}
+
+	token, err := s.db.CreateSession(r.Context(), u.ID, store.SessionTTL)
+	if err != nil {
+		http.Error(w, "service unavailable", http.StatusInternalServerError)
+		return
+	}
+	if ipKey != "" {
+		s.limiter.reset(ipKey)
+	}
+	s.limiter.reset(userKey)
+	auth.SetSessionCookie(w, r, token, store.SessionTTL)
+	http.Redirect(w, r, next, http.StatusSeeOther)
+}
+
+// pageLoginFailed records the failure against both buckets.
+func (s *Server) pageLoginFailed(ipKey, userKey string) {
+	if ipKey != "" {
+		s.limiter.fail(ipKey)
+	}
+	s.limiter.fail(userKey)
+}
+
+// handleLogoutPage is the form-based logout. It always ends at /login, so a
+// stale cookie still gets the browser to a clean state.
+func (s *Server) handleLogoutPage(w http.ResponseWriter, r *http.Request) {
+	token := ""
+	if c, err := r.Cookie(auth.CookieName); err == nil {
+		token = c.Value
+	}
+	auth.ClearSessionCookie(w, r)
+	if s.db != nil && token != "" {
+		if err := s.db.DeleteSession(r.Context(), token); err != nil {
+			log.Printf("httpapi: delete session on logout: %v", err)
+		}
+	}
+	http.Redirect(w, r, "/login", http.StatusSeeOther)
+}
+
+// ---------- shared view types ----------
+
+type basePage struct {
+	Title    string
+	Nonce    string
+	Nav      string
+	Username string
+	IsAdmin  bool
+}
+
+func newBasePage(u auth.User, title, nav, nonce string) basePage {
+	return basePage{
+		Title:    title,
+		Nonce:    nonce,
+		Nav:      nav,
+		Username: u.Username,
+		IsAdmin:  u.Role == store.RoleAdmin,
+	}
+}
+
+// ---------- list ----------
+
+type listNote struct {
+	ID          string
+	Title       string
+	Date        string
+	FullTime    string
+	Datetime    string
+	Status      string
+	ArtifactURL string
+}
+
+type listGroup struct {
+	ID    string
+	Label string
+	Notes []listNote
+}
+
+type listPageData struct {
+	basePage
+	Query    string
+	EmptyAll bool
+	NoMatch  bool
+	Groups   []listGroup
+}
+
+func (s *Server) handleListPage(w http.ResponseWriter, r *http.Request) {
+	u, ok := s.pageUser(w, r)
+	if !ok {
+		return
+	}
+	if s.db == nil {
+		http.Error(w, "服务还没准备好，稍后重试。", http.StatusServiceUnavailable)
+		return
+	}
+	q := strings.TrimSpace(r.URL.Query().Get("q"))
+	notes, err := s.db.ListNotes(r.Context(), u.ID, q, notesDefaultLimit)
+	if err != nil {
+		log.Printf("httpapi: list notes: %v", err)
+		http.Error(w, "笔记列表加载失败，刷新重试。", http.StatusInternalServerError)
+		return
+	}
+	states, err := s.noteRenderStates(r.Context(), u.ID)
+	if err != nil {
+		// The render badge is decoration; a failure there must not hide the
+		// list.
+		log.Printf("httpapi: render states: %v", err)
+		states = map[string]renderState{}
+	}
+
+	nonce, err := newNonce()
+	if err != nil {
+		http.Error(w, "页面渲染失败", http.StatusInternalServerError)
+		return
+	}
+
+	data := listPageData{
+		basePage: newBasePage(u, "全部笔记 · 笔记", "notes", nonce),
+		Query:    q,
+		EmptyAll: q == "" && len(notes) == 0,
+		NoMatch:  q != "" && len(notes) == 0,
+	}
+
+	var current *listGroup
+	for _, n := range notes {
+		local := n.UpdatedAt.Local()
+		key := local.Format("2006-01")
+		if current == nil || current.ID != "g-"+key {
+			data.Groups = append(data.Groups, listGroup{
+				ID:    "g-" + key,
+				Label: local.Format("2006") + " 年 " + local.Format("1") + " 月",
+			})
+			current = &data.Groups[len(data.Groups)-1]
+		}
+		current.Notes = append(current.Notes, listNote{
+			ID:          n.ID,
+			Title:       displayTitle(n.Title),
+			Date:        local.Format("01-02"),
+			FullTime:    local.Format("2006-01-02 15:04"),
+			Datetime:    n.UpdatedAt.UTC().Format(time.RFC3339),
+			Status:      renderLabel(n.Revision, states[n.ID]),
+			ArtifactURL: "/n/" + n.ID + "/",
+		})
+	}
+
+	writePage(w, http.StatusOK, "list", fmt.Sprintf(appCSP, nonce), data)
+}
+
+// displayTitle substitutes the same placeholder the editor uses.
+func displayTitle(title string) string {
+	if strings.TrimSpace(title) == "" {
+		return untitledNote
+	}
+	return title
+}
+
+// ---------- render state ----------
+
+type renderState struct {
+	Status   string
+	Rendered int
+}
+
+// noteRenderStates reads the render columns for one user's notes. store.Note
+// does not carry them yet, so this is a scoped read of the index table.
+func (s *Server) noteRenderStates(ctx context.Context, userID string) (map[string]renderState, error) {
+	rows, err := s.db.QueryContext(ctx,
+		"SELECT id, revision, render_status, rendered_revision FROM notes WHERE user_id = ?", userID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := make(map[string]renderState)
+	for rows.Next() {
+		var (
+			id       string
+			revision int
+			status   string
+			rendered sql.NullInt64
+		)
+		if err := rows.Scan(&id, &revision, &status, &rendered); err != nil {
+			return nil, err
+		}
+		state := renderState{Status: status, Rendered: -1}
+		if rendered.Valid {
+			state.Rendered = int(rendered.Int64)
+		}
+		out[id] = state
+	}
+	return out, rows.Err()
+}
+
+// noteRenderState reads the render columns for a single note.
+func (s *Server) noteRenderState(ctx context.Context, id string, revision int) renderState {
+	var (
+		status   string
+		rendered sql.NullInt64
+	)
+	err := s.db.QueryRowContext(ctx,
+		"SELECT render_status, rendered_revision FROM notes WHERE id = ?", id).Scan(&status, &rendered)
+	if err != nil {
+		return renderState{Status: "queued", Rendered: -1}
+	}
+	state := renderState{Status: status, Rendered: -1}
+	if rendered.Valid {
+		state.Rendered = int(rendered.Int64)
+	}
+	return state
+}
+
+// renderLabel is the badge text: empty means the current revision is rendered
+// and the badge hides itself.
+func renderLabel(revision int, state renderState) string {
+	switch state.Status {
+	case "failed":
+		return "图表失败"
+	case "ready":
+		if state.Rendered >= revision {
+			return ""
+		}
+		return "待更新"
+	default:
+		return "待更新"
+	}
+}
+
+// ---------- editor ----------
+
+type editorNote struct {
+	ID           string
+	Title        string
+	Body         string
+	Revision     int
+	RenderStatus string
+	RenderLabel  string
+	ArtifactURL  string
+}
+
+type editorPageData struct {
+	Title string
+	Nonce string
+	Note  editorNote
+}
+
+func (s *Server) handleEditorPage(w http.ResponseWriter, r *http.Request) {
+	u, ok := s.pageUser(w, r)
+	if !ok {
+		return
+	}
+	id := r.PathValue("id")
+	if !note.ValidULID(id) {
+		s.renderNotFound(w, r, u)
+		return
+	}
+
+	doc, ok := s.readPageNote(w, r, u, id)
+	if !ok {
+		return
+	}
+
+	nonce, err := newNonce()
+	if err != nil {
+		http.Error(w, "页面渲染失败", http.StatusInternalServerError)
+		return
+	}
+
+	state := s.noteRenderState(r.Context(), id, doc.Front.Revision)
+	title := displayTitle(doc.Front.Title)
+	writePage(w, http.StatusOK, "editor", fmt.Sprintf(appCSP, nonce), editorPageData{
+		Title: title + " · 笔记",
+		Nonce: nonce,
+		Note: editorNote{
+			ID:           id,
+			Title:        doc.Front.Title,
+			Body:         doc.Body,
+			Revision:     doc.Front.Revision,
+			RenderStatus: state.Status,
+			RenderLabel:  renderLabel(doc.Front.Revision, state),
+			ArtifactURL:  "/n/" + id + "/",
+		},
+	})
+}
+
+// readPageNote loads a note from disk for a page render. Ownership and the
+// soft-delete flag live in the front matter, so both are checked here; the
+// JSON API already does the same through resolveNote.
+func (s *Server) readPageNote(w http.ResponseWriter, r *http.Request, u auth.User, id string) (note.Doc, bool) {
+	if s.db == nil {
+		http.Error(w, "服务还没准备好，稍后重试。", http.StatusServiceUnavailable)
+		return note.Doc{}, false
+	}
+	dir, err := note.NoteDir(s.cfg.DataDir, u.ID, id)
+	if err != nil {
+		s.renderNotFound(w, r, u)
+		return note.Doc{}, false
+	}
+	raw, err := os.ReadFile(filepath.Join(dir, noteFileName))
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			s.renderNotFound(w, r, u)
+			return note.Doc{}, false
+		}
+		log.Printf("httpapi: read note %s: %v", id, err)
+		http.Error(w, "笔记读取失败，刷新重试。", http.StatusInternalServerError)
+		return note.Doc{}, false
+	}
+	doc, err := note.Parse(raw)
+	if err != nil {
+		log.Printf("httpapi: parse note %s: %v", id, err)
+		http.Error(w, "这份笔记的文件读不出来。", http.StatusInternalServerError)
+		return note.Doc{}, false
+	}
+	if doc.Front.ID != id || doc.Front.Owner != u.ID || doc.Front.DeletedAt != nil {
+		s.renderNotFound(w, r, u)
+		return note.Doc{}, false
+	}
+	return doc, true
+}
+
+// ---------- trash ----------
+
+type trashRow struct {
+	ID       string
+	Title    string
+	Deleted  string
+	Datetime string
+}
+
+type trashPageData struct {
+	basePage
+	Rows []trashRow
+}
+
+func (s *Server) handleTrashPage(w http.ResponseWriter, r *http.Request) {
+	u, ok := s.pageUser(w, r)
+	if !ok {
+		return
+	}
+	if s.db == nil {
+		http.Error(w, "服务还没准备好，稍后重试。", http.StatusServiceUnavailable)
+		return
+	}
+	notes, err := s.db.ListDeletedNotes(r.Context(), u.ID)
+	if err != nil {
+		log.Printf("httpapi: list deleted notes: %v", err)
+		http.Error(w, "回收站加载失败，刷新重试。", http.StatusInternalServerError)
+		return
+	}
+	nonce, err := newNonce()
+	if err != nil {
+		http.Error(w, "页面渲染失败", http.StatusInternalServerError)
+		return
+	}
+	data := trashPageData{basePage: newBasePage(u, "回收站 · 笔记", "trash", nonce)}
+	for _, n := range notes {
+		deleted := n.UpdatedAt
+		if n.DeletedAt != nil {
+			deleted = *n.DeletedAt
+		}
+		local := deleted.Local()
+		data.Rows = append(data.Rows, trashRow{
+			ID:       n.ID,
+			Title:    displayTitle(n.Title),
+			Deleted:  local.Format("2006-01-02 15:04"),
+			Datetime: deleted.UTC().Format(time.RFC3339),
+		})
+	}
+	writePage(w, http.StatusOK, "trash", fmt.Sprintf(appCSP, nonce), data)
+}
+
+// ---------- admin ----------
+
+type adminUser struct {
+	Username          string
+	Role              string
+	Status            string
+	Created           string
+	CreatedDatetime   string
+	LastLogin         string
+	LastLoginDatetime string
+}
+
+type adminPageData struct {
+	basePage
+	Users []adminUser
+}
+
+func (s *Server) handleAdminUsersPage(w http.ResponseWriter, r *http.Request) {
+	u, ok := s.pageUser(w, r)
+	if !ok {
+		return
+	}
+	if u.Role != store.RoleAdmin {
+		s.renderNotFound(w, r, u)
+		return
+	}
+	if s.db == nil {
+		http.Error(w, "服务还没准备好，稍后重试。", http.StatusServiceUnavailable)
+		return
+	}
+	rows, err := s.db.QueryContext(r.Context(),
+		"SELECT username, role, disabled, created_at, last_login_at FROM users WHERE id <> ? "+
+			"ORDER BY created_at, username", u.ID)
+	if err != nil {
+		log.Printf("httpapi: list users: %v", err)
+		http.Error(w, "用户列表加载失败，刷新重试。", http.StatusInternalServerError)
+		return
+	}
+	defer rows.Close()
+
+	nonce, err := newNonce()
+	if err != nil {
+		http.Error(w, "页面渲染失败", http.StatusInternalServerError)
+		return
+	}
+	data := adminPageData{basePage: newBasePage(u, "用户 · 笔记", "admin", nonce)}
+	for rows.Next() {
+		var (
+			username  string
+			role      string
+			disabled  int
+			createdAt string
+			lastLogin sql.NullString
+		)
+		if err := rows.Scan(&username, &role, &disabled, &createdAt, &lastLogin); err != nil {
+			log.Printf("httpapi: scan user: %v", err)
+			continue
+		}
+		item := adminUser{
+			Username: username,
+			Role:     "成员",
+			Status:   "正常",
+		}
+		if role == store.RoleAdmin {
+			item.Role = "管理员"
+		}
+		if disabled != 0 {
+			item.Status = "已停用"
+		}
+		if t, err := time.Parse(time.RFC3339, createdAt); err == nil {
+			item.Created = t.Local().Format("2006-01-02")
+			item.CreatedDatetime = t.UTC().Format(time.RFC3339)
+		} else {
+			item.Created = createdAt
+		}
+		if lastLogin.Valid && lastLogin.String != "" {
+			if t, err := time.Parse(time.RFC3339, lastLogin.String); err == nil {
+				item.LastLogin = t.Local().Format("2006-01-02 15:04")
+				item.LastLoginDatetime = t.UTC().Format(time.RFC3339)
+			} else {
+				item.LastLogin = lastLogin.String
+			}
+		}
+		data.Users = append(data.Users, item)
+	}
+	if err := rows.Err(); err != nil {
+		log.Printf("httpapi: list users: %v", err)
+	}
+	writePage(w, http.StatusOK, "admin", fmt.Sprintf(appCSP, nonce), data)
+}
+
+// ---------- preview frame ----------
+
+type previewFrameData struct {
+	AssetsBase   string
+	AssetVersion string
+}
+
+func (s *Server) handlePreviewFrame(w http.ResponseWriter, r *http.Request) {
+	assetsBase := ""
+	if id := r.URL.Query().Get("note"); note.ValidULID(id) {
+		// Relative image sources in the rendered markdown are served by the
+		// artifact asset route, which already checks ownership.
+		assetsBase = "/n/" + id + "/assets/"
+	}
+	writePage(w, http.StatusOK, "preview-frame", frameCSP, previewFrameData{AssetsBase: assetsBase, AssetVersion: assetVersion()})
+}
+
+// ---------- not found ----------
+
+type notFoundPageData struct {
+	basePage
+}
+
+func (s *Server) handlePageNotFound(w http.ResponseWriter, r *http.Request) {
+	// API clients get a JSON 404, never an HTML page or a login redirect.
+	if strings.HasPrefix(r.URL.Path, "/api/") {
+		writeError(w, http.StatusNotFound, "not_found", "接口不存在")
+		return
+	}
+	u, ok := auth.UserFrom(r.Context())
+	if !ok {
+		http.Redirect(w, r, loginRedirectURL(r.URL.RequestURI()), http.StatusSeeOther)
+		return
+	}
+	s.renderNotFound(w, r, u)
+}
+
+func (s *Server) renderNotFound(w http.ResponseWriter, r *http.Request, u auth.User) {
+	nonce, err := newNonce()
+	if err != nil {
+		http.Error(w, "页面渲染失败", http.StatusInternalServerError)
+		return
+	}
+	writePage(w, http.StatusNotFound, "notfound", fmt.Sprintf(appCSP, nonce),
+		notFoundPageData{basePage: newBasePage(u, "没有找到 · 笔记", "", nonce)})
+}
