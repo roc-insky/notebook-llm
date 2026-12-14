@@ -48,6 +48,32 @@ func NoteDir(dataDir, userID, id string) (string, error) {
 	return p, nil
 }
 
+// TrashDir returns <dataDir>/trash/<userID>/<id>. A deleted note keeps the same
+// two-level user/id shape as the live tree, so restoring only needs the note's
+// owner and id, and a purge can never touch anything outside the trash root.
+func TrashDir(dataDir, userID, id string) (string, error) {
+	if dataDir == "" {
+		return "", fmt.Errorf("note: empty data dir")
+	}
+	if !ValidULID(id) {
+		return "", fmt.Errorf("note: invalid note id %q", id)
+	}
+	if !validUserID(userID) {
+		return "", fmt.Errorf("note: invalid user id %q", userID)
+	}
+
+	root := filepath.Join(dataDir, "trash")
+	p := filepath.Join(root, userID, id)
+	rel, err := filepath.Rel(root, p)
+	if err != nil {
+		return "", fmt.Errorf("note: resolve %q: %w", p, err)
+	}
+	if rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		return "", fmt.Errorf("note: path %q escapes %q", p, root)
+	}
+	return p, nil
+}
+
 // validUserID accepts a single non-empty path segment. Users are created by
 // the store in a later task, but the path layer must never trust them.
 func validUserID(userID string) bool {

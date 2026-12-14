@@ -1,0 +1,392 @@
+package backup
+
+import (
+	"archive/tar"
+	"bytes"
+	"context"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/klauspost/compress/zstd"
+
+	"notebook/internal/config"
+	"notebook/internal/note"
+	"notebook/internal/reindex"
+	"notebook/internal/store"
+)
+
+const testUser = "u-0123456789abcdef"
+
+func t0() time.Time { return time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC) }
+
+func openTestDB(t *testing.T, dir string) *store.DB {
+	t.Helper()
+	db, err := store.Open(filepath.Join(dir, "notebook.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Migrate(); err != nil {
+		t.Fatal(err)
+	}
+	return db
+}
+
+func writeTestNote(t *testing.T, dataDir, id string, rev int, deleted *time.Time, body string) string {
+	t.Helper()
+	var (
+		dir string
+		err error
+	)
+	if deleted == nil {
+		dir, err = note.NoteDir(dataDir, testUser, id)
+	} else {
+		dir, err = note.TrashDir(dataDir, testUser, id)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "note.md")
+	doc := note.Doc{Front: note.Front{
+		ID: id, Title: "标题", Owner: testUser,
+		CreatedAt: t0(), UpdatedAt: t0().Add(time.Duration(rev) * time.Minute),
+		Revision: rev, DeletedAt: deleted,
+	}, Body: body}
+	if _, err := note.WriteAtomic(path, doc); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+// newDataset builds a data directory with one live note (and an asset), one
+// trashed note, and a migrated index, then closes the database.
+func newDataset(t *testing.T) (string, []string) {
+	t.Helper()
+	dir := t.TempDir()
+	db := openTestDB(t, dir)
+	liveID := note.NewID()
+	trashID := note.NewID()
+	livePath := writeTestNote(t, dir, liveID, 2, nil, "# 标题\n\n正文 **bold**\n\n```mermaid\ngraph TD;\n```\n")
+	asset := filepath.Join(filepath.Dir(livePath), "assets", "a.txt")
+	if err := os.MkdirAll(filepath.Dir(asset), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(asset, []byte("asset"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	writeTestNote(t, dir, trashID, 3, ptrTime(t0().Add(-48*time.Hour)), "trashed")
+	if _, err := reindex.Run(context.Background(), dir, db); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return dir, []string{livePath, asset}
+}
+
+func ptrTime(t time.Time) *time.Time { return &t }
+
+func TestCreateWritesVerifiedSnapshot(t *testing.T) {
+	dir, _ := newDataset(t)
+	snap, err := Create(context.Background(), config.Config{DataDir: dir})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	if !strings.HasPrefix(snap.Path, filepath.Join(dir, "backups")) {
+		t.Fatalf("snapshot path = %q", snap.Path)
+	}
+	if snap.Manifest.Counts.Notes != 1 || snap.Manifest.Counts.Trashed != 1 {
+		t.Fatalf("counts = %+v", snap.Manifest.Counts)
+	}
+	for _, name := range []string{dbMemberName, notesMemberName} {
+		m, ok := snap.Manifest.Members[name]
+		if !ok {
+			t.Fatalf("manifest missing member %s", name)
+		}
+		if m.Size == 0 || len(m.SHA256) != 64 {
+			t.Fatalf("member %s = %+v", name, m)
+		}
+		info, err := os.Stat(filepath.Join(snap.Path, name))
+		if err != nil || info.Size() != m.Size {
+			t.Fatalf("member %s file size mismatch: %v", name, err)
+		}
+	}
+	if raw, err := os.ReadFile(filepath.Join(dir, "..", filepath.Base(dir), dbMemberName)); err == nil && len(raw) == 0 {
+		t.Fatal("empty database")
+	}
+}
+
+func TestRestoreRoundTripsNotes(t *testing.T) {
+	ctx := context.Background()
+	dir, originals := newDataset(t)
+	liveBytes, err := os.ReadFile(originals[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	assetBytes, err := os.ReadFile(originals[1])
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap, err := Create(ctx, config.Config{DataDir: dir})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+
+	target := t.TempDir()
+	if err := Restore(ctx, config.Config{DataDir: target}, snap.Path); err != nil {
+		t.Fatalf("Restore: %v", err)
+	}
+	restored := filepath.Join(target, "notes", testUser, filepath.Base(filepath.Dir(originals[0])), "note.md")
+	got, err := os.ReadFile(restored)
+	if err != nil {
+		t.Fatalf("read restored note: %v", err)
+	}
+	if !bytes.Equal(got, liveBytes) {
+		t.Fatalf("restored note bytes differ\n got: %q\nwant: %q", got, liveBytes)
+	}
+	asset, err := os.ReadFile(filepath.Join(filepath.Dir(restored), "assets", "a.txt"))
+	if err != nil || !bytes.Equal(asset, assetBytes) {
+		t.Fatalf("restored asset = %q, %v", asset, err)
+	}
+
+	db := openTestDB(t, target)
+	defer db.Close()
+	id := filepath.Base(filepath.Dir(restored))
+	row, err := db.NoteByID(ctx, id)
+	if err != nil {
+		t.Fatalf("restored index row: %v", err)
+	}
+	if row.Revision != 2 || row.DeletedAt != nil || !row.HasMermaid {
+		t.Fatalf("restored row = %+v", row)
+	}
+	// The trash directory is intentionally not in the archive, so reindex
+	// removes the dangling trashed row: the index follows the files.
+	rows, err := db.AllNotes(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 1 {
+		t.Fatalf("restored rows = %d, want 1", len(rows))
+	}
+}
+
+func TestRestoreRefusesTamperedMember(t *testing.T) {
+	ctx := context.Background()
+	dir, _ := newDataset(t)
+	snap, err := Create(ctx, config.Config{DataDir: dir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Work on a copy so the original snapshot stays valid for other tests.
+	tampered := filepath.Join(t.TempDir(), filepath.Base(snap.Path))
+	copyDir(t, snap.Path, tampered)
+	member := filepath.Join(tampered, notesMemberName)
+	f, err := os.OpenFile(member, os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteAt([]byte{0x00}, 8); err != nil {
+		_ = f.Close()
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	target := filepath.Join(t.TempDir(), "fresh")
+	err = Restore(ctx, config.Config{DataDir: target}, tampered)
+	if err == nil || !strings.Contains(err.Error(), "sha256") {
+		t.Fatalf("Restore tampered error = %v, want sha256 mismatch", err)
+	}
+	if _, statErr := os.Stat(target); !os.IsNotExist(statErr) {
+		t.Fatalf("tampered restore created live data: %v", statErr)
+	}
+}
+
+func TestRestoreRejectsTraversalMember(t *testing.T) {
+	ctx := context.Background()
+	snapDir := filepath.Join(t.TempDir(), "snap")
+	if err := os.MkdirAll(snapDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	db, err := store.Open(filepath.Join(snapDir, dbMemberName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Migrate(); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeMaliciousArchive(filepath.Join(snapDir, notesMemberName)); err != nil {
+		t.Fatal(err)
+	}
+	members := map[string]Member{}
+	for _, name := range []string{dbMemberName, notesMemberName} {
+		m, err := describeMember(filepath.Join(snapDir, name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		members[name] = m
+	}
+	if err := writeManifest(filepath.Join(snapDir, manifestName), Manifest{
+		CreatedAt: t0(), ToolVersion: "test", Members: members,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	parent := t.TempDir()
+	target := filepath.Join(parent, "data")
+	err = Restore(ctx, config.Config{DataDir: target}, snapDir)
+	if err == nil || !strings.Contains(err.Error(), "unsafe member") {
+		t.Fatalf("Restore traversal error = %v, want unsafe member", err)
+	}
+	if _, statErr := os.Stat(filepath.Join(parent, "evil")); !os.IsNotExist(statErr) {
+		t.Fatalf("archive escaped the data dir: %v", statErr)
+	}
+}
+
+func TestRestoreRefusesNonEmptyWithoutForce(t *testing.T) {
+	ctx := context.Background()
+	dir, _ := newDataset(t)
+	snap, err := Create(ctx, config.Config{DataDir: dir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	target := t.TempDir()
+	if err := os.WriteFile(filepath.Join(target, "keep.txt"), []byte("keep"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := Restore(ctx, config.Config{DataDir: target}, snap.Path); err == nil || !strings.Contains(err.Error(), "not empty") {
+		t.Fatalf("Restore non-empty error = %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(target, "keep.txt")); err != nil {
+		t.Fatalf("refused restore touched data: %v", err)
+	}
+	if err := RestoreWithOptions(ctx, config.Config{DataDir: target}, snap.Path, RestoreOptions{Force: true}); err != nil {
+		t.Fatalf("forced Restore: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(target, "notebook.db")); err != nil {
+		t.Fatalf("forced restore missing db: %v", err)
+	}
+}
+
+func TestPurgeRemovesOnlyOldTrash(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	db := openTestDB(t, dir)
+	oldID := note.NewID()
+	newID := note.NewID()
+	liveID := note.NewID()
+	writeTestNote(t, dir, oldID, 2, ptrTime(time.Now().UTC().Add(-48*time.Hour)), "old")
+	writeTestNote(t, dir, newID, 2, ptrTime(time.Now().UTC().Add(-time.Hour)), "new")
+	writeTestNote(t, dir, liveID, 1, nil, "live")
+	if _, err := reindex.Run(ctx, dir, db); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	st, err := Purge(ctx, config.Config{DataDir: dir}, 24*time.Hour)
+	if err != nil {
+		t.Fatalf("Purge: %v", err)
+	}
+	if st.Notes != 1 {
+		t.Fatalf("purged notes = %d, want 1", st.Notes)
+	}
+	oldDir, _ := note.TrashDir(dir, testUser, oldID)
+	if _, err := os.Stat(oldDir); !os.IsNotExist(err) {
+		t.Fatalf("old trash dir survived: %v", err)
+	}
+	for _, id := range []string{newID, liveID} {
+		if id == newID {
+			p, _ := note.TrashDir(dir, testUser, newID)
+			if _, err := os.Stat(filepath.Join(p, "note.md")); err != nil {
+				t.Fatalf("new trash removed: %v", err)
+			}
+		}
+	}
+	db = openTestDB(t, dir)
+	defer db.Close()
+	if _, err := db.NoteByID(ctx, oldID); err == nil {
+		t.Fatal("old trash row survived purge")
+	}
+	for _, id := range []string{newID, liveID} {
+		if _, err := db.NoteByID(ctx, id); err != nil {
+			t.Fatalf("row %s missing after purge: %v", id, err)
+		}
+	}
+}
+
+func TestPruneKeepsNewestSnapshots(t *testing.T) {
+	dataDir := t.TempDir()
+	backups := filepath.Join(dataDir, "backups")
+	for i := 0; i < keepSnapshots+3; i++ {
+		name := time.Date(2026, 1, 1, 0, i, 0, 0, time.UTC).Format("20060102T150405Z")
+		if err := os.MkdirAll(filepath.Join(backups, name), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := prune(dataDir, keepSnapshots); err != nil {
+		t.Fatal(err)
+	}
+	entries, err := os.ReadDir(backups)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != keepSnapshots {
+		t.Fatalf("kept %d snapshots, want %d", len(entries), keepSnapshots)
+	}
+}
+
+func copyDir(t *testing.T, src, dst string) {
+	t.Helper()
+	if err := os.MkdirAll(dst, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	entries, err := os.ReadDir(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if !e.Type().IsRegular() {
+			continue
+		}
+		if err := copyFileSync(filepath.Join(src, e.Name()), filepath.Join(dst, e.Name())); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func writeMaliciousArchive(path string) error {
+	var buf bytes.Buffer
+	zw, err := zstd.NewWriter(&buf)
+	if err != nil {
+		return err
+	}
+	tw := tar.NewWriter(zw)
+	body := []byte("pwned")
+	if err := tw.WriteHeader(&tar.Header{
+		Name: "../evil", Mode: 0o600, Size: int64(len(body)), Typeflag: tar.TypeReg,
+	}); err != nil {
+		return err
+	}
+	if _, err := tw.Write(body); err != nil {
+		return err
+	}
+	if err := tw.Close(); err != nil {
+		return err
+	}
+	if err := zw.Close(); err != nil {
+		return err
+	}
+	return os.WriteFile(path, buf.Bytes(), 0o600)
+}
+
+func TestMain(m *testing.M) {
+	os.Exit(m.Run())
+}
