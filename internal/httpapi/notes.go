@@ -326,12 +326,29 @@ func (s *Server) deleteNote(w http.ResponseWriter, r *http.Request, u auth.User)
 		return
 	}
 	s.indexNote(r.Context(), written)
+
+	// The front matter is now self-describing (it carries deletedAt), so the
+	// whole directory can move. The move is last on purpose: if it fails the
+	// note stays deleted in place, where the index and reindex both still see
+	// it as deleted, instead of becoming a half-moved directory.
+	trashDir, err := trashDirPath(s.cfg.DataDir, u.ID, doc.Front.ID)
+	if err != nil {
+		slog.Error("build trash path", "note", doc.Front.ID, "error", err)
+		writeError(w, http.StatusInternalServerError, "internal_error", "internal error")
+		return
+	}
+	if err := moveNoteDir(filepath.Dir(path), trashDir); err != nil {
+		slog.Error("trash move failed; note remains deleted in place", "note", doc.Front.ID, "user", u.ID, "error", err)
+		writeError(w, http.StatusInternalServerError, "internal_error", "internal error")
+		return
+	}
 	w.WriteHeader(http.StatusNoContent)
 }
 
-// handleRestore serves POST /api/notes/{id}/restore. Deleting is soft in this
-// task, so restoring is just clearing deletedAt; Task 10 owns the physical
-// trash move and needs no HTTP change here.
+// handleRestore serves POST /api/notes/{id}/restore. A deleted note normally
+// lives under data/trash, so this route cannot use resolveNote: it locates the
+// directory in either place, moves it back when needed, and only then clears
+// deletedAt.
 func (s *Server) handleRestore(w http.ResponseWriter, r *http.Request) {
 	u, ok := auth.UserFrom(r.Context())
 	if !ok {
@@ -347,13 +364,105 @@ func (s *Server) handleRestore(w http.ResponseWriter, r *http.Request) {
 	}
 	defer unlock()
 
-	doc, path, ok := s.resolveNote(w, r, u)
+	id, ok := noteLockKey(r)
 	if !ok {
+		writeError(w, http.StatusNotFound, "not_found", "note not found")
 		return
 	}
-	if doc.Front.DeletedAt == nil {
+	if s.db == nil {
+		writeError(w, http.StatusInternalServerError, "internal_error", "internal error")
+		return
+	}
+	row, rowErr := s.db.NoteByID(r.Context(), id)
+	switch {
+	case rowErr == nil && row.UserID != u.ID:
+		writeError(w, http.StatusNotFound, "not_found", "note not found")
+		return
+	case rowErr != nil && !errors.Is(rowErr, store.ErrNotFound):
+		slog.Error("resolve restore", "note", id, "error", rowErr)
+		writeError(w, http.StatusInternalServerError, "internal_error", "internal error")
+		return
+	}
+
+	liveDir, err := note.NoteDir(s.cfg.DataDir, u.ID, id)
+	if err != nil {
+		slog.Error("build note path", "note", id, "error", err)
+		writeError(w, http.StatusInternalServerError, "internal_error", "internal error")
+		return
+	}
+	trashDir, err := trashDirPath(s.cfg.DataDir, u.ID, id)
+	if err != nil {
+		slog.Error("build trash path", "note", id, "error", err)
+		writeError(w, http.StatusInternalServerError, "internal_error", "internal error")
+		return
+	}
+	liveHas, err := pathExists(liveDir)
+	if err != nil {
+		slog.Error("stat note directory", "note", id, "error", err)
+		writeError(w, http.StatusInternalServerError, "internal_error", "internal error")
+		return
+	}
+	trashHas, err := pathExists(trashDir)
+	if err != nil {
+		slog.Error("stat trash directory", "note", id, "error", err)
+		writeError(w, http.StatusInternalServerError, "internal_error", "internal error")
+		return
+	}
+	if liveHas && trashHas {
+		// Never merge or guess: a live directory and a trashed copy of the same
+		// note is a state only a human should resolve.
+		writeError(w, http.StatusConflict, "restore_conflict", "note directory already exists")
+		return
+	}
+	if !liveHas && !trashHas {
+		// The content is gone; clearing the flag would only create a row that
+		// points at a missing file.
+		writeError(w, http.StatusNotFound, "not_found", "note not found")
+		return
+	}
+
+	sourceDir := liveDir
+	if !liveHas {
+		sourceDir = trashDir
+	}
+	doc, err := note.Read(filepath.Join(sourceDir, noteFileName))
+	if errors.Is(err, fs.ErrNotExist) {
+		writeError(w, http.StatusNotFound, "not_found", "note not found")
+		return
+	}
+	if err != nil {
+		slog.Error("read note for restore", "note", id, "error", err)
+		writeError(w, http.StatusInternalServerError, "internal_error", "internal error")
+		return
+	}
+	if doc.Front.ID != id {
+		slog.Error("note file does not match its path", "note", id, "front_id", doc.Front.ID)
+		writeError(w, http.StatusInternalServerError, "internal_error", "internal error")
+		return
+	}
+	if doc.Front.Owner != u.ID {
+		writeError(w, http.StatusNotFound, "not_found", "note not found")
+		return
+	}
+
+	// The file is the truth about deletion, but a crash can leave the index and
+	// the front matter disagreeing. Either saying "deleted" makes this a
+	// restore; only a note that both consider live is a 409.
+	deleted := doc.Front.DeletedAt != nil
+	if !deleted && rowErr == nil && row.DeletedAt != nil {
+		deleted = true
+	}
+	if !deleted {
 		writeError(w, http.StatusConflict, "not_deleted", "note is not deleted")
 		return
+	}
+
+	if sourceDir == trashDir {
+		if err := moveNoteDir(trashDir, liveDir); err != nil {
+			slog.Error("restore move failed; note remains in trash", "note", id, "error", err)
+			writeError(w, http.StatusInternalServerError, "internal_error", "internal error")
+			return
+		}
 	}
 
 	now := time.Now().UTC()
@@ -364,7 +473,7 @@ func (s *Server) handleRestore(w http.ResponseWriter, r *http.Request) {
 	next.Front.UpdatedAt = now
 	next.Front.DeletedAt = nil
 
-	written, err := note.WriteAtomic(path, next)
+	written, err := note.WriteAtomic(filepath.Join(liveDir, noteFileName), next)
 	if err != nil {
 		slog.Error("restore note", "note", doc.Front.ID, "error", err)
 		writeError(w, http.StatusInternalServerError, "internal_error", "internal error")

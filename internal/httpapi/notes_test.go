@@ -4,7 +4,9 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io/fs"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -606,9 +608,14 @@ func TestDeleteIsSoftAndRestore(t *testing.T) {
 		t.Fatalf("delete body = %q, want empty", rec.Body.String())
 	}
 
-	doc := readNoteDoc(e, u, created.ID) // the file stays in place
+	// The whole directory moves to trash, and the file there describes itself
+	// as deleted before it moves.
+	doc := readNoteFile(t, filepath.Join(trashDirOf(e, u, created.ID), noteFileName))
 	if doc.Front.DeletedAt == nil {
 		t.Fatal("soft delete must set deletedAt in the front matter")
+	}
+	if _, err := os.Stat(noteDirOf(e, u, created.ID)); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("live note dir still exists after delete: %v", err)
 	}
 	if doc.Front.Revision != 2 {
 		t.Fatalf("delete revision = %d, want the live rev 1 bumped to 2", doc.Front.Revision)
@@ -635,7 +642,7 @@ func TestDeleteIsSoftAndRestore(t *testing.T) {
 			t.Fatalf("%s of a deleted note: %d %s, want 404", req.method, rec.Code, rec.Body.String())
 		}
 	}
-	if doc := readNoteDoc(e, u, created.ID); doc.Body != "body" || doc.Front.Revision != 2 {
+	if doc := readNoteFile(t, filepath.Join(trashDirOf(e, u, created.ID), noteFileName)); doc.Body != "body" || doc.Front.Revision != 2 {
 		t.Fatalf("rejected routes changed the trashed note: %+v", doc.Front)
 	}
 
