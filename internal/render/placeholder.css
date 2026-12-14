@@ -51,7 +51,7 @@ li input[type="checkbox"] { margin: 0 .45em 0 -1.35em; vertical-align: baseline;
 code, kbd, samp { font-family: var(--mono); font-size: 14px; line-height: 1.6; background: var(--code-bg); padding: .12em .35em; border-radius: 3px; }
 pre { margin: 0 0 1.4em; padding: .9em 1.1em; background: var(--code-bg); border-radius: 3px; overflow-x: auto; line-height: 1.6; }
 pre code { padding: 0; background: none; font-size: 14px; }
-pre.chroma { background: transparent; color: inherit; }
+pre.chroma { background: var(--code-bg); color: inherit; }
 table { width: 100%; margin: 0 0 1.4em; border-collapse: collapse; font-size: 15px; font-variant-numeric: tabular-nums; }
 th, td { padding: .45em .7em; border-bottom: 1px solid var(--rule); text-align: left; }
 th { font-weight: 600; }

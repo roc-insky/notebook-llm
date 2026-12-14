@@ -18,9 +18,11 @@ func CSS() []byte { return placeholderCSS }
 
 // csp is the whole security posture of a rendered note. Scripts are never
 // allowed: the artifact has none, and 'none' keeps any injected markup inert.
-// style-src must allow inline because the stylesheet is inline. frame-ancestors
-// is deliberately absent: it is ignored in a meta tag.
-const csp = "default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'"
+// style-src must allow inline because the stylesheet is inline. base-uri and
+// form-action do not fall back to default-src, so they are listed explicitly.
+// frame-ancestors is deliberately absent: it is ignored in a meta tag and
+// belongs in a response header, which the server sets (Task 9).
+const csp = "default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; base-uri 'none'; object-src 'none'; form-action 'none'"
 
 // Page assembles the final artifact: doctype, head (charset, viewport, CSP,
 // escaped title), the caller's css, the package's chroma classes, then body.
@@ -65,8 +67,8 @@ func writeHead(b *bytes.Buffer, title, extraHead string) {
 }
 
 // writeStyle writes the inline stylesheet and the closing style tag. The note
-// css comes first so chroma's class rules can override it; pre.chroma is then
-// neutered so the note's code background wins in both colour schemes.
+// css comes first so chroma's class rules can layer their token colours on top
+// of it; the note's own pre.chroma rule supplies the panel background.
 func writeStyle(b *bytes.Buffer, css []byte) {
 	b.WriteString("<style>\n")
 	b.Write(css)
@@ -77,6 +79,5 @@ func writeStyle(b *bytes.Buffer, css []byte) {
 	b.WriteString("@media (prefers-color-scheme: dark) {\n")
 	b.WriteString(chromaDarkCSS)
 	b.WriteString("}\n")
-	b.WriteString("pre.chroma{background:transparent;color:inherit}\n")
 	b.WriteString("</style>\n")
 }

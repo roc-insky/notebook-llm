@@ -2,6 +2,12 @@ package render_test
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"fmt"
+	"html"
+	"os"
+	"os/exec"
+	"regexp"
 	"strings"
 	"sync"
 	"testing"
@@ -218,19 +224,21 @@ func TestPageEmbedsChromaCSS(t *testing.T) {
 }
 
 // TestPageStyleOrder pins the cascade: the note css comes first so chroma's
-// token colours layer on top, and the pre.chroma override comes last so the
-// note's own code background wins in both colour schemes.
+// token colours layer on top of it, and nothing in the page may neutralise the
+// note's own code panel background.
 func TestPageStyleOrder(t *testing.T) {
 	css := []byte("body{color:red}")
 	p := string(render.Page("", css, "t"))
 	note := strings.Index(p, "body{color:red}")
 	token := strings.Index(p, ".chroma .")
-	override := strings.Index(p, "pre.chroma{background:transparent")
-	if note < 0 || token < 0 || override < 0 {
-		t.Fatalf("style parts missing (note %d, token %d, override %d)", note, token, override)
+	if note < 0 || token < 0 {
+		t.Fatalf("style parts missing (note %d, token %d)", note, token)
 	}
-	if !(note < token && token < override) {
-		t.Fatalf("stylesheet order wrong (note %d, token %d, override %d)", note, token, override)
+	if note > token {
+		t.Fatalf("note css must come first so token colours layer on top (note %d, token %d)", note, token)
+	}
+	if strings.Contains(p, "background:transparent") {
+		t.Fatal("the stylesheet must not neutralise the code panel background")
 	}
 }
 func TestPageDeterministic(t *testing.T) {
@@ -264,5 +272,210 @@ func TestPlaceholder(t *testing.T) {
 	}
 	if strings.Contains(p, "<script") {
 		t.Fatal("placeholder must not contain a script tag")
+	}
+}
+
+// --- url policy ------------------------------------------------------------------
+
+// attrPattern matches every href and src written into the artifact.
+var attrPattern = regexp.MustCompile(`(?:href|src)="([^"]*)"`)
+
+// assertNoLiveTarget fails when any href or src resolves to a dangerous scheme.
+// Attribute values are entity-decoded first: the browser decodes them too, so
+// "javascript&colon;" is a live javascript: URL even though the source looks
+// harmless.
+func assertNoLiveTarget(t *testing.T, out string) {
+	t.Helper()
+	for _, match := range attrPattern.FindAllStringSubmatch(out, -1) {
+		value := strings.ToLower(strings.TrimSpace(html.UnescapeString(match[1])))
+		for _, scheme := range []string{"javascript:", "vbscript:", "file:", "data:text/html"} {
+			if strings.HasPrefix(value, scheme) {
+				t.Errorf("live %s target %q in:\n%s", scheme, match[1], out)
+			}
+		}
+	}
+}
+
+func TestDangerousTargetsNeutralised(t *testing.T) {
+	sources := []string{
+		"[x](javascript:alert(1))",
+		"[x](JavaScript:alert(1))",
+		"[x](javascript&colon;alert(1))",
+		"[x](&#106;avascript:alert(1))",
+		"[x](j&#x61;vascript:alert(1))",
+		"[x](javascript&#58;alert(1))",
+		"[x](java&#09;script:alert(1))",
+		"[x](data:text/html,<script>alert(1)</script>)",
+		"[x](DATA:text/html;base64,PHNjcmlwdD4=)",
+		"[x](file:///etc/passwd)",
+		"[x](vbscript:msgbox(1))",
+		"<javascript:alert(1)>",
+		"![x](javascript&colon;alert(1))",
+		"![x](file:///etc/passwd)",
+	}
+	for _, src := range sources {
+		h, _, err := render.Markdown([]byte(src))
+		if err != nil {
+			t.Fatalf("%s: %v", src, err)
+		}
+		assertNoLiveTarget(t, h)
+		if strings.Contains(h, `href="javascript:`) || strings.Contains(h, `src="javascript:`) {
+			t.Fatalf("%s kept a live javascript target:\n%s", src, h)
+		}
+	}
+
+	h, _, _ := render.Markdown([]byte("[x](javascript&colon;alert(1))\n\n![y](javascript&colon;alert(1))\n"))
+	if !strings.Contains(h, `href="#"`) {
+		t.Fatalf("blocked link should carry an inert fragment, got:\n%s", h)
+	}
+	if !strings.Contains(h, `src="data:image/gif;base64,`) {
+		t.Fatalf("blocked image should carry an inert data URL, got:\n%s", h)
+	}
+}
+
+// A bare autolink derives its href from its own text, so it cannot be blanked
+// in place; it is degraded to plain text instead.
+func TestDangerousAutolinkBecomesText(t *testing.T) {
+	h, _, err := render.Markdown([]byte("<javascript:alert(1)>\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(h, "<a ") || strings.Contains(h, "href=") {
+		t.Fatalf("dangerous autolink must not become an anchor:\n%s", h)
+	}
+	if !strings.Contains(h, "javascript:alert(1)") {
+		t.Fatalf("autolink text should survive as plain text:\n%s", h)
+	}
+}
+
+func TestSafeTargetsSurvive(t *testing.T) {
+	src := "[a](https://example.com/page)\n\n[b](assets/pic.png)\n\n[c](#fn:1)\n\n[d](mailto:someone@example.com)\n\n![e](assets/x.png)\n\n![f](data:image/png;base64,iVBORw0KGgo=)\n"
+	h, _, err := render.Markdown([]byte(src))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		`href="https://example.com/page" rel="noopener noreferrer"`,
+		`href="assets/pic.png"`,
+		`href="#fn:1"`,
+		`href="mailto:someone@example.com"`,
+		`src="assets/x.png"`,
+		`src="data:image/png;base64,iVBORw0KGgo="`,
+		`loading="lazy"`,
+	} {
+		if !strings.Contains(h, want) {
+			t.Fatalf("missing %q in:\n%s", want, h)
+		}
+	}
+	if strings.Contains(h, `href="assets/pic.png" rel=`) {
+		t.Fatalf("relative link must not get a rel attribute:\n%s", h)
+	}
+}
+
+// --- code panel, csp, placeholder, pandoc fences ---------------------------------
+
+func TestCodePanelBackground(t *testing.T) {
+	src := fence + "go\npackage main\n" + fence + "\n\n" + fence + "\nplain text\n" + fence + "\n"
+	body, _, err := render.Markdown([]byte(src))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(body, `<pre class="chroma">`) {
+		t.Fatalf("highlighted fence missing its chroma class:\n%s", body)
+	}
+	if !strings.Contains(body, "<pre><code>plain text") {
+		t.Fatalf("unlabeled fence should stay a plain code block:\n%s", body)
+	}
+	page := string(render.Page(body, render.CSS(), "t"))
+	for _, want := range []string{
+		"pre { margin: 0 0 1.4em; padding: .9em 1.1em; background: var(--code-bg)",
+		"pre.chroma { background: var(--code-bg)",
+	} {
+		if !strings.Contains(page, want) {
+			t.Fatalf("missing shared panel rule %q in:\n%s", want, page)
+		}
+	}
+	for _, bad := range []string{"pre.chroma{background:transparent", "pre.chroma { background: transparent"} {
+		if strings.Contains(page, bad) {
+			t.Fatalf("code panel background was neutralised by %q", bad)
+		}
+	}
+}
+
+func TestPageCSPDirectives(t *testing.T) {
+	p := string(render.Page("", nil, "t"))
+	want := "default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; base-uri 'none'; object-src 'none'; form-action 'none'"
+	if !strings.Contains(p, want) {
+		t.Fatalf("CSP missing directives %q in:\n%s", want, p)
+	}
+	if strings.Contains(p, "frame-ancestors") {
+		t.Fatal("frame-ancestors is ignored in a meta tag and must not be emitted there")
+	}
+}
+
+func TestPlaceholderEscapesTitle(t *testing.T) {
+	p := string(render.Placeholder(`<script>alert("x")</script>`))
+	if strings.Contains(p, "<script") {
+		t.Fatalf("placeholder title must be escaped:\n%s", p)
+	}
+	if !strings.Contains(p, "&lt;script&gt;") {
+		t.Fatalf("escaped title text missing:\n%s", p)
+	}
+}
+
+func TestPandocMermaidFences(t *testing.T) {
+	src := fence + "{mermaid}\ngraph TD; A-->B\n" + fence + "\n\n" + fence + "{.mermaid}\ngraph LR; C-->D\n" + fence + "\n"
+	body, mm, err := render.Markdown([]byte(src))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(mm) != 2 || !strings.Contains(mm[0], "graph TD") || !strings.Contains(mm[1], "graph LR") {
+		t.Fatalf("pandoc-style mermaid fences not extracted: %v", mm)
+	}
+	for _, want := range []string{`data-i="0"`, `data-i="1"`, `class="mermaid"`} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("missing %q in:\n%s", want, body)
+		}
+	}
+	if strings.Contains(body, "language-mermaid") || strings.Contains(body, "chroma") {
+		t.Fatalf("mermaid fence must not be highlighted:\n%s", body)
+	}
+}
+
+// TestPageDeterministicAcrossProcesses re-runs this test binary twice and
+// compares the hash of Page output, so cross-process instability (map order,
+// time, build ids) is caught rather than two calls inside one process.
+func TestPageDeterministicAcrossProcesses(t *testing.T) {
+	const childEnv = "NOTEBOOK_RENDER_DETERMINISM_CHILD"
+	if os.Getenv(childEnv) == "1" {
+		sum := sha256.Sum256(render.Page("<p>x</p>", render.CSS(), "t"))
+		fmt.Printf("PAGE_SHA=%x\n", sum)
+		os.Exit(0)
+	}
+
+	local := fmt.Sprintf("%x", sha256.Sum256(render.Page("<p>x</p>", render.CSS(), "t")))
+	hashes := []string{local}
+	for i := 0; i < 2; i++ {
+		cmd := exec.Command(os.Args[0], "-test.run=^TestPageDeterministicAcrossProcesses$")
+		cmd.Env = append(os.Environ(), childEnv+"=1")
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("child %d failed: %v\n%s", i, err, out)
+		}
+		sha := ""
+		for _, line := range strings.Split(string(out), "\n") {
+			if strings.HasPrefix(line, "PAGE_SHA=") {
+				sha = strings.TrimPrefix(line, "PAGE_SHA=")
+			}
+		}
+		if sha == "" {
+			t.Fatalf("child %d printed no hash:\n%s", i, out)
+		}
+		hashes = append(hashes, sha)
+	}
+	for i := range hashes {
+		if hashes[i] != hashes[0] {
+			t.Fatalf("Page output differs across processes: %v", hashes)
+		}
 	}
 }
