@@ -8,6 +8,8 @@ import (
 	"log/slog"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -40,8 +42,19 @@ const (
 
 	// mermaidBatchSize bounds each MermaidRenderer.RenderAll call. RenderAll has
 	// a 10s ceiling for the whole call, so a note with many diagrams is rendered
-	// in chunks instead of risking a timeout that would fail the page.
-	mermaidBatchSize = 20
+	// in small chunks: eight slow-but-valid diagrams fit that ceiling, and one
+	// chunk timing out would otherwise fail the whole page.
+	mermaidBatchSize = 8
+
+	// maxRevisionSyncAttempts bounds how many consecutive times one note may be
+	// requeued for a revision mismatch. A mismatch the index can never be
+	// repaired from (a broken store, a corrupt front matter revision) must
+	// surface as failed instead of looping forever.
+	maxRevisionSyncAttempts = 5
+
+	// revisionOutOfSyncMessage is the render_error shown when the retry budget
+	// above is exhausted; it names the only repair path.
+	revisionOutOfSyncMessage = "revision out of sync; run notebook reindex"
 
 	// maxRenderErrorBytes bounds render_error. It is shown to the owner, so it
 	// must stay useful but never become a log dump.
@@ -62,6 +75,21 @@ type Worker struct {
 	wake    chan struct{}
 	// pollInterval is a field so tests can shorten it.
 	pollInterval time.Duration
+
+	// attemptsMu guards attempts, the in-memory count of consecutive revision
+	// mismatches per note. It is deliberately not persisted: a restart resets
+	// the render columns anyway, so the note gets a fresh budget with them.
+	attemptsMu sync.Mutex
+	attempts   map[string]int
+
+	// sleeps counts poll waits. Tests assert it to prove that no requeue or
+	// error path turns Run into a busy loop.
+	sleeps atomic.Int64
+
+	// testHookAfterReread runs between the pre-write revision check and the
+	// artifact rename. Tests use it to land a save inside that window;
+	// production never sets it.
+	testHookAfterReread func()
 }
 
 // NewWorker builds a render worker for the note tree under dataDir (the same
@@ -75,6 +103,7 @@ func NewWorker(db *store.DB, mm MermaidRenderer, dataDir string) *Worker {
 		dataDir:      dataDir,
 		wake:         make(chan struct{}, 1),
 		pollInterval: defaultPollInterval,
+		attempts:     make(map[string]int),
 	}
 }
 
@@ -126,6 +155,10 @@ func (w *Worker) Run(ctx context.Context) {
 				return
 			}
 			slog.Error("render worker", "error", err)
+			// A persistent store error must not turn Run into a busy loop;
+			// the next poll retries.
+			w.wait(ctx)
+			continue
 		}
 		if found {
 			continue
@@ -150,12 +183,15 @@ func (w *Worker) processNext(ctx context.Context) (found bool, err error) {
 	return true, nil
 }
 
-// wait blocks until there is a reason to poll again.
+// wait blocks until there is a reason to poll again. Every path that leaves
+// work queued but made no progress (a requeue, an error, an empty poll) goes
+// through here, so Run can never spin on a single row.
 func (w *Worker) wait(ctx context.Context) {
 	d := w.pollInterval
 	if d <= 0 {
 		d = defaultPollInterval
 	}
+	w.sleeps.Add(1)
 	t := time.NewTimer(d)
 	defer t.Stop()
 	select {
@@ -183,6 +219,14 @@ func (w *Worker) render(ctx context.Context, job store.RenderJob) error {
 		return w.fail(ctx, job, fmt.Errorf("note.md identity mismatch: id %q owner %q", doc.Front.ID, doc.Front.Owner))
 	}
 
+	// The file is the truth. indexNote is best-effort, so note.md can legitimately
+	// be ahead of the index row. Without this branch the job would requeue at the
+	// stale revision forever and, because updated_at never moved, the row would
+	// stay first in ORDER BY updated_at and starve every other note.
+	if doc.Front.Revision != job.Revision {
+		return w.syncRevisionFromFile(ctx, job, doc.Front)
+	}
+
 	body, mermaidSrcs, err := Markdown([]byte(doc.Body))
 	if err != nil {
 		return w.fail(ctx, job, fmt.Errorf("markdown: %w", err))
@@ -207,6 +251,9 @@ func (w *Worker) render(ctx context.Context, job store.RenderJob) error {
 	if current.Front.Revision != job.Revision {
 		return w.requeue(ctx, job)
 	}
+	if hook := w.testHookAfterReread; hook != nil {
+		hook()
+	}
 
 	indexPath := filepath.Join(dir, "index.html")
 	if err := note.WriteFileAtomic(indexPath, page, 0o600); err != nil {
@@ -216,10 +263,16 @@ func (w *Worker) render(ctx context.Context, job store.RenderJob) error {
 	// CAS after writing: the DB update is conditional on the row still being at
 	// the rendered revision, so a save that landed between the re-read and the
 	// rename can never mark a newer revision ready with this artifact.
-	fctx, cancel := finalContext(ctx)
-	ok, err := w.db.MarkRenderReady(fctx, job)
-	cancel()
+	ok, err := w.markRenderReady(ctx, job)
 	if err != nil {
+		// The artifact is on disk but the row would stay rendering until the next
+		// restart. Retry once inline, then report the failure instead of
+		// swallowing it (restart recovery is the fallback).
+		slog.Warn("render worker: mark render ready failed, retrying once", "note", job.NoteID, "revision", job.Revision, "error", err)
+		ok, err = w.markRenderReady(ctx, job)
+	}
+	if err != nil {
+		slog.Error("render worker: mark render ready", "note", job.NoteID, "revision", job.Revision, "error", err)
 		return err
 	}
 	if !ok {
@@ -228,7 +281,16 @@ func (w *Worker) render(ctx context.Context, job store.RenderJob) error {
 		// build the fresh artifact.
 		return w.requeue(ctx, job)
 	}
+	w.clearRevisionAttempts(job.NoteID)
 	return nil
+}
+
+// markRenderReady runs the write-back CAS on a context detached from shutdown,
+// so a stopping worker still finishes recording a completed render.
+func (w *Worker) markRenderReady(ctx context.Context, job store.RenderJob) (bool, error) {
+	fctx, cancel := finalContext(ctx)
+	defer cancel()
+	return w.db.MarkRenderReady(fctx, job)
 }
 
 // renderDiagrams renders srcs in order, in batches. It returns nil without
@@ -252,10 +314,11 @@ func (w *Worker) renderDiagrams(ctx context.Context, srcs []string) ([]string, e
 		if err != nil {
 			return nil, fmt.Errorf("mermaid: %w", err)
 		}
-		if len(svgs) != len(chunk) {
-			return nil, fmt.Errorf("mermaid: renderer returned %d results for %d diagrams", len(svgs), len(chunk))
-		}
-		out = append(out, svgs...)
+		// A short (or long) result must degrade, not fail the page: missing
+		// slots become "" and injectMermaid renders the source placeholder.
+		batch := make([]string, len(chunk))
+		copy(batch, svgs)
+		out = append(out, batch...)
 	}
 	return out, nil
 }
@@ -281,19 +344,99 @@ func injectMermaid(body string, srcs, svgs []string) string {
 // rendered_revision: the last good page stays live. The error text is bounded
 // so a huge decoder error cannot bloat the row.
 func (w *Worker) fail(ctx context.Context, job store.RenderJob, cause error) error {
-	msg := boundError(cause)
+	msg := w.sanitizeError(job, cause)
 	slog.Warn("render failed", "note", job.NoteID, "revision", job.Revision, "error", msg)
 	fctx, cancel := finalContext(ctx)
 	defer cancel()
 	return w.db.MarkRenderFailed(fctx, job, msg)
 }
 
+// sanitizeError removes the worker's absolute paths from render_error. The text
+// is shown on the owner's page, so it must keep the reason but not leak the data
+// directory or the note's location on disk.
+func (w *Worker) sanitizeError(job store.RenderJob, cause error) string {
+	msg := boundError(cause)
+	sep := string(filepath.Separator)
+	if dir, err := note.NoteDir(w.dataDir, job.UserID, job.NoteID); err == nil {
+		msg = strings.ReplaceAll(msg, dir+sep, "")
+	}
+	if root := strings.TrimRight(w.dataDir, sep); root != "" {
+		msg = strings.ReplaceAll(msg, root+sep, "")
+	}
+	return msg
+}
+
 // requeue puts the claimed row back in the queue. It is used when the content
 // moved on or the worker is shutting down; neither is a failure.
 func (w *Worker) requeue(ctx context.Context, job store.RenderJob) error {
 	fctx, cancel := finalContext(ctx)
-	defer cancel()
-	return w.db.MarkRenderQueued(fctx, job.NoteID)
+	err := w.db.MarkRenderQueued(fctx, job.NoteID)
+	cancel()
+	// A requeue makes no progress by itself, so the loop must pause before it
+	// tries again; otherwise one permanently stale row would spin the CPU.
+	w.wait(ctx)
+	return err
+}
+
+// syncRevisionFromFile repairs a row whose note.md is at a different revision.
+// The file wins, but the DB write is a CAS on (old revision, rendering) so a
+// concurrent save, trash or restore is never clobbered. The row is requeued
+// once and the loop pauses, so the retry cannot spin; a note that keeps
+// mismatching is failed after maxRevisionSyncAttempts so it cannot starve the
+// rest of the queue either.
+func (w *Worker) syncRevisionFromFile(ctx context.Context, job store.RenderJob, front note.Front) error {
+	attempts := w.bumpRevisionAttempts(job.NoteID)
+	if attempts >= maxRevisionSyncAttempts {
+		w.clearRevisionAttempts(job.NoteID)
+		slog.Error("render worker: revision out of sync", "note", job.NoteID,
+			"row_revision", job.Revision, "file_revision", front.Revision, "attempts", attempts)
+		return w.fail(ctx, job, errors.New(revisionOutOfSyncMessage))
+	}
+
+	updatedAt := front.UpdatedAt
+	if updatedAt.IsZero() {
+		// A zero front-matter timestamp would pin the row at the head of
+		// ORDER BY updated_at; record the repair time instead.
+		updatedAt = time.Now().UTC()
+	}
+	fctx, cancel := finalContext(ctx)
+	synced, err := w.db.SyncRevisionFromFile(fctx, job.NoteID, job.Revision, front.Revision, updatedAt, front.Title)
+	cancel()
+	switch {
+	case err != nil:
+		slog.Warn("render worker: sync revision from file", "note", job.NoteID,
+			"row_revision", job.Revision, "file_revision", front.Revision, "error", err)
+	case synced:
+		slog.Info("render worker: resynced note index from note.md", "note", job.NoteID,
+			"row_revision", job.Revision, "file_revision", front.Revision)
+	default:
+		// The CAS refused: another writer moved the row while it was rendering.
+		// The requeue below is a no-op unless the row is still rendering, and the
+		// next claim sees whichever state won.
+		slog.Debug("render worker: revision sync refused", "note", job.NoteID,
+			"row_revision", job.Revision, "file_revision", front.Revision)
+	}
+	return w.requeue(ctx, job)
+}
+
+// bumpRevisionAttempts counts one consecutive mismatch for the note and returns
+// the new total.
+func (w *Worker) bumpRevisionAttempts(id string) int {
+	w.attemptsMu.Lock()
+	defer w.attemptsMu.Unlock()
+	if w.attempts == nil {
+		w.attempts = make(map[string]int)
+	}
+	w.attempts[id]++
+	return w.attempts[id]
+}
+
+// clearRevisionAttempts forgets a note's mismatch streak after a render (or the
+// failure that ends the streak) so the next drift starts with a fresh budget.
+func (w *Worker) clearRevisionAttempts(id string) {
+	w.attemptsMu.Lock()
+	defer w.attemptsMu.Unlock()
+	delete(w.attempts, id)
 }
 
 // finalContext detaches a terminal DB write from shutdown cancellation: losing

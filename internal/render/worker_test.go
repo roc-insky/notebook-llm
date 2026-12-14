@@ -134,6 +134,27 @@ func (f *workerEnv) save(id string, rev int, body string) {
 	}
 }
 
+// rewriteFile changes note.md without touching the index. It reproduces the
+// reachable drift: indexNote is best-effort, so the file can be ahead of the row.
+func (f *workerEnv) rewriteFile(id string, rev int, body string) {
+	f.t.Helper()
+	now := time.Date(2026, 12, 14, 10, 0, 0, 0, time.UTC).Add(time.Duration(rev) * time.Second)
+	doc := note.Doc{
+		Front: note.Front{
+			ID:        id,
+			Title:     "标题 " + strconv.Itoa(rev),
+			Owner:     workerTestUser,
+			CreatedAt: now,
+			UpdatedAt: now,
+			Revision:  rev,
+		},
+		Body: body,
+	}
+	if _, err := note.WriteAtomic(f.notePath(id), doc); err != nil {
+		f.t.Fatalf("rewrite note.md: %v", err)
+	}
+}
+
 func (f *workerEnv) notePath(id string) string {
 	f.t.Helper()
 	dir, err := note.NoteDir(f.dataDir, workerTestUser, id)
@@ -165,6 +186,18 @@ func (f *workerEnv) renderState(id string) renderRow {
 		f.t.Fatalf("read render row %s: %v", id, err)
 	}
 	return r
+}
+
+// noteMeta reads the synchronized index columns the drift repair rewrites.
+func (f *workerEnv) noteMeta(id string) (revision int, title, updatedAt string) {
+	f.t.Helper()
+	err := f.db.QueryRowContext(context.Background(),
+		"SELECT revision, title, updated_at FROM notes WHERE id = ?", id).
+		Scan(&revision, &title, &updatedAt)
+	if err != nil {
+		f.t.Fatalf("read note meta %s: %v", id, err)
+	}
+	return revision, title, updatedAt
 }
 
 func (f *workerEnv) index(id string) ([]byte, error) {
@@ -426,7 +459,8 @@ func TestWorkerSkipsRendererWithoutMermaid(t *testing.T) {
 }
 
 // TestWorkerBatchesMermaidSources: RenderAll has a 10s ceiling, so 21 diagrams
-// must be two calls (20 then 1), concatenated in order.
+// must be small calls (8, 8, 5), concatenated in order. Eight diagrams is the
+// largest chunk that keeps a slow-but-valid note inside the ceiling.
 func TestWorkerBatchesMermaidSources(t *testing.T) {
 	f := newWorkerEnv(t)
 	f.save(workerTestNote, 1, mermaidBody("many", 21))
@@ -441,7 +475,7 @@ func TestWorkerBatchesMermaidSources(t *testing.T) {
 	if found, err := f.w.processNext(context.Background()); err != nil || !found {
 		t.Fatalf("processNext = %v, %v", found, err)
 	}
-	if got, want := fmt.Sprint(f.mm.batchLens()), "[20 1]"; got != want {
+	if got, want := fmt.Sprint(f.mm.batchLens()), "[8 8 5]"; got != want {
 		t.Fatalf("batch sizes = %s, want %s", got, want)
 	}
 	r := f.renderState(workerTestNote)
@@ -547,5 +581,285 @@ func TestRunResetsRenderingOnStartup(t *testing.T) {
 	case <-done:
 	case <-time.After(5 * time.Second):
 		t.Fatal("Run did not stop")
+	}
+}
+
+// TestWorkerSyncsDriftedRevisionFromFile is the Critical: note.md is at revision
+// 3 while the index row still says 1 (indexNote is best-effort). The file is the
+// truth: the worker adopts its revision, updated_at and title, requeues once and
+// then renders revision 3 instead of looping on revision 1 forever.
+func TestWorkerSyncsDriftedRevisionFromFile(t *testing.T) {
+	f := newWorkerEnv(t)
+	f.save(workerTestNote, 1, mermaidBody("v1", 1))
+	f.rewriteFile(workerTestNote, 3, mermaidBody("v3", 1))
+
+	found, err := f.w.processNext(context.Background())
+	if err != nil || !found {
+		t.Fatalf("processNext (drifted) = %v, %v; want the rev1 job", found, err)
+	}
+
+	rev, title, updatedAt := f.noteMeta(workerTestNote)
+	if rev != 3 {
+		t.Fatalf("revision after sync = %d, want 3", rev)
+	}
+	if title != "标题 3" {
+		t.Fatalf("title after sync = %q, want %q", title, "标题 3")
+	}
+	if updatedAt != "2026-12-14T10:00:03Z" {
+		t.Fatalf("updated_at after sync = %q, want the file's 2026-12-14T10:00:03Z", updatedAt)
+	}
+	if r := f.renderState(workerTestNote); r.status != "queued" || r.rendered.Valid {
+		t.Fatalf("after sync: %+v, want queued with no new artifact", r)
+	}
+
+	found, err = f.w.processNext(context.Background())
+	if err != nil || !found {
+		t.Fatalf("processNext (resynced) = %v, %v; want the rev3 job", found, err)
+	}
+	r := f.renderState(workerTestNote)
+	if r.revision != 3 || r.status != "ready" || !r.rendered.Valid || r.rendered.Int64 != 3 {
+		t.Fatalf("row after render = %+v, want ready at 3", r)
+	}
+	body, err := f.index(workerTestNote)
+	if err != nil {
+		t.Fatalf("read index.html: %v", err)
+	}
+	if !strings.Contains(string(body), "v3") || strings.Contains(string(body), "v1") {
+		t.Fatal("index.html does not contain exactly the rev3 body")
+	}
+}
+
+// TestWorkerDriftedRevisionDoesNotStarveQueue keeps the whole Critical honest:
+// at the same updated_at the drifted note sorts first, so the old behaviour
+// starved every other note behind it. Both notes must reach ready.
+func TestWorkerDriftedRevisionDoesNotStarveQueue(t *testing.T) {
+	const other = "01J2K3M4N5P6Q7R8S9T0V1W2X4"
+	f := newWorkerEnv(t)
+	f.save(workerTestNote, 1, mermaidBody("drifted-v1", 1))
+	f.save(other, 1, mermaidBody("other-v1", 1))
+	f.rewriteFile(workerTestNote, 3, mermaidBody("drifted-v3", 1))
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		f.w.Run(ctx)
+	}()
+
+	waitFor(t, "drifted note ready at revision 3", func() bool {
+		r := f.renderState(workerTestNote)
+		return r.status == "ready" && r.rendered.Valid && r.rendered.Int64 == 3
+	})
+	waitFor(t, "queued note behind the drifted one ready at revision 1", func() bool {
+		r := f.renderState(other)
+		return r.status == "ready" && r.rendered.Valid && r.rendered.Int64 == 1
+	})
+
+	body, err := f.index(other)
+	if err != nil {
+		t.Fatalf("read index.html of the queued note: %v", err)
+	}
+	if !strings.Contains(string(body), "other-v1") {
+		t.Fatal("the unrelated note was rendered with the wrong body")
+	}
+
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Run did not stop")
+	}
+}
+
+// TestWorkerFailsAfterRepeatedRevisionSyncFailures proves the bounded retries:
+// a store that can never apply the sync must end in failed with the reindex
+// hint after five attempts, and each requeue must pause instead of spinning.
+func TestWorkerFailsAfterRepeatedRevisionSyncFailures(t *testing.T) {
+	f := newWorkerEnv(t)
+	f.save(workerTestNote, 1, "v1")
+	f.rewriteFile(workerTestNote, 3, "v3")
+	if _, err := f.db.Exec(context.Background(),
+		"CREATE TRIGGER refuse_revision_sync BEFORE UPDATE OF revision ON notes "+
+			"BEGIN SELECT RAISE(ABORT, 'sync blocked'); END"); err != nil {
+		t.Fatalf("create trigger: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	start := time.Now()
+	go func() {
+		defer close(done)
+		f.w.Run(ctx)
+	}()
+	waitFor(t, "row failed after the retry budget", func() bool {
+		return f.renderState(workerTestNote).status == "failed"
+	})
+	elapsed := time.Since(start)
+
+	r := f.renderState(workerTestNote)
+	if r.errText.String != revisionOutOfSyncMessage {
+		t.Fatalf("render_error = %q, want %q", r.errText.String, revisionOutOfSyncMessage)
+	}
+	if r.rendered.Valid {
+		t.Fatalf("rendered_revision = %d, want NULL", r.rendered.Int64)
+	}
+	if got := f.w.sleeps.Load(); got < maxRevisionSyncAttempts-1 {
+		t.Fatalf("sleeps = %d, want at least %d (one per requeue)", got, maxRevisionSyncAttempts-1)
+	}
+	if min := time.Duration(maxRevisionSyncAttempts-1) * f.w.pollInterval; elapsed < min {
+		t.Fatalf("five failed attempts took %v, want at least %v; the loop is spinning", elapsed, min)
+	}
+
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Run did not stop")
+	}
+}
+
+// TestWorkerSaveBetweenRereadAndRenameRequeues closes the window the pre-write
+// re-read cannot see: a save lands after that check but before the rename. The
+// page written for revision 1 must never be recorded as ready; the row must
+// requeue and converge on revision 2.
+func TestWorkerSaveBetweenRereadAndRenameRequeues(t *testing.T) {
+	f := newWorkerEnv(t)
+	f.save(workerTestNote, 1, mermaidBody("v1", 1))
+	var once sync.Once
+	f.w.testHookAfterReread = func() {
+		once.Do(func() {
+			f.save(workerTestNote, 2, mermaidBody("v2", 1))
+		})
+	}
+
+	if found, err := f.w.processNext(context.Background()); err != nil || !found {
+		t.Fatalf("processNext (late save) = %v, %v", found, err)
+	}
+	r := f.renderState(workerTestNote)
+	if r.revision != 2 || r.status != "queued" || r.rendered.Valid {
+		t.Fatalf("after the late save: %+v, want queued at revision 2 with no ready artifact", r)
+	}
+
+	if found, err := f.w.processNext(context.Background()); err != nil || !found {
+		t.Fatalf("processNext (rev2) = %v, %v", found, err)
+	}
+	r = f.renderState(workerTestNote)
+	if r.status != "ready" || !r.rendered.Valid || r.rendered.Int64 != 2 {
+		t.Fatalf("row after rev2 render = %+v, want ready at 2", r)
+	}
+	body, err := f.index(workerTestNote)
+	if err != nil {
+		t.Fatalf("read index.html: %v", err)
+	}
+	if !strings.Contains(string(body), "v2") || strings.Contains(string(body), "v1") {
+		t.Fatal("index.html does not contain exactly the rev2 body")
+	}
+}
+
+// TestWorkerRenderErrorStripsAbsolutePaths: render_error is shown to the owner,
+// so it keeps the reason but never the data directory or a filesystem path.
+func TestWorkerRenderErrorStripsAbsolutePaths(t *testing.T) {
+	f := newWorkerEnv(t)
+	f.save(workerTestNote, 1, "body")
+	if err := os.Remove(f.notePath(workerTestNote)); err != nil {
+		t.Fatalf("remove note.md: %v", err)
+	}
+
+	if found, err := f.w.processNext(context.Background()); err != nil || !found {
+		t.Fatalf("processNext = %v, %v", found, err)
+	}
+	r := f.renderState(workerTestNote)
+	if r.status != "failed" {
+		t.Fatalf("status = %q, want failed (err %q)", r.status, r.errText.String)
+	}
+	msg := r.errText.String
+	if !strings.Contains(msg, "read note.md") {
+		t.Fatalf("render_error = %q, want the read reason kept", msg)
+	}
+	if strings.Contains(msg, f.dataDir) {
+		t.Fatalf("render_error leaks the data dir: %q", msg)
+	}
+	if strings.Contains(msg, "/") {
+		t.Fatalf("render_error leaks an absolute path: %q", msg)
+	}
+	if r.rendered.Valid {
+		t.Fatalf("rendered_revision = %d, want NULL", r.rendered.Int64)
+	}
+}
+
+// TestWorkerShortMermaidResultDegradesMissingSlots: a renderer that returns
+// fewer SVG strings than sources must not fail the page; the missing indices
+// degrade to the source placeholder like a per-diagram failure.
+func TestWorkerShortMermaidResultDegradesMissingSlots(t *testing.T) {
+	f := newWorkerEnv(t)
+	f.save(workerTestNote, 1, mermaidBody("many", 10))
+	f.mm.fn = func(ctx context.Context, srcs []string) ([]string, error) {
+		n := 3
+		if len(srcs) < n {
+			n = len(srcs)
+		}
+		out := make([]string, n)
+		for i := range out {
+			out[i] = "<svg data-ok=\"1\"></svg>"
+		}
+		return out, nil
+	}
+
+	if found, err := f.w.processNext(context.Background()); err != nil || !found {
+		t.Fatalf("processNext = %v, %v", found, err)
+	}
+	r := f.renderState(workerTestNote)
+	if r.status != "ready" || !r.rendered.Valid || r.rendered.Int64 != 1 {
+		t.Fatalf("row = %+v, want ready at 1", r)
+	}
+	body, err := f.index(workerTestNote)
+	if err != nil {
+		t.Fatalf("read index.html: %v", err)
+	}
+	html := string(body)
+	if strings.Contains(html, "class=\"mermaid\"") {
+		t.Fatal("an unfilled mermaid placeholder remains")
+	}
+	if got := strings.Count(html, "<svg"); got != 5 {
+		t.Fatalf("svg count = %d, want 5 (3 + 2 returned by the renderer)", got)
+	}
+	if got := strings.Count(html, "mermaid-error"); got != 5 {
+		t.Fatalf("mermaid-error count = %d, want 5 degraded slots", got)
+	}
+}
+
+// TestWorkerRetriesMarkRenderReadyOnce: if the write-back CAS itself errors the
+// row would stay rendering until a restart, so the worker retries once inline.
+func TestWorkerRetriesMarkRenderReadyOnce(t *testing.T) {
+	f := newWorkerEnv(t)
+	f.save(workerTestNote, 1, "hello")
+	for _, stmt := range []string{
+		"CREATE TABLE ready_probe (n INTEGER NOT NULL)",
+		"INSERT INTO ready_probe VALUES (0)",
+		"CREATE TRIGGER fail_first_ready BEFORE UPDATE OF rendered_revision ON notes " +
+			"WHEN (SELECT n FROM ready_probe) = 0 " +
+			"BEGIN UPDATE ready_probe SET n = 1; SELECT RAISE(FAIL, 'injected ready failure'); END",
+	} {
+		if _, err := f.db.Exec(context.Background(), stmt); err != nil {
+			t.Fatalf("prepare retry probe (%s): %v", stmt, err)
+		}
+	}
+
+	if found, err := f.w.processNext(context.Background()); err != nil || !found {
+		t.Fatalf("processNext = %v, %v", found, err)
+	}
+	r := f.renderState(workerTestNote)
+	if r.status != "ready" || !r.rendered.Valid || r.rendered.Int64 != 1 {
+		t.Fatalf("row = %+v, want ready at 1 after the inline retry", r)
+	}
+	var probe int
+	if err := f.db.QueryRowContext(context.Background(), "SELECT n FROM ready_probe").Scan(&probe); err != nil {
+		t.Fatalf("read probe: %v", err)
+	}
+	if probe != 1 {
+		t.Fatalf("probe = %d, want 1 (only the first write-back was injected)", probe)
+	}
+	if _, err := f.index(workerTestNote); err != nil {
+		t.Fatalf("artifact missing after retried write-back: %v", err)
 	}
 }
