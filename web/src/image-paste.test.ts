@@ -29,24 +29,12 @@ test("imageInsertText 一行一张、按顺序、空列表给空串", () => {
   assert.equal(imageInsertText([]), "");
 });
 
-test("mapAnchor：前面的插入整体右移，锚点末尾的插入不吃进来", () => {
+test("mapAnchor：前面的插入整体右移，插入点处的字不吃进来", () => {
   const len = "hello world".length;
-  assert.deepEqual(mapAnchor({ from: 5, to: 7, caret: 6 }, ChangeSet.of({ from: 0, insert: "XY" }, len)), {
-    from: 7,
-    to: 9,
-    caret: 8,
-  });
-  // 插入点正好在选区末尾：to 跟到插入之后（assoc 1），caret 停在插入之前（assoc -1）。
-  assert.deepEqual(mapAnchor({ from: 5, to: 7, caret: 7 }, ChangeSet.of({ from: 7, insert: "AB" }, len)), {
-    from: 5,
-    to: 9,
-    caret: 7,
-  });
-  assert.deepEqual(mapAnchor({ from: 5, to: 7, caret: 6 }, ChangeSet.of({ from: 0, to: 3 }, len)), {
-    from: 2,
-    to: 4,
-    caret: 3,
-  });
+  assert.deepEqual(mapAnchor({ pos: 5 }, ChangeSet.of({ from: 0, insert: "XY" }, len)), { pos: 7 });
+  // 用户正好在插入点处继续打字：插入点停在打进去的文字之前（assoc -1），不会把字吃掉。
+  assert.deepEqual(mapAnchor({ pos: 5 }, ChangeSet.of({ from: 5, insert: "abc" }, len)), { pos: 5 });
+  assert.deepEqual(mapAnchor({ pos: 5 }, ChangeSet.of({ from: 0, to: 3 }, len)), { pos: 2 });
 });
 
 test("uploadImage：成功时返回接口的 markdown，请求形状与设计一致", async () => {

@@ -9,7 +9,7 @@ export const IMAGE_TYPES: ReadonlySet<string> = new Set([
   "image/gif",
 ]);
 
-export type Anchor = { from: number; to: number; caret: number };
+export type Anchor = { pos: number };
 
 export type UploadResult =
   | { ok: true; markdown: string }
@@ -37,19 +37,16 @@ export function imageInsertText(markdowns: readonly string[]): string {
 }
 
 /**
- * Re-map a pending insertion anchor through an editor change set without
- * mutating the caller's object: the range grows with insertions at its edges
- * and the caret stays before an insertion at its own position.
+ * Re-map a pending insertion point through an editor change set without
+ * mutating the caller's anchor. A single point (not a range) plus `assoc: -1`
+ * keeps the image before anything the user typed at that spot while the upload
+ * was in flight, so the insertion can never swallow their text.
  */
 export function mapAnchor(
   anchor: Anchor,
   changes: { mapPos(pos: number, assoc?: number): number },
 ): Anchor {
-  return {
-    from: changes.mapPos(anchor.from, -1),
-    to: changes.mapPos(anchor.to, 1),
-    caret: changes.mapPos(anchor.caret, -1),
-  };
+  return { pos: changes.mapPos(anchor.pos, -1) };
 }
 
 /** Upload one image as a note asset and return the markdown the API hands back. */
