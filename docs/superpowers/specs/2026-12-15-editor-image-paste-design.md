@@ -48,8 +48,8 @@
 ### 拦截
 
 - `EditorView.domEventHandlers` 增加 `paste`、`dragover`、`drop` 三项。
-- `paste`：`event.clipboardData` 里取 `files`；**只有当 `getData("text/plain")` 为空**且存在允许的图片文件时才接管（从网页/文档复制带图文字时仍按文字粘）。`preventDefault()` 后返回 `true`。
-- `drop`：`event.dataTransfer.files` 里挑出允许的图片文件，有就接管并把落点定为 `view.posAtCoords({x, y})`，没有就交回 CodeMirror 原有行为（拖文字、拖链接、拖 URL 照旧）。`dragover` 只在这些情况下 `preventDefault()` 并把 `dropEffect` 设为 `copy`，保证浏览器不把文件当导航打开。
+- `paste`：`event.clipboardData` 里取 `files`；**只有当 `getData("text/plain")` 为空**、且文件里有 `image/*` 时才接管（从网页/文档复制带图文字时仍按文字粘）——凡是「想贴图」的载荷都由我们接管，哪怕里面没有一张合格（超大、零字节、HEIC 之类），这样才有地方报错而不是悄无声息。`preventDefault()` 后返回 `true`；载荷里没有 `image/*` 就返回 `false`。
+- `drop`：`event.dataTransfer.files` 里有 `image/*` 就接管，落点定为 `view.posAtCoords({x, y})`（同样包括一张都不合格的情况，接管后报错）；没有 `image/*` 就交回 CodeMirror 原有行为（拖文字、拖链接、拖 URL 照旧——注意 CodeMirror 自己会 `preventDefault` 并把文件当文本读入）。`dragover` 在命中 `image/*` 时 `preventDefault()` 并把 `dropEffect` 设为 `copy`，保证浏览器不把文件当导航打开。
 - 允许集合在客户端先筛一遍（MIME 四类 + ≤10 MiB），不合格的提示一句，不发请求；服务端仍是最终裁决。
 
 ### 插入位置
