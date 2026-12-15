@@ -100,10 +100,11 @@ go test ./...                              # 单元与 HTTP 集成测试
 go test -tags chromium ./internal/render   # 真 Chrome 渲染 Mermaid（需要本机 Chrome）
 ```
 
-前端（编辑器）用 esbuild 打包，产物已提交：
+前端（编辑器）的纯逻辑测试用 `node --test`（需要 Node >= 22.18），打包用 esbuild、产物已提交：
 
 ```sh
-node web/build.mjs
+cd web && npm test       # image-paste 辅助函数
+cd web && node build.mjs
 ```
 
 ## 部署
