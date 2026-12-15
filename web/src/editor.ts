@@ -192,8 +192,8 @@ function start(root: HTMLElement) {
     }
   };
 
-  const insertImages = async (files: File[], from: number, to: number, caret: number) => {
-    const anchor: Anchor = { from, to, caret };
+  const insertImages = async (files: File[], pos: number) => {
+    const anchor: Anchor = { pos };
     pendingAnchors.push(anchor);
     setState("saving", files.length > 1 ? `图片上传中（${files.length} 张）` : "图片上传中…");
     const results = await Promise.all(files.map((file) => uploadImage(fetch, noteId, file)));
@@ -209,15 +209,17 @@ function start(root: HTMLElement) {
       setState("error", uploadFailureText(failure));
       return;
     }
-    const text = imageInsertText(results.map((result) => (result.ok ? result.markdown : "")));
+    const text = imageInsertText(
+      results.filter((result): result is Extract<UploadResult, { ok: true }> => result.ok).map((result) => result.markdown),
+    );
     // 用户已经把光标挪走时只放图、不抢光标；还停在锚点才跟到插入内容末尾。
-    const keepCaret = view.state.selection.main.head === anchor.caret;
+    const keepCaret = view.state.selection.main.head === anchor.pos;
+    const hadFocus = view.hasFocus;
     view.dispatch({
-      changes: { from: anchor.from, to: anchor.to, insert: text },
-      scrollIntoView: true,
-      ...(keepCaret ? { selection: { anchor: anchor.from + text.length } } : {}),
+      changes: { from: anchor.pos, insert: text },
+      ...(keepCaret ? { selection: { anchor: anchor.pos + text.length }, scrollIntoView: true } : {}),
     });
-    view.focus();
+    if (hadFocus) view.focus();
   };
 
   // 剪贴板里只要还有可粘的文字，就按文字走（网页里复制的图文段落）。
@@ -226,37 +228,38 @@ function start(root: HTMLElement) {
     if (!data) return false;
     if ((data.getData("text/plain") ?? "").length > 0) return false;
     const all = Array.from(data.files ?? []);
-    if (all.length === 0) return false;
-    event.preventDefault();
     const files = pickImages(all);
+    // 一张允许的图都没有就交回编辑器：粘 PDF、粘普通文件不该被我们吞掉。
+    if (files.length === 0) return false;
+    event.preventDefault();
     if (files.length !== all.length) {
       setState("error", "有图片超过 10 MB 或格式不支持，整批没有插入");
       return true;
     }
-    const range = view.state.selection.main;
-    void insertImages(files, range.from, range.to, range.head);
+    void insertImages(files, view.state.selection.main.from);
     return true;
   };
 
   const handleDragOver = (event: DragEvent): boolean => {
-    // 只要是文件就拦下默认行为：否则浏览器会把拖进来的文件当链接打开。
-    if (!event.dataTransfer?.files?.length) return false;
+    // 只有允许的图片才拦下默认行为：否则浏览器会把它当导航打开；别的文件/文字照旧。
+    const all = Array.from(event.dataTransfer?.files ?? []);
+    if (pickImages(all).length === 0) return false;
     event.preventDefault();
-    event.dataTransfer.dropEffect = "copy";
+    if (event.dataTransfer) event.dataTransfer.dropEffect = "copy";
     return true;
   };
 
   const handleDrop = (event: DragEvent): boolean => {
     const all = Array.from(event.dataTransfer?.files ?? []);
-    if (all.length === 0) return false;
-    event.preventDefault();
     const files = pickImages(all);
+    if (files.length === 0) return false;
+    event.preventDefault();
     if (files.length !== all.length) {
       setState("error", "有图片超过 10 MB 或格式不支持，整批没有插入");
       return true;
     }
     const pos = view.posAtCoords({ x: event.clientX, y: event.clientY }) ?? view.state.selection.main.head;
-    void insertImages(files, pos, pos, pos);
+    void insertImages(files, pos);
     return true;
   };
 
