@@ -71,6 +71,14 @@ func New(cfg config.Config, deps Deps) *Server {
 		} else if n > 0 {
 			log.Printf("httpapi: deleted %d expired sessions", n)
 		}
+		// Expired share links are already unusable; this only keeps the table
+		// bounded. The 24h window leaves a revoked-or-expired link visible to
+		// a log investigation for a day.
+		if n, err := s.db.DeleteExpiredShareLinks(context.Background(), time.Now().UTC().Add(-24*time.Hour)); err != nil {
+			log.Printf("httpapi: delete expired share links: %v", err)
+		} else if n > 0 {
+			log.Printf("httpapi: deleted %d expired share links", n)
+		}
 	}
 
 	mux := http.NewServeMux()
@@ -92,6 +100,9 @@ func New(cfg config.Config, deps Deps) *Server {
 	mux.Handle("/api/notes/{id}/fork", auth.RequireUser(http.HandlerFunc(s.handleFork)))
 	mux.Handle("/api/notes/{id}/restore", auth.RequireUser(http.HandlerFunc(s.handleRestore)))
 	mux.Handle("/api/notes/{id}/render", auth.RequireUser(http.HandlerFunc(s.handleRender)))
+	mux.Handle("/api/notes/{id}/share", auth.RequireUser(http.HandlerFunc(s.handleNoteShare)))
+	mux.Handle("/api/notes/{id}/shares", auth.RequireUser(http.HandlerFunc(s.handleNoteShares)))
+	mux.Handle("/api/notes/{id}/shares/{shareId}", auth.RequireUser(http.HandlerFunc(s.handleNoteShareRevoke)))
 	// The artifact lives under /n/, outside the JSON API, because the page and
 	// its relative asset URLs have to keep working in a plain browser. The
 	// no-slash pattern is a redirect, not a second copy of the page.
