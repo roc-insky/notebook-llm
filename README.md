@@ -87,6 +87,8 @@ curl -sS https://notebook.example/s/<token>/
 curl -sS https://notebook.example/s/<token>/assets/<name>
 ```
 
+也可以在「全部笔记」列表里点每行的「分享」：面板显示链接和到期时间，点「复制」即可发给对方。
+
 `token` 只在生成时出现一次，库里只存它的 SHA-256；`GET /api/notes/{id}/shares` 列出仍未过期的链接（不含 token 明文），`DELETE /api/notes/{id}/shares/{shareId}` 立即撤销。过期、撤销、笔记进回收站一律 404。分享 token 不是 API 凭据，拿它调 `/api/*` 仍然 401，它只能读这一篇笔记的成品页和资源。
 
 写入接口与限制：`POST /api/notes`（创建，返回 `id` 与 `revision`）、`PUT /api/notes/{id}`（带当前 `revision` 更新，过期返回 409）、`DELETE /api/notes/{id}`（软删除进回收站）、`POST /api/notes/{id}/assets`（multipart 字段 `file`，≤10 MB）。正文 ≤2 MiB；标题是纯文本，日期放进标题即可，系统没有单独的「日记」类型。token 与密码相互独立：改密码不会撤销 token，需要单独撤销。
