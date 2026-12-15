@@ -7,6 +7,14 @@ import { defaultKeymap, history, historyKeymap, indentWithTab } from "@codemirro
 import { markdown } from "@codemirror/lang-markdown";
 import { HighlightStyle, syntaxHighlighting } from "@codemirror/language";
 import { tags } from "@lezer/highlight";
+import {
+  imageInsertText,
+  mapAnchor,
+  pickImages,
+  uploadImage,
+  type Anchor,
+  type UploadResult,
+} from "./image-paste.ts";
 
 const SAVE_DELAY = 800;
 const PREVIEW_DELAY = 350;
@@ -86,6 +94,11 @@ function start(root: HTMLElement) {
         history(),
         markdown(),
         EditorView.lineWrapping,
+        EditorView.domEventHandlers({
+          paste: (event) => handlePaste(event),
+          dragover: (event) => handleDragOver(event),
+          drop: (event) => handleDrop(event),
+        }),
         EditorView.cspNonce.of(nonce),
         syntaxHighlighting(highlightStyle),
         placeholder("开始写。"),
@@ -97,12 +110,18 @@ function start(root: HTMLElement) {
           { key: "Mod-Enter", run: saveNow },
         ]),
         EditorView.updateListener.of((update) => {
-          if (update.docChanged) onEdit();
+          if (!update.docChanged) return;
+          for (const anchor of pendingAnchors) {
+            Object.assign(anchor, mapAnchor(anchor, update.changes));
+          }
+          onEdit();
         }),
       ],
     }),
     parent: cmHost,
   });
+
+  const pendingAnchors: Anchor[] = [];
 
   let saving = false;
   let queued = false;
@@ -156,6 +175,89 @@ function start(root: HTMLElement) {
     if (state === "saved") {
       idleTimer = window.setTimeout(() => stateEl.classList.add("idle"), 3000);
     }
+  };
+
+  const uploadFailureText = (result: Extract<UploadResult, { ok: false }>): string => {
+    switch (result.reason) {
+      case "too_large":
+        return "图片太大，上限 10 MB";
+      case "unsupported":
+        return "这种图片传不了";
+      case "conflict":
+        return "同名文件已存在且内容不同";
+      case "network":
+        return "图片上传失败，检查连接后重试";
+      default:
+        return result.status ? `图片上传失败（HTTP ${result.status}）` : "图片上传失败";
+    }
+  };
+
+  const insertImages = async (files: File[], from: number, to: number, caret: number) => {
+    const anchor: Anchor = { from, to, caret };
+    pendingAnchors.push(anchor);
+    setState("saving", files.length > 1 ? `图片上传中（${files.length} 张）` : "图片上传中…");
+    const results = await Promise.all(files.map((file) => uploadImage(fetch, noteId, file)));
+    const index = pendingAnchors.indexOf(anchor);
+    if (index >= 0) pendingAnchors.splice(index, 1);
+    const failure = results.find((result): result is Extract<UploadResult, { ok: false }> => !result.ok);
+    if (failure) {
+      if (failure.reason === "auth") {
+        writeDraft();
+        location.href = "/login?next=" + encodeURIComponent(location.pathname + location.search);
+        return;
+      }
+      setState("error", uploadFailureText(failure));
+      return;
+    }
+    const text = imageInsertText(results.map((result) => (result.ok ? result.markdown : "")));
+    // 用户已经把光标挪走时只放图、不抢光标；还停在锚点才跟到插入内容末尾。
+    const keepCaret = view.state.selection.main.head === anchor.caret;
+    view.dispatch({
+      changes: { from: anchor.from, to: anchor.to, insert: text },
+      scrollIntoView: true,
+      ...(keepCaret ? { selection: { anchor: anchor.from + text.length } } : {}),
+    });
+    view.focus();
+  };
+
+  // 剪贴板里只要还有可粘的文字，就按文字走（网页里复制的图文段落）。
+  const handlePaste = (event: ClipboardEvent): boolean => {
+    const data = event.clipboardData;
+    if (!data) return false;
+    if ((data.getData("text/plain") ?? "").length > 0) return false;
+    const all = Array.from(data.files ?? []);
+    if (all.length === 0) return false;
+    event.preventDefault();
+    const files = pickImages(all);
+    if (files.length !== all.length) {
+      setState("error", "有图片超过 10 MB 或格式不支持，整批没有插入");
+      return true;
+    }
+    const range = view.state.selection.main;
+    void insertImages(files, range.from, range.to, range.head);
+    return true;
+  };
+
+  const handleDragOver = (event: DragEvent): boolean => {
+    // 只要是文件就拦下默认行为：否则浏览器会把拖进来的文件当链接打开。
+    if (!event.dataTransfer?.files?.length) return false;
+    event.preventDefault();
+    event.dataTransfer.dropEffect = "copy";
+    return true;
+  };
+
+  const handleDrop = (event: DragEvent): boolean => {
+    const all = Array.from(event.dataTransfer?.files ?? []);
+    if (all.length === 0) return false;
+    event.preventDefault();
+    const files = pickImages(all);
+    if (files.length !== all.length) {
+      setState("error", "有图片超过 10 MB 或格式不支持，整批没有插入");
+      return true;
+    }
+    const pos = view.posAtCoords({ x: event.clientX, y: event.clientY }) ?? view.state.selection.main.head;
+    void insertImages(files, pos, pos, pos);
+    return true;
   };
 
   const setBadge = (status: string) => {
