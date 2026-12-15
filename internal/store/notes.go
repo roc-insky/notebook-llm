@@ -111,30 +111,54 @@ func (db *DB) NoteByID(ctx context.Context, id string) (Note, error) {
 	return n, nil
 }
 
-// ListNotes returns the live notes owned by userID, newest first. Ordering is
-// "updated_at DESC, id DESC": timestamps are second precision, so the id is
-// what makes the order deterministic for notes saved in the same second.
+// notesWhere builds the WHERE clause shared by the list and count queries: the
+// live notes owned by userID, optionally narrowed by the trimmed-down
+// full-text search. Keeping it in one place is why a page and its total cannot
+// disagree about which rows they describe.
 //
-// A non-empty q filters with a trimmed-down full-text search: a case
-// insensitive LIKE over title and body_text. LIKE (not FTS5) is deliberate,
-// because FTS5 does not tokenize CJK text; SQLite's LIKE treats % and _ as
-// wildcards, so q's own % and _ are escaped and matched literally.
+// A non-empty q filters with a case insensitive LIKE over title and body_text.
+// LIKE (not FTS5) is deliberate, because FTS5 does not tokenize CJK text;
+// SQLite's LIKE treats % and _ as wildcards, so q's own % and _ are escaped
+// and matched literally.
+func notesWhere(userID, q string) (where string, args []any) {
+	where = "user_id = ? AND deleted_at IS NULL"
+	args = []any{userID}
+	if q != "" {
+		pattern := "%" + escapeLike(q) + "%"
+		where += " AND (title LIKE ? ESCAPE '\\' OR body_text LIKE ? ESCAPE '\\')"
+		args = append(args, pattern, pattern)
+	}
+	return where, args
+}
+
+// CountNotes returns how many live notes userID owns. It takes the same q as
+// ListNotesPage and builds the same WHERE, so a page and its total always agree.
+func (db *DB) CountNotes(ctx context.Context, userID, q string) (int, error) {
+	where, args := notesWhere(userID, q)
+	var count int
+	if err := db.QueryRowContext(ctx,
+		"SELECT count(*) FROM notes WHERE "+where, args...).Scan(&count); err != nil {
+		return 0, fmt.Errorf("store: count notes for %q: %w", userID, err)
+	}
+	return count, nil
+}
+
+// ListNotesPage returns one page of the live notes owned by userID, newest
+// first. Ordering is "updated_at DESC, id DESC": timestamps are second
+// precision, so the id is what makes the order deterministic for notes saved in
+// the same second. A limit of zero or less means 50, the same default
+// ListNotes has always used.
 //
 // BodyText is left empty in the results.
-func (db *DB) ListNotes(ctx context.Context, userID, q string, limit int) ([]Note, error) {
+func (db *DB) ListNotesPage(ctx context.Context, userID, q string, limit, offset int) ([]Note, error) {
 	if limit <= 0 {
 		limit = 50
 	}
 
-	query := "SELECT " + noteSummaryColumns + " FROM notes WHERE user_id = ? AND deleted_at IS NULL"
-	args := []any{userID}
-	if q != "" {
-		pattern := "%" + escapeLike(q) + "%"
-		query += " AND (title LIKE ? ESCAPE '\\' OR body_text LIKE ? ESCAPE '\\')"
-		args = append(args, pattern, pattern)
-	}
-	query += " ORDER BY updated_at DESC, id DESC LIMIT ?"
-	args = append(args, limit)
+	where, args := notesWhere(userID, q)
+	query := "SELECT " + noteSummaryColumns + " FROM notes WHERE " + where +
+		" ORDER BY updated_at DESC, id DESC LIMIT ? OFFSET ?"
+	args = append(args, limit, offset)
 
 	rows, err := db.QueryContext(ctx, query, args...)
 	if err != nil {
@@ -154,6 +178,14 @@ func (db *DB) ListNotes(ctx context.Context, userID, q string, limit int) ([]Not
 		return nil, fmt.Errorf("store: list notes for %q: %w", userID, err)
 	}
 	return notes, nil
+}
+
+// ListNotes returns the first page of the live notes owned by userID, newest
+// first. It keeps its original "newest N" contract for API callers and
+// delegates the query so the WHERE clause and ordering cannot drift from the
+// paginated list.
+func (db *DB) ListNotes(ctx context.Context, userID, q string, limit int) ([]Note, error) {
+	return db.ListNotesPage(ctx, userID, q, limit, 0)
 }
 
 // ListDeletedNotes returns every soft-deleted note owned by userID, newest

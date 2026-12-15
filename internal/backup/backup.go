@@ -105,7 +105,7 @@ func Create(ctx context.Context, cfg config.Config) (Snapshot, error) {
 	if err != nil {
 		return Snapshot{}, fmt.Errorf("backup: open database: %w", err)
 	}
-	live, trashed, err := db.CountNotes(ctx)
+	live, trashed, err := db.CountNoteRows(ctx)
 	if err != nil {
 		_ = db.Close()
 		return Snapshot{}, fmt.Errorf("backup: count notes: %w", err)
