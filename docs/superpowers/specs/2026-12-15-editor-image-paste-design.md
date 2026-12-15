@@ -54,9 +54,10 @@
 
 ### 插入位置
 
-- 粘贴：锚点取 `state.selection.main` 的 `from`/`to`（选区非空时替换它）。
-- 拖入：锚点取落点坐标，`from === to`。
-- 每个待插入项记 `{from, to, caret}` 三个位置；`updateListener` 里对 `update.changes` 逐次 `mapPos`（`from`/`caret` 用 assoc=-1，`to` 用 assoc=1），所以上传期间继续打字、甚至改到锚点附近，图也落在原处而不是跑到新光标。
+- 粘贴：插入点取 `state.selection.main.from`（有选区时插在选区起点，**不**整体替换选区——替换会把上传期间新打的字一起吃掉）。
+- 拖入：插入点取落点坐标。
+- 每个待插入项只记一个位置 `{pos}`；`updateListener` 里对 `update.changes` 用 `mapPos(pos, -1)` 映射，所以上传期间继续打字、甚至正好打在插入点处，图也落在原处，且不会覆盖新打的字。
+- 插入是一次 `changes: {from: pos, insert: text}` 的单点插入，不涉及范围替换。
 - 一次事件里的多张图：并行上传，全部成功后按原顺序拼成多行（`\n` 连接）**一次事务**插入；任何一张失败则整批不插，只报错。
 - 插入后仅在用户光标仍停在锚点时把光标移到插入内容末尾并 `scrollIntoView`；用户已经移到别处就不抢光标。拖入时焦点给编辑器。
 

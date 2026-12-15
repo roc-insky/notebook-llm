@@ -17,7 +17,7 @@
 - 零新依赖：测试只用 Node 自带的 `node --test`；不装 vitest/jsdom/测试库。测试与模块里的相对 import 必须写扩展名（`"./image-paste.ts"`），且只用可擦除语法（不用 enum / namespace / 参数属性）。
 - 只动前端：`web/src/image-paste.ts`（新增）、`web/src/image-paste.test.ts`（新增）、`web/src/editor.ts`、`web/package.json`；不动 Go、模板、CSS、预览帧。
 - 上限 `10 * 1024 * 1024` 字节；MIME 白名单恰好四类：`image/png`、`image/jpeg`、`image/webp`、`image/gif`。
-- 插入文本与接口返回的 `markdown` 逐字一致（`![](assets/<name>)`，不加 alt）；多张按原顺序、`\n` 连接、一次事务。
+- 插入文本与接口返回的 `markdown` 逐字一致（`![](assets/<name>)`，不加 alt）；多张按原顺序、`\n` 连接、一次事务。插入一律是单点 `{from: pos, insert}`，不替换选区。
 - 所有上传请求：`method: "POST"`、`credentials: "same-origin"`、头 `X-Requested-With: fetch`、不手动设 `Content-Type`。
 - 状态行复用 `#save-state`（`role="status"`）；文案与全站语气一致，中文。
 - `web/dist` 是提交产物：改 `web/src` 后必须 `cd web && node build.mjs` 重建，并把产物一起提交。
@@ -45,7 +45,7 @@
 - Produces:
   - `export const MAX_IMAGE_BYTES: number` = `10 * 1024 * 1024`
   - `export const IMAGE_TYPES: ReadonlySet<string>`
-  - `export type Anchor = { from: number; to: number; caret: number }`
+  - `export type Anchor = { pos: number }`（只有一个插入点；有选区时插在选区起点，不做范围替换）
   - `export type UploadResult = { ok: true; markdown: string } | { ok: false; reason: "auth" | "too_large" | "unsupported" | "conflict" | "server" | "network"; status?: number }`
   - `export type FetchLike = (url: string, init: RequestInit) => Promise<{ status: number; ok: boolean; json(): Promise<unknown> }>`
   - `export function pickImages<T extends { type: string; size: number }>(files: Iterable<T>): T[]`
@@ -89,24 +89,12 @@ test("imageInsertText 一行一张、按顺序、空列表给空串", () => {
   assert.equal(imageInsertText([]), "");
 });
 
-test("mapAnchor：前面的插入整体右移，锚点末尾的插入不吃进来", () => {
+test("mapAnchor：前面的插入整体右移，插入点处的字不吃进来", () => {
   const len = "hello world".length;
-  assert.deepEqual(mapAnchor({ from: 5, to: 7, caret: 6 }, ChangeSet.of({ from: 0, insert: "XY" }, len)), {
-    from: 7,
-    to: 9,
-    caret: 8,
-  });
-  // 插入点正好在选区末尾：to 跟到插入之后（assoc 1），caret 停在插入之前（assoc -1）。
-  assert.deepEqual(mapAnchor({ from: 5, to: 7, caret: 7 }, ChangeSet.of({ from: 7, insert: "AB" }, len)), {
-    from: 5,
-    to: 9,
-    caret: 7,
-  });
-  assert.deepEqual(mapAnchor({ from: 5, to: 7, caret: 6 }, ChangeSet.of({ from: 0, to: 3 }, len)), {
-    from: 2,
-    to: 4,
-    caret: 3,
-  });
+  assert.deepEqual(mapAnchor({ pos: 5 }, ChangeSet.of({ from: 0, insert: "XY" }, len)), { pos: 7 });
+  // 用户正好在插入点处继续打字：插入点停在打进去的文字之前（assoc -1），不会把字吃掉。
+  assert.deepEqual(mapAnchor({ pos: 5 }, ChangeSet.of({ from: 5, insert: "abc" }, len)), { pos: 5 });
+  assert.deepEqual(mapAnchor({ pos: 5 }, ChangeSet.of({ from: 0, to: 3 }, len)), { pos: 2 });
 });
 
 test("uploadImage：成功时返回接口的 markdown，请求形状与设计一致", async () => {
@@ -160,7 +148,7 @@ Expected: FAIL，`ERR_MODULE_NOT_FOUND`（找不到 `./image-paste.ts`）。
 - `IMAGE_TYPES` 为 `new Set(["image/png", "image/jpeg", "image/webp", "image/gif"])`。
 - `pickImages` 用 `Array.from(files).filter(...)`：`IMAGE_TYPES.has(f.type) && f.size <= MAX_IMAGE_BYTES && f.size > 0`。
 - `imageInsertText`：`markdowns.join("\n")`。
-- `mapAnchor`：`from: changes.mapPos(anchor.from, -1)`、`to: changes.mapPos(anchor.to, 1)`、`caret: changes.mapPos(anchor.caret, -1)`，返回新对象（不要原地改，调用方自己写回）。
+- `mapAnchor`：`pos: changes.mapPos(anchor.pos, -1)`，返回新对象（不要原地改，调用方自己写回）。assoc 必须是 -1：用户在插入点处继续打字时，图要落在新字之前，不能把新字覆盖掉。
 - `uploadImage`：
   - `const form = new FormData(); form.append("file", file);`
   - `fetchImpl(\`/api/notes/${encodeURIComponent(noteId)}/assets\`, { method: "POST", credentials: "same-origin", headers: { "X-Requested-With": "fetch" }, body: form })`
@@ -254,8 +242,8 @@ const pendingAnchors: Anchor[] = [];
     }
   };
 
-  const insertImages = async (files: File[], from: number, to: number, caret: number) => {
-    const anchor: Anchor = { from, to, caret };
+  const insertImages = async (files: File[], pos: number) => {
+    const anchor: Anchor = { pos };
     pendingAnchors.push(anchor);
     setState("saving", files.length > 1 ? `图片上传中（${files.length} 张）` : "图片上传中…");
     const results = await Promise.all(files.map((file) => uploadImage(fetch, noteId, file)));
@@ -271,15 +259,17 @@ const pendingAnchors: Anchor[] = [];
       setState("error", uploadFailureText(failure));
       return;
     }
-    const text = imageInsertText(results.map((result) => (result.ok ? result.markdown : "")));
+    const text = imageInsertText(
+      results.filter((result): result is Extract<UploadResult, { ok: true }> => result.ok).map((result) => result.markdown),
+    );
     // 用户已经把光标挪走时只放图、不抢光标；还停在锚点才跟到插入内容末尾。
-    const keepCaret = view.state.selection.main.head === anchor.caret;
+    const keepCaret = view.state.selection.main.head === anchor.pos;
+    const hadFocus = view.hasFocus;
     view.dispatch({
-      changes: { from: anchor.from, to: anchor.to, insert: text },
-      scrollIntoView: true,
-      ...(keepCaret ? { selection: { anchor: anchor.from + text.length } } : {}),
+      changes: { from: anchor.pos, insert: text },
+      ...(keepCaret ? { selection: { anchor: anchor.pos + text.length }, scrollIntoView: true } : {}),
     });
-    view.focus();
+    if (hadFocus) view.focus();
   };
 
   // 剪贴板里只要还有可粘的文字，就按文字走（网页里复制的图文段落）。
@@ -288,37 +278,38 @@ const pendingAnchors: Anchor[] = [];
     if (!data) return false;
     if ((data.getData("text/plain") ?? "").length > 0) return false;
     const all = Array.from(data.files ?? []);
-    if (all.length === 0) return false;
-    event.preventDefault();
     const files = pickImages(all);
+    // 一张允许的图都没有就交回编辑器：粘 PDF、粘普通文件不该被我们吞掉。
+    if (files.length === 0) return false;
+    event.preventDefault();
     if (files.length !== all.length) {
       setState("error", "有图片超过 10 MB 或格式不支持，整批没有插入");
       return true;
     }
-    const range = view.state.selection.main;
-    void insertImages(files, range.from, range.to, range.head);
+    void insertImages(files, view.state.selection.main.from);
     return true;
   };
 
   const handleDragOver = (event: DragEvent): boolean => {
-    // 只要是文件就拦下默认行为：否则浏览器会把拖进来的文件当链接打开。
-    if (!event.dataTransfer?.files?.length) return false;
+    // 只有允许的图片才拦下默认行为：否则浏览器会把它当导航打开；别的文件/文字照旧。
+    const all = Array.from(event.dataTransfer?.files ?? []);
+    if (pickImages(all).length === 0) return false;
     event.preventDefault();
-    event.dataTransfer.dropEffect = "copy";
+    if (event.dataTransfer) event.dataTransfer.dropEffect = "copy";
     return true;
   };
 
   const handleDrop = (event: DragEvent): boolean => {
     const all = Array.from(event.dataTransfer?.files ?? []);
-    if (all.length === 0) return false;
-    event.preventDefault();
     const files = pickImages(all);
+    if (files.length === 0) return false;
+    event.preventDefault();
     if (files.length !== all.length) {
       setState("error", "有图片超过 10 MB 或格式不支持，整批没有插入");
       return true;
     }
     const pos = view.posAtCoords({ x: event.clientX, y: event.clientY }) ?? view.state.selection.main.head;
-    void insertImages(files, pos, pos, pos);
+    void insertImages(files, pos);
     return true;
   };
 ```
