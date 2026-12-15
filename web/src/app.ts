@@ -175,6 +175,12 @@ function sharePopFor(li: HTMLElement, id: string): HTMLElement {
     if (!fresh) {
       delete pop.dataset.shareUrl;
       delete pop.dataset.shareExpires;
+      // 死链别留在 DOM 里：文本和可点的 href 都要撤掉。
+      pop.querySelector(".share-url")?.removeAttribute("href");
+      const text = pop.querySelector<HTMLElement>(".share-url-text");
+      if (text) text.textContent = "";
+      const exp = pop.querySelector<HTMLElement>(".share-exp");
+      if (exp) exp.textContent = "";
       note.textContent = "链接已过期，重新打开这条分享可生成新链接。";
       copy.disabled = true;
       placeSharePop(pop);
@@ -183,10 +189,12 @@ function sharePopFor(li: HTMLElement, id: string): HTMLElement {
     const how = await copyShareUrl(pop, fresh.url);
     if (how === "manual") {
       note.textContent = "已选中，按 Ctrl/Cmd+C 复制";
+      placeSharePop(pop);
       return;
     }
     note.textContent = "链接已复制";
     copy.textContent = "已复制";
+    placeSharePop(pop);
     window.setTimeout(() => {
       copy.textContent = "复制";
     }, SHARE_FEEDBACK_MS);
@@ -231,6 +239,8 @@ async function copyShareUrl(pop: HTMLElement, url: string): Promise<"clipboard" 
     // 非安全上下文或权限被拒：落到下面的 execCommand。
   }
 
+  // 临时 textarea 会抢走焦点，复制成功后要还回去，否则键盘用户丢了位置。
+  const previous = document.activeElement as HTMLElement | null;
   const area = document.createElement("textarea");
   area.value = url;
   area.setAttribute("readonly", "");
@@ -247,7 +257,10 @@ async function copyShareUrl(pop: HTMLElement, url: string): Promise<"clipboard" 
     copied = false;
   }
   area.remove();
-  if (copied) return "exec";
+  if (copied) {
+    if (previous && previous.isConnected) previous.focus({ preventScroll: true });
+    return "exec";
+  }
 
   // 两条自动路径都不行时，把链接本身选中，让用户自己按快捷键。
   const text = pop.querySelector<HTMLElement>(".share-url-text");
@@ -261,14 +274,15 @@ async function copyShareUrl(pop: HTMLElement, url: string): Promise<"clipboard" 
   return "manual";
 }
 
-function closeSharePop(): void {
+function closeSharePop(restoreFocus = true): void {
   if (!openShare) return;
   const { pop, toggle } = openShare;
   openShare = null;
   pop.hidden = true;
   toggle.setAttribute("aria-expanded", "false");
   // 别让「还焦点」把已经滚走的列表拽回去：关面板常常发生在别处点击时。
-  toggle.focus({ preventScroll: true });
+  // 换到另一行时也不还：焦点马上要进新面板，还回旧行等于把用户拽回去。
+  if (restoreFocus) toggle.focus({ preventScroll: true });
 }
 
 async function toggleSharePop(toggle: HTMLButtonElement, id: string): Promise<void> {
@@ -291,7 +305,7 @@ async function toggleSharePop(toggle: HTMLButtonElement, id: string): Promise<vo
   const copy = pop.querySelector<HTMLButtonElement>(".share-copy");
   if (!anchor || !urlText || !exp || !note || !copy) return;
 
-  closeSharePop();
+  closeSharePop(false);
   pop.hidden = false;
   toggle.setAttribute("aria-expanded", "true");
   openShare = { pop, toggle };
@@ -301,6 +315,7 @@ async function toggleSharePop(toggle: HTMLButtonElement, id: string): Promise<vo
     // 过期缓存先丢掉：「生成中…」期间点「复制」不能把旧链接发出去。
     delete pop.dataset.shareUrl;
     delete pop.dataset.shareExpires;
+    anchor.removeAttribute("href");
     exp.textContent = "生成中…";
     urlText.textContent = "";
     note.textContent = "";
