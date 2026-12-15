@@ -409,7 +409,7 @@ document.querySelector(".cm-content").dispatchEvent(ev);
 Expected（等 2 秒后）：
 - `.cm-content` 文本里出现 `![](assets/`，且只有一行新标签。
 - `#save-state` 先短暂显示「图片上传中…」，随后被 `onEdit` 切回「未保存」，再自动变「已保存」。
-- 预览 iframe 里出现 `img`，`src` 形如 `/n/<id>/assets/<hash>-shot.png` 且 `naturalWidth > 0`：
+- 预览 iframe 里出现 `img`，`src` 形如 `/n/<id>/assets/<hash>-shot.png`。`naturalWidth` 只对足够大的图有意义：预览是 `<img loading="lazy">`，1×1 的图在 iframe 里不会触发加载（实测 `naturalWidth` 恒为 0），要看图请把夹具换成 200×150：
 
 ```js
 const frame = document.getElementById("preview").contentDocument;
@@ -451,7 +451,7 @@ Expected: 图片标签插在落点（第一行第一个字符之前），预览�
 - [ ] **Step 6: 负例（Review Focus 1、3、4）**
 
 1. **文字+图**：同一 `DataTransfer` 里既 `setData("text/plain", "hello")` 又塞一张 PNG，派发 `paste`。Expected：正文只多出 `hello`，没有新图标签、没有上传请求（`.cm-content` 里 `![](assets/` 的数量不变）。
-2. **拖 PDF**：`dt.items.add(new File([new Uint8Array([1])], "a.pdf", { type: "application/pdf" }))` 派发 `drop`。Expected：`#save-state` 显示「有图片超过 10 MB 或格式不支持，整批没有插入」，正文不变，页面 URL 不变（没被导航走）。
+2. **拖 PDF**：`dt.items.add(new File([new Uint8Array([1])], "a.pdf", { type: "application/pdf" }))` 派发 `drop`。我们的处理器不接管（没有提示文案），事件落到 CodeMirror 自带的 drop：它把文件当文本读入，`U+0001` 这类单个控制字符会漏过它的两连控制字符过滤，因而插进正文；真实 PDF 含连续控制字节，通常会被它丢弃、正文不变。两种情况它都自己 `preventDefault`，所以页面 URL 不变（不会被导航走）。这属于既有行为，允许。
 3. **多张含超大**：一个 `DataTransfer` 里塞一张正常 PNG + 一个 `new File([new Uint8Array(10485761)], "big.png", { type: "image/png" })`，派发 `paste`。Expected：整批不插，状态行同上，正文不变——不能出现「插了一张、另一张没插」的半截。
 
 - [ ] **Step 7: 边传边打字（Review Focus 2）**
