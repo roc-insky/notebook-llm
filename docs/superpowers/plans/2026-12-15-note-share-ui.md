@@ -239,6 +239,8 @@ go build -o /tmp/nbshare-ui/notebook ./cmd/notebook
 5. 点另一行的「分享」→ 前一个面板关闭；Esc 关闭；点空白处关闭；`aria-expanded` 同步为 `false`。
 6. 把窗口缩到很矮（或滚到最后一行）点「分享」→ 面板翻到行上方，不超出视口。
 7. 点浏览器控制台无 CSP 报错、无 404。
+8. 打开无痕窗口登录，进列表页后手动清掉该站 cookie 再点「分享」→ 跳到 `/login?next=…`，不是错误提示。
+9. 停掉服务，改用 `-addr 0.0.0.0:18087` 起，通过 `http://<本机局域网 IP>:18087` 打开（非安全上下文，`navigator.clipboard` 不存在）→ 点「复制」仍成功，「已复制」正常出现。
 
 验证完 `pkill -f "notebook serve -data /tmp/nbshare-ui/data"` 并 `rm -rf /tmp/nbshare-ui`。
 
