@@ -177,6 +177,7 @@ function sharePopFor(li: HTMLElement, id: string): HTMLElement {
       delete pop.dataset.shareExpires;
       note.textContent = "链接已过期，重新打开这条分享可生成新链接。";
       copy.disabled = true;
+      placeSharePop(pop);
       return;
     }
     const how = await copyShareUrl(pop, fresh.url);
@@ -276,18 +277,19 @@ async function toggleSharePop(toggle: HTMLButtonElement, id: string): Promise<vo
 
   const pop = sharePopFor(li, id);
 
-  // 先确认面板里的节点都在，再动任何可见状态：缺节点时不能留下一个开着却没法用的面板。
+  // 已经开着的面板先能关：缺节点时也不能把它卡在打开状态。
+  if (openShare?.pop === pop) {
+    closeSharePop();
+    return;
+  }
+
+  // 再确认面板里的节点都在，才动可见状态：缺节点时不能留下一个开着却没法用的面板。
   const anchor = pop.querySelector<HTMLAnchorElement>(".share-url");
   const urlText = pop.querySelector<HTMLElement>(".share-url-text");
   const exp = pop.querySelector<HTMLElement>(".share-exp");
   const note = pop.querySelector<HTMLElement>(".share-note");
   const copy = pop.querySelector<HTMLButtonElement>(".share-copy");
   if (!anchor || !urlText || !exp || !note || !copy) return;
-
-  if (openShare?.pop === pop) {
-    closeSharePop();
-    return;
-  }
 
   closeSharePop();
   pop.hidden = false;
@@ -328,7 +330,10 @@ async function toggleSharePop(toggle: HTMLButtonElement, id: string): Promise<vo
     } else if (status !== 401) {
       note.textContent = `生成链接失败：服务返回 ${status}。稍后重试。`;
     }
-    // 刚刚禁用过的按钮失焦后会掉到 body 上，把焦点还回去。
+    // 提示语可能让面板变高，重新量一次，别让它被视口裁掉。
+    placeSharePop(pop);
+    // 刚禁用过的按钮失焦后会掉到 body 上：先恢复可用，再把焦点还回去。
+    toggle.disabled = false;
     toggle.focus({ preventScroll: true });
   } finally {
     toggle.disabled = false;
