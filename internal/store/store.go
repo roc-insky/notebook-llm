@@ -31,7 +31,7 @@ var (
 
 // schemaVersion is the PRAGMA user_version this binary expects. Bump it and
 // append a migration step when the schema changes.
-const schemaVersion = 2
+const schemaVersion = 3
 
 // timeLayout is the on-disk timestamp format: RFC3339 in UTC, second
 // precision. Fixed-width text timestamps sort lexicographically exactly like
@@ -115,6 +115,23 @@ var migrations = [][]string{
 			revoked_at   TEXT
 		)`,
 		`CREATE INDEX IF NOT EXISTS idx_api_tokens_user ON api_tokens(user_id)`,
+	},
+	// v3 — short-lived share links. user_id cascades so deleting an account
+	// takes its capability URLs with it; note_id has no foreign key because the
+	// notes table is a rebuilt index, so the note's own deleted_at is the
+	// authority (the resolver re-checks it on every request).
+	{
+		`CREATE TABLE IF NOT EXISTS share_links (
+			id         TEXT PRIMARY KEY,
+			user_id    TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+			note_id    TEXT NOT NULL,
+			token_hash TEXT NOT NULL UNIQUE,
+			created_at TEXT NOT NULL,
+			expires_at TEXT NOT NULL,
+			revoked_at TEXT
+		)`,
+		`CREATE INDEX IF NOT EXISTS idx_share_links_note ON share_links(user_id, note_id)`,
+		`CREATE INDEX IF NOT EXISTS idx_share_links_expires ON share_links(expires_at)`,
 	},
 }
 

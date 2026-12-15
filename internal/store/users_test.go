@@ -179,11 +179,11 @@ func TestMigrateIsIdempotentAndVersioned(t *testing.T) {
 	if err := db.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
 		t.Fatal(err)
 	}
-	if version != 2 {
-		t.Fatalf("user_version = %d, want 2", version)
+	if version != 3 {
+		t.Fatalf("user_version = %d, want 3", version)
 	}
 
-	for _, table := range []string{"users", "sessions", "notes", "audit_log", "api_tokens"} {
+	for _, table := range []string{"users", "sessions", "notes", "audit_log", "api_tokens", "share_links"} {
 		var name string
 		err := db.QueryRow("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?", table).Scan(&name)
 		if err != nil {
@@ -347,8 +347,8 @@ func TestMigratePersistsAcrossReopen(t *testing.T) {
 	if err := second.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
 		t.Fatal(err)
 	}
-	if version != 2 {
-		t.Fatalf("user_version after reopen = %d, want 2", version)
+	if version != 3 {
+		t.Fatalf("user_version after reopen = %d, want 3", version)
 	}
 	if _, err := second.UserByName(ctx, "alice"); err != nil {
 		t.Fatalf("row did not survive reopen: %v", err)
