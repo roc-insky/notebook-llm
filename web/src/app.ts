@@ -137,7 +137,7 @@ async function mintShareLink(id: string): Promise<ShareLink> {
   const body = (await res.json().catch(() => null)) as { url?: unknown; expiresAt?: unknown } | null;
   const url = body && typeof body.url === "string" ? body.url : "";
   const expiresAt = body && typeof body.expiresAt === "string" ? Date.parse(body.expiresAt) : NaN;
-  if (url === "" || Number.isNaN(expiresAt)) throw { status: res.status };
+  if (url === "" || Number.isNaN(expiresAt)) throw { status: -1 };
   return { url, expiresAt };
 }
 
@@ -171,9 +171,15 @@ function sharePopFor(li: HTMLElement, id: string): HTMLElement {
   if (!copy || !note) return pop;
 
   copy.addEventListener("click", async () => {
-    const url = pop.dataset.shareUrl ?? "";
-    if (url === "") return;
-    const how = await copyShareUrl(pop, url);
+    const fresh = cachedShareLink(pop);
+    if (!fresh) {
+      delete pop.dataset.shareUrl;
+      delete pop.dataset.shareExpires;
+      note.textContent = "链接已过期，重新打开这条分享可生成新链接。";
+      copy.disabled = true;
+      return;
+    }
+    const how = await copyShareUrl(pop, fresh.url);
     if (how === "manual") {
       note.textContent = "已选中，按 Ctrl/Cmd+C 复制";
       return;
@@ -204,6 +210,14 @@ function formatShareUntil(ms: number): string {
     hour12: false,
   });
   return "有效至 " + time;
+}
+
+// 面板宽度固定，高度随链接换行而变：先摆回默认的向下位置再量，
+// 否则量到的是上一次的翻转状态。
+function placeSharePop(pop: HTMLElement): void {
+  delete pop.dataset.flip;
+  const rect = pop.getBoundingClientRect();
+  if (rect.bottom > window.innerHeight - 8) pop.dataset.flip = "up";
 }
 
 async function copyShareUrl(pop: HTMLElement, url: string): Promise<"clipboard" | "exec" | "manual"> {
@@ -261,6 +275,15 @@ async function toggleSharePop(toggle: HTMLButtonElement, id: string): Promise<vo
   if (!li || id === "") return;
 
   const pop = sharePopFor(li, id);
+
+  // 先确认面板里的节点都在，再动任何可见状态：缺节点时不能留下一个开着却没法用的面板。
+  const anchor = pop.querySelector<HTMLAnchorElement>(".share-url");
+  const urlText = pop.querySelector<HTMLElement>(".share-url-text");
+  const exp = pop.querySelector<HTMLElement>(".share-exp");
+  const note = pop.querySelector<HTMLElement>(".share-note");
+  const copy = pop.querySelector<HTMLButtonElement>(".share-copy");
+  if (!anchor || !urlText || !exp || !note || !copy) return;
+
   if (openShare?.pop === pop) {
     closeSharePop();
     return;
@@ -270,18 +293,7 @@ async function toggleSharePop(toggle: HTMLButtonElement, id: string): Promise<vo
   pop.hidden = false;
   toggle.setAttribute("aria-expanded", "true");
   openShare = { pop, toggle };
-
-  // 先回到默认的向下位置再量，否则量到的是上一次的翻转状态。
-  delete pop.dataset.flip;
-  const rect = pop.getBoundingClientRect();
-  if (rect.bottom > window.innerHeight - 8) pop.dataset.flip = "up";
-
-  const anchor = pop.querySelector<HTMLAnchorElement>(".share-url");
-  const urlText = pop.querySelector<HTMLElement>(".share-url-text");
-  const exp = pop.querySelector<HTMLElement>(".share-exp");
-  const note = pop.querySelector<HTMLElement>(".share-note");
-  const copy = pop.querySelector<HTMLButtonElement>(".share-copy");
-  if (!anchor || !urlText || !exp || !note) return;
+  placeSharePop(pop);
 
   if (!cachedShareLink(pop)) {
     // 过期缓存先丢掉：「生成中…」期间点「复制」不能把旧链接发出去。
@@ -290,6 +302,7 @@ async function toggleSharePop(toggle: HTMLButtonElement, id: string): Promise<vo
     exp.textContent = "生成中…";
     urlText.textContent = "";
     note.textContent = "";
+    copy.disabled = true;
     toggle.disabled = true;
   }
 
@@ -299,7 +312,10 @@ async function toggleSharePop(toggle: HTMLButtonElement, id: string): Promise<vo
     urlText.textContent = link.url;
     exp.textContent = formatShareUntil(link.expiresAt);
     note.textContent = "";
-    copy?.focus();
+    copy.disabled = false;
+    // 链接可能换行把面板撑高，填完再量一次高度。
+    placeSharePop(pop);
+    copy.focus();
   } catch (err) {
     exp.textContent = "";
     const status = (err as { status?: number } | null)?.status ?? -1;
@@ -307,9 +323,13 @@ async function toggleSharePop(toggle: HTMLButtonElement, id: string): Promise<vo
       note.textContent = "这篇笔记不在了（可能已被删除）。刷新列表。";
     } else if (status === 0) {
       note.textContent = "生成链接失败：连不上服务。检查网络后重试。";
+    } else if (status === -1) {
+      note.textContent = "生成链接失败：服务返回的内容无法识别。刷新页面后重试。";
     } else if (status !== 401) {
       note.textContent = `生成链接失败：服务返回 ${status}。稍后重试。`;
     }
+    // 刚刚禁用过的按钮失焦后会掉到 body 上，把焦点还回去。
+    toggle.focus({ preventScroll: true });
   } finally {
     toggle.disabled = false;
   }
