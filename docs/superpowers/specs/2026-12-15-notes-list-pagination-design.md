@@ -34,7 +34,7 @@
 
 ## 已定的实现决定
 
-- 常量 `notesPageSize = 30`（`internal/httpapi/notes.go` 旁）。
+- 常量 `notesPageSize = 30`（放在 `internal/httpapi/ui.go` 列表 handler 旁，与 `internal/httpapi/notes.go` 里的 JSON API 默认值 `notesDefaultLimit` 分开）。
 - store 新增 `ListNotesPage(ctx, userID, q, limit, offset)` 与 `CountNotes(ctx, userID, q)`；WHERE 条件抽成共享构造，避免列表与计数漂移。保留 `ListNotes` 供 API 使用（内部改为调用新方法，offset 0）。
 - handler 解析 `page`（非数字/≤0 视为 1），先 count 再夹取末页，超出时按末页渲染。
 - 模板新增分页条，链接保留 `q`；首/末页用不可点的 `span` 表示。

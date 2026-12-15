@@ -412,12 +412,33 @@ type listGroup struct {
 	Notes []listNote
 }
 
+// notesPageSize is the list page size: thirty rows, then prev/next. It lives
+// here rather than beside notesDefaultLimit because the JSON API keeps its own
+// limits; the two must be free to differ.
+const notesPageSize = 30
+
 type listPageData struct {
 	basePage
-	Query    string
-	EmptyAll bool
-	NoMatch  bool
-	Groups   []listGroup
+	Query      string
+	EmptyAll   bool
+	NoMatch    bool
+	Groups     []listGroup
+	Page       int
+	TotalPages int
+	TotalNotes int
+	PrevURL    string
+	NextURL    string
+	ShowPager  bool
+}
+
+// parsePage reads ?page=. A value that is not a positive integer is page one:
+// a hand-edited URL is answered, not redirected.
+func parsePage(raw string) int {
+	page, err := strconv.Atoi(raw)
+	if err != nil || page < 1 {
+		return 1
+	}
+	return page
 }
 
 func (s *Server) handleListPage(w http.ResponseWriter, r *http.Request) {
@@ -430,7 +451,23 @@ func (s *Server) handleListPage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	q := strings.TrimSpace(r.URL.Query().Get("q"))
-	notes, err := s.db.ListNotes(r.Context(), u.ID, q, notesDefaultLimit)
+	page := parsePage(r.URL.Query().Get("page"))
+
+	total, err := s.db.CountNotes(r.Context(), u.ID, q)
+	if err != nil {
+		log.Printf("httpapi: count notes: %v", err)
+		http.Error(w, "笔记列表加载失败，刷新重试。", http.StatusInternalServerError)
+		return
+	}
+	totalPages := (total + notesPageSize - 1) / notesPageSize
+	if totalPages < 1 {
+		totalPages = 1
+	}
+	if page > totalPages {
+		page = totalPages
+	}
+
+	notes, err := s.db.ListNotesPage(r.Context(), u.ID, q, notesPageSize, (page-1)*notesPageSize)
 	if err != nil {
 		log.Printf("httpapi: list notes: %v", err)
 		http.Error(w, "笔记列表加载失败，刷新重试。", http.StatusInternalServerError)
@@ -450,11 +487,28 @@ func (s *Server) handleListPage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// The search query rides along on both page links. url.Values does the
+	// escaping so a q with & or spaces cannot break out of the href.
+	qSuffix := ""
+	if q != "" {
+		qSuffix = "&" + url.Values{"q": {q}}.Encode()
+	}
+
 	data := listPageData{
-		basePage: newBasePage(u, "全部笔记 · 笔记", "notes", nonce),
-		Query:    q,
-		EmptyAll: q == "" && len(notes) == 0,
-		NoMatch:  q != "" && len(notes) == 0,
+		basePage:   newBasePage(u, "全部笔记 · 笔记", "notes", nonce),
+		Query:      q,
+		EmptyAll:   q == "" && len(notes) == 0,
+		NoMatch:    q != "" && len(notes) == 0,
+		Page:       page,
+		TotalPages: totalPages,
+		TotalNotes: total,
+		ShowPager:  total > 0,
+	}
+	if page > 1 {
+		data.PrevURL = "/?page=" + strconv.Itoa(page-1) + qSuffix
+	}
+	if page < totalPages {
+		data.NextURL = "/?page=" + strconv.Itoa(page+1) + qSuffix
 	}
 
 	var current *listGroup

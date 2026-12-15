@@ -181,9 +181,10 @@ func (db *DB) QueueAllRenders(ctx context.Context) (int64, error) {
 	return res.RowsAffected()
 }
 
-// CountNotes returns live and trashed row counts. The backup manifest records
-// them so an operator can compare a snapshot with the live index.
-func (db *DB) CountNotes(ctx context.Context) (live, trashed int, err error) {
+// CountNoteRows returns live and trashed row counts. The backup manifest
+// records them so an operator can compare a snapshot with the live index. It is
+// named apart from CountNotes, which counts one user's filtered live notes.
+func (db *DB) CountNoteRows(ctx context.Context) (live, trashed int, err error) {
 	rows, err := db.QueryContext(ctx, `SELECT deleted_at IS NOT NULL, COUNT(*) FROM notes GROUP BY 1`)
 	if err != nil {
 		return 0, 0, fmt.Errorf("count notes: %w", err)

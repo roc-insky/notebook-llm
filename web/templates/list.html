@@ -36,6 +36,14 @@
   </div>
   {{end}}
 
+  {{if .ShowPager}}
+  <nav class="pager" aria-label="分页">
+    <span class="pager-count">共 {{.TotalNotes}} 篇 · 第 {{.Page}} / {{.TotalPages}} 页</span>
+    {{if .PrevURL}}<a href="{{.PrevURL}}" rel="prev">上一页</a>{{else}}<span class="pager-off" aria-disabled="true">上一页</span>{{end}}
+    {{if .NextURL}}<a href="{{.NextURL}}" rel="next">下一页</a>{{else}}<span class="pager-off" aria-disabled="true">下一页</span>{{end}}
+  </nav>
+  {{end}}
+
   {{if .NoMatch}}<p class="empty">没有匹配「{{.Query}}」的笔记</p>{{end}}
 
   <p class="list-error" id="list-error" role="alert" hidden></p>

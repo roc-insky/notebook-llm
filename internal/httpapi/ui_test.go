@@ -2,6 +2,7 @@ package httpapi_test
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -250,6 +251,101 @@ func TestListAndEditorPages(t *testing.T) {
 	}
 	if strings.Contains(body, "<script>") {
 		t.Fatalf("editor page must not use inline scripts")
+	}
+}
+
+// TestListPagination pins the list pager: 30 rows a page, a count line, and
+// prev/next links that keep the search query. Bad page values fall back to the
+// first page without a redirect; a page past the end clamps to the last one.
+func TestListPagination(t *testing.T) {
+	e := newTestServer(t)
+	u := e.newUser("frank", "pw", "")
+
+	const totalNotes = 35
+	for i := 1; i <= totalNotes; i++ {
+		title := "分页" + fmt.Sprintf("%02d", i)
+		rec := serveAs(e, u, http.MethodPost, "/api/notes", "{\"title\":\""+title+"\"}")
+		if rec.Code != http.StatusCreated {
+			t.Fatalf("create note %d: status = %d, body %q", i, rec.Code, rec.Body.String())
+		}
+	}
+
+	get := func(target string) string {
+		t.Helper()
+		rec := serveAs(e, u, http.MethodGet, target)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s: status = %d, body %q", target, rec.Code, rec.Body.String())
+		}
+		return rec.Body.String()
+	}
+	rows := func(body string) int {
+		return strings.Count(body, "class=\"note-row\"")
+	}
+
+	// Page one: the full page, a live next link, no previous link at all.
+	body := get("/")
+	if got := rows(body); got != 30 {
+		t.Fatalf("GET /: %d rows, want 30", got)
+	}
+	if !strings.Contains(body, "共 35 篇 · 第 1 / 2 页") {
+		t.Fatalf("GET /: missing the count line: %s", body)
+	}
+	if !strings.Contains(body, "href=\"/?page=2\"") {
+		t.Fatalf("GET /: missing the next link: %s", body)
+	}
+	if strings.Contains(body, "page=0") {
+		t.Fatalf("GET /: page one links to page 0: %s", body)
+	}
+	if !strings.Contains(body, "aria-disabled=\"true\"") {
+		t.Fatalf("GET /: the disabled previous control must be announced: %s", body)
+	}
+
+	// Page two: the remainder, a live previous link, no next link.
+	body = get("/?page=2")
+	if got := rows(body); got != 5 {
+		t.Fatalf("GET /?page=2: %d rows, want 5", got)
+	}
+	if !strings.Contains(body, "第 2 / 2 页") {
+		t.Fatalf("GET /?page=2: missing the count line: %s", body)
+	}
+	if !strings.Contains(body, "href=\"/?page=1\"") {
+		t.Fatalf("GET /?page=2: missing the previous link: %s", body)
+	}
+	if strings.Contains(body, "page=3") {
+		t.Fatalf("GET /?page=2: links past the last page: %s", body)
+	}
+
+	// Out of range clamps to the last page rather than 404 or an empty page.
+	if got := rows(get("/?page=99")); got != 5 {
+		t.Fatalf("GET /?page=99: %d rows, want 5", got)
+	}
+	// Junk and zero fall back to the first page, with no redirect.
+	if got := rows(get("/?page=abc")); got != 30 {
+		t.Fatalf("GET /?page=abc: %d rows, want 30", got)
+	}
+	if got := rows(get("/?page=0")); got != 30 {
+		t.Fatalf("GET /?page=0: %d rows, want 30", got)
+	}
+
+	// A search keeps its query on both links.
+	body = get("/?q=" + url.QueryEscape("分页") + "&page=2")
+	if got := rows(body); got != 5 {
+		t.Fatalf("GET /?q=...&page=2: %d rows, want 5", got)
+	}
+	if !strings.Contains(body, "共 35 篇") {
+		t.Fatalf("search pager lost the filtered total: %s", body)
+	}
+	if !strings.Contains(body, "q=%E5%88%86%E9%A1%B5") || !strings.Contains(body, "page=1") {
+		t.Fatalf("search pager lost q or the page link: %s", body)
+	}
+
+	// No matches means no pager at all.
+	body = get("/?q=zzz")
+	if strings.Contains(body, "class=\"pager\"") {
+		t.Fatalf("GET /?q=zzz: empty result still shows a pager: %s", body)
+	}
+	if !strings.Contains(body, "没有匹配") {
+		t.Fatalf("GET /?q=zzz: missing the no-match copy")
 	}
 }
 
