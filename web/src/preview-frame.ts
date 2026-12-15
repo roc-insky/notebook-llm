@@ -78,11 +78,17 @@ if (article) {
     }
   };
 
+  // 正文里的相对图片地址有两种写法：上传接口返回、/n/{id}/ 成品页使用的
+  // "assets/x.png"，以及旧笔记或手写的不带前缀的 "x.png"。assetsBase 已经指向
+  // /n/{id}/assets/，若对 "assets/x.png" 再补一次前缀就会变成
+  // /n/{id}/assets/assets/x.png（404）。所以带前缀的按 note 根目录解析。
+  const noteBase = assetsBase.replace(/assets\/$/, "");
   const rewriteAssets = () => {
     for (const img of Array.from(article.querySelectorAll("img"))) {
       const src = img.getAttribute("src") ?? "";
       if (src === "" || /^(?:[a-z][a-z0-9+.-]*:|\/)/i.test(src)) continue;
-      img.src = assetsBase + src.replace(/^\.\//, "");
+      const clean = src.replace(/^\.\//, "");
+      img.src = clean.startsWith("assets/") ? noteBase + clean : assetsBase + clean;
     }
   };
 
