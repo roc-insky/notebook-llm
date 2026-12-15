@@ -213,6 +213,7 @@ a:hover { text-decoration: underline; text-underline-offset: 2px; }
 .note-list { list-style: none; margin: 0; padding: 0; }
 
 .note-row {
+  position: relative;
   display: flex;
   align-items: baseline;
   gap: 16px;
@@ -261,6 +262,39 @@ a:hover { text-decoration: underline; text-underline-offset: 2px; }
 @media (hover: none) {
   .row-action { opacity: 1; }
 }
+
+.share-toggle { font-size: 12px; padding: 4px 6px; }
+
+.share-pop {
+  position: absolute;
+  top: 100%;
+  right: 12px;
+  z-index: 10;
+  margin-top: 6px;
+  width: min(380px, calc(100vw - 36px));
+  padding: 10px 12px;
+  border: 1px solid var(--rule);
+  border-radius: 3px;
+  background: var(--paper);
+  font-size: 13px;
+}
+
+.share-pop[data-flip="up"] { top: auto; bottom: 100%; margin-top: 0; margin-bottom: 6px; }
+
+.share-url {
+  display: block;
+  font-family: var(--mono);
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--ink);
+  overflow-wrap: anywhere;
+}
+
+.share-foot { display: flex; align-items: center; gap: 12px; margin-top: 8px; }
+.share-exp { flex: 1 1 auto; font-size: 12px; color: var(--ink-2); }
+.share-copy { font-size: 12px; padding: 4px 10px; }
+.share-note { margin: 6px 0 0; font-size: 12px; color: var(--ink-2); }
+.share-note:empty { display: none; }
 
 .empty {
   margin: 56px 0 18px;
@@ -654,6 +688,7 @@ a:hover { text-decoration: underline; text-underline-offset: 2px; }
   .appbar { gap: 12px; }
   .appbar nav { gap: 12px; }
   .appbar .who { display: none; }
+  .share-pop { left: 0; right: 0; width: auto; }
 }
 
 @media (prefers-reduced-motion: reduce) {

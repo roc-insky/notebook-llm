@@ -227,6 +227,9 @@ func TestListAndEditorPages(t *testing.T) {
 	if !strings.Contains(body, `href="/n/`+created.ID+`/"`) {
 		t.Fatalf("list page missing the artifact link")
 	}
+	if !strings.Contains(body, `data-share-note="`+created.ID+`"`) {
+		t.Fatalf("list page missing the share button")
+	}
 	csp := rec.Header().Get("Content-Security-Policy")
 	if !strings.Contains(csp, "'nonce-"+nonceFromBody(t, body)+"'") {
 		t.Fatalf("list CSP nonce does not match page nonce: %q", csp)
@@ -418,6 +421,9 @@ func TestTrashPageListsDeletedNotes(t *testing.T) {
 	body := rec.Body.String()
 	if !strings.Contains(body, "要删的") || !strings.Contains(body, `data-restore-note="`+created.ID+`"`) {
 		t.Fatalf("trash page missing the deleted note row")
+	}
+	if strings.Contains(body, "data-share-note=") {
+		t.Fatalf("trash page must not offer sharing")
 	}
 }
 

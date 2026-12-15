@@ -26,6 +26,7 @@
             <time datetime="{{.Datetime}}" title="{{.FullTime}}">{{.Date}}</time>
             {{if .Status}}<span aria-hidden="true">·</span><span class="status">{{.Status}}</span>{{end}}
             <a href="{{.ArtifactURL}}" target="_blank" rel="noopener" aria-label="在新标签页查看成品：{{.Title}}">看</a>
+            <button class="btn-quiet share-toggle" type="button" data-share-note="{{.ID}}" aria-expanded="false" aria-controls="share-pop-{{.ID}}" aria-label="分享链接：{{.Title}}">分享</button>
             <button class="btn-quiet btn-danger row-action" type="button" data-delete-note="{{.ID}}" aria-label="移到回收站：{{.Title}}">移到回收站</button>
           </span>
         </li>
