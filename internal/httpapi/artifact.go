@@ -28,8 +28,8 @@ import (
 
 	"notebook/internal/auth"
 	"notebook/internal/note"
-	"notebook/internal/store"
 	"notebook/internal/render"
+	"notebook/internal/store"
 )
 
 const (
@@ -196,6 +196,14 @@ func (s *Server) handleAsset(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	s.serveNoteAsset(w, r, doc, notePath, prefix, r.PathValue("name"))
+}
+
+// serveNoteAsset serves one file from a note's assets directory. prefix is the
+// URL prefix before "assets/" that the FileServer strips; name is the {name...}
+// path value. /n/ and /s/ differ only in that prefix, so the file-serving rules
+// (preflight, symlink refusal, disposition, index.html) live here once.
+func (s *Server) serveNoteAsset(w http.ResponseWriter, r *http.Request, doc note.Doc, notePath, prefix, name string) {
 	fsys, err := newAssetFS(filepath.Join(filepath.Dir(notePath), noteAssetsDir))
 	switch {
 	case errors.Is(err, fs.ErrNotExist):
@@ -212,7 +220,6 @@ func (s *Server) handleAsset(w http.ResponseWriter, r *http.Request) {
 	// Invalid names, symlinks and directories become 404s in the JSON envelope
 	// the rest of the API speaks, rather than FileServer's plain-text 404 or a
 	// directory listing.
-	name := r.PathValue("name")
 	resolved, err := fsys.resolve("/" + name)
 	var info os.FileInfo
 	if err == nil {
@@ -265,10 +272,22 @@ func (s *Server) handleAsset(w http.ResponseWriter, r *http.Request) {
 // resolveArtifact is the shared ownership check of the artifact routes: the id
 // must be canonical, the note must exist, belong to u, and not be in the trash.
 func (s *Server) resolveArtifact(w http.ResponseWriter, r *http.Request, u auth.User) (note.Doc, string, bool) {
-	if _, ok := artifactID(w, r); !ok {
+	id, ok := artifactID(w, r)
+	if !ok {
 		return note.Doc{}, "", false
 	}
-	doc, notePath, ok := s.resolveNote(w, r, u)
+	return s.loadArtifactNote(w, r, u.ID, id)
+}
+
+// loadArtifactNote is the shared ownership check of the artifact routes: the id
+// must be canonical, the note must exist, belong to ownerID, and not be in the
+// trash. /n/ takes ownerID from the session, /s/ from the share link.
+func (s *Server) loadArtifactNote(w http.ResponseWriter, r *http.Request, ownerID, id string) (note.Doc, string, bool) {
+	if !note.ValidULID(id) || id != strings.ToUpper(id) {
+		writeError(w, http.StatusNotFound, "not_found", "not found")
+		return note.Doc{}, "", false
+	}
+	doc, notePath, ok := s.resolveNoteByID(w, r, ownerID, id)
 	if !ok {
 		return note.Doc{}, "", false
 	}

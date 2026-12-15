@@ -109,6 +109,13 @@ func New(cfg config.Config, deps Deps) *Server {
 	mux.Handle("/n/{id}", auth.RequireUser(http.HandlerFunc(s.handleArtifactRedirect)))
 	mux.Handle("/n/{id}/", auth.RequireUser(http.HandlerFunc(s.handleArtifact)))
 	mux.Handle("/n/{id}/assets/{name...}", auth.RequireUser(http.HandlerFunc(s.handleAsset)))
+	// Share links are capability URLs: the token in the path is the only
+	// credential, so these routes deliberately sit outside auth.RequireUser.
+	// They are still under withSession, so a bad Bearer token fails closed
+	// instead of being ignored as "anonymous".
+	mux.Handle("/s/{token}", http.HandlerFunc(s.handleShareRedirect))
+	mux.Handle("/s/{token}/", http.HandlerFunc(s.handleSharePage))
+	mux.Handle("/s/{token}/assets/{name...}", http.HandlerFunc(s.handleShareAsset))
 	// HTML surface. The list page owns "/"; everything unmatched renders the
 	// same not-found page instead of leaking the mux's plain-text 404.
 	mux.HandleFunc("GET /login", s.handleLoginPage)

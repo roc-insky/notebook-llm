@@ -72,6 +72,23 @@ curl -sS -H "Authorization: Bearer nb_..." -H 'Content-Type: application/json' \
   -d '{"title":"2026-12-15 日记","body":"..."}' https://notebook.example/api/notes
 ```
 
+### 临时分享链接
+
+给单篇笔记签发一条 30 分钟有效的只读链接，拿到链接的人不需要账号：
+
+```sh
+# 生成（需登录或长期 token）
+curl -sS -b /tmp/nb.cookies -X POST https://notebook.example/api/notes/<id>/share
+# → {"id":"s-...","noteId":"...","token":"sh_...","path":"/s/<token>/",
+#    "url":"https://notebook.example/s/<token>/","expiresAt":"..."}
+
+# 任何人或程序直接取页面与图片
+curl -sS https://notebook.example/s/<token>/
+curl -sS https://notebook.example/s/<token>/assets/<name>
+```
+
+`token` 只在生成时出现一次，库里只存它的 SHA-256；`GET /api/notes/{id}/shares` 列出仍未过期的链接（不含 token 明文），`DELETE /api/notes/{id}/shares/{shareId}` 立即撤销。过期、撤销、笔记进回收站一律 404。分享 token 不是 API 凭据，拿它调 `/api/*` 仍然 401，它只能读这一篇笔记的成品页和资源。
+
 写入接口与限制：`POST /api/notes`（创建，返回 `id` 与 `revision`）、`PUT /api/notes/{id}`（带当前 `revision` 更新，过期返回 409）、`DELETE /api/notes/{id}`（软删除进回收站）、`POST /api/notes/{id}/assets`（multipart 字段 `file`，≤10 MB）。正文 ≤2 MiB；标题是纯文本，日期放进标题即可，系统没有单独的「日记」类型。token 与密码相互独立：改密码不会撤销 token，需要单独撤销。
 
 ## 测试

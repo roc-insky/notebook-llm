@@ -54,12 +54,8 @@ func (s *Server) handleNoteShare(w http.ResponseWriter, r *http.Request) {
 	if !requireMethods(w, r, http.MethodPost) {
 		return
 	}
-	doc, _, ok := s.resolveNote(w, r, u)
+	doc, _, ok := s.loadArtifactNote(w, r, u.ID, r.PathValue("id"))
 	if !ok {
-		return
-	}
-	if doc.Front.DeletedAt != nil {
-		writeError(w, http.StatusNotFound, "not_found", "note not found")
 		return
 	}
 
@@ -91,7 +87,7 @@ func (s *Server) handleNoteShares(w http.ResponseWriter, r *http.Request) {
 	if !requireMethods(w, r, http.MethodGet) {
 		return
 	}
-	doc, _, ok := s.resolveNote(w, r, u)
+	doc, _, ok := s.loadArtifactNote(w, r, u.ID, r.PathValue("id"))
 	if !ok {
 		return
 	}
@@ -124,7 +120,7 @@ func (s *Server) handleNoteShareRevoke(w http.ResponseWriter, r *http.Request) {
 	if !requireMethods(w, r, http.MethodDelete) {
 		return
 	}
-	doc, _, ok := s.resolveNote(w, r, u)
+	doc, _, ok := s.loadArtifactNote(w, r, u.ID, r.PathValue("id"))
 	if !ok {
 		return
 	}

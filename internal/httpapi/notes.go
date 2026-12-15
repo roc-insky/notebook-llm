@@ -629,7 +629,15 @@ func (s *Server) lockNoteRequest(w http.ResponseWriter, r *http.Request) (func()
 // a 404, never a 403, so the API does not confirm that someone else's note
 // exists. The returned document comes from disk, so its revision is the truth.
 func (s *Server) resolveNote(w http.ResponseWriter, r *http.Request, u auth.User) (note.Doc, string, bool) {
-	id := r.PathValue("id")
+	return s.resolveNoteByID(w, r, u.ID, r.PathValue("id"))
+}
+
+// resolveNoteByID is resolveNote with the owner and id passed explicitly, so a
+// share link (whose URL carries a token, not a note id) can resolve the note
+// behind it. Everything else -- validation, ownership, front-matter checks --
+// is identical: a share link never gets a looser reading of the tree than its
+// owner does.
+func (s *Server) resolveNoteByID(w http.ResponseWriter, r *http.Request, ownerID, id string) (note.Doc, string, bool) {
 	if !note.ValidULID(id) {
 		writeError(w, http.StatusNotFound, "not_found", "note not found")
 		return note.Doc{}, "", false
@@ -649,7 +657,7 @@ func (s *Server) resolveNote(w http.ResponseWriter, r *http.Request, u auth.User
 
 	row, err := s.db.NoteByID(r.Context(), id)
 	switch {
-	case err == nil && row.UserID != u.ID:
+	case err == nil && row.UserID != ownerID:
 		writeError(w, http.StatusNotFound, "not_found", "note not found")
 		return note.Doc{}, "", false
 	case err != nil && !errors.Is(err, store.ErrNotFound):
@@ -658,7 +666,7 @@ func (s *Server) resolveNote(w http.ResponseWriter, r *http.Request, u auth.User
 		return note.Doc{}, "", false
 	}
 
-	path, ok := s.notePath(w, u.ID, id)
+	path, ok := s.notePath(w, ownerID, id)
 	if !ok {
 		return note.Doc{}, "", false
 	}
@@ -677,7 +685,7 @@ func (s *Server) resolveNote(w http.ResponseWriter, r *http.Request, u auth.User
 		writeError(w, http.StatusInternalServerError, "internal_error", "internal error")
 		return note.Doc{}, "", false
 	}
-	if doc.Front.Owner != u.ID {
+	if doc.Front.Owner != ownerID {
 		writeError(w, http.StatusNotFound, "not_found", "note not found")
 		return note.Doc{}, "", false
 	}
