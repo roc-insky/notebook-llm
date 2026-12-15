@@ -3,6 +3,8 @@ import assert from "node:assert/strict";
 import { ChangeSet } from "@codemirror/state";
 import {
   MAX_IMAGE_BYTES,
+  classifyImages,
+  hasImageCandidate,
   imageInsertText,
   mapAnchor,
   pickImages,
@@ -35,6 +37,47 @@ test("mapAnchor：前面的插入整体右移，插入点处的字不吃进来",
   // 用户正好在插入点处继续打字：插入点停在打进去的文字之前（assoc -1），不会把字吃掉。
   assert.deepEqual(mapAnchor({ pos: 5 }, ChangeSet.of({ from: 5, insert: "abc" }, len)), { pos: 5 });
   assert.deepEqual(mapAnchor({ pos: 5 }, ChangeSet.of({ from: 0, to: 3 }, len)), { pos: 2 });
+});
+
+test("hasImageCandidate 只看 MIME 前缀，不看能不能用", () => {
+  assert.equal(hasImageCandidate([]), false);
+  assert.equal(hasImageCandidate([{ type: "application/pdf" }, { type: "text/plain" }]), false);
+  assert.equal(hasImageCandidate([{ type: "image/heic" }]), true);
+  assert.equal(hasImageCandidate([{ type: "application/pdf" }, { type: "image/png" }]), true);
+});
+
+test("classifyImages：只有一张不合格的图 → 是图片事件、0 张可用、1 张被拒", () => {
+  // 12 MiB 的截图、零字节文件、HEIC：pickImages 一张都不留，但事件仍算图片。
+  for (const file of [
+    { type: "image/png", size: MAX_IMAGE_BYTES + 1 },
+    { type: "image/png", size: 0 },
+    { type: "image/heic", size: 1024 },
+  ]) {
+    assert.deepEqual(classifyImages([file]), { images: [], imageAttempt: true, rejected: 1 });
+  }
+});
+
+test("classifyImages：图和废文件混在一批 → 是图片事件、部分被拒", () => {
+  const png = { type: "image/png", size: 10 };
+  const big = { type: "image/png", size: MAX_IMAGE_BYTES + 1 };
+  assert.deepEqual(classifyImages([png, big]), { images: [png], imageAttempt: true, rejected: 1 });
+});
+
+test("classifyImages：纯非图片（pdf、txt）→ 不是图片事件，一张都不接", () => {
+  const files = [
+    { type: "application/pdf", size: 10 },
+    { type: "text/plain", size: 10 },
+  ];
+  assert.deepEqual(classifyImages(files), { images: [], imageAttempt: false, rejected: 2 });
+  assert.deepEqual(classifyImages([]), { images: [], imageAttempt: false, rejected: 0 });
+});
+
+test("classifyImages：全是可用图片 → 原样收下，没有拒收", () => {
+  const files = [
+    { type: "image/png", size: 10 },
+    { type: "image/jpeg", size: MAX_IMAGE_BYTES },
+  ];
+  assert.deepEqual(classifyImages(files), { images: files, imageAttempt: true, rejected: 0 });
 });
 
 test("uploadImage：成功时返回接口的 markdown，请求形状与设计一致", async () => {

@@ -31,6 +31,42 @@ export function pickImages<T extends { type: string; size: number }>(files: Iter
   );
 }
 
+/** Shown whenever an event carried images but not all of them were acceptable. */
+export const IMAGE_BATCH_REJECTED_TEXT = "有图片超过 10 MB 或格式不支持，整批没有插入";
+
+/** True when the payload is at least trying to be an image, accepted or not. */
+export function hasImageCandidate(files: Iterable<{ type: string }>): boolean {
+  for (const file of files) if (file.type.startsWith("image/")) return true;
+  return false;
+}
+
+export type ImageBatch<T> = {
+  /** Images `pickImages` accepted, in payload order. */
+  images: T[];
+  /** The payload held at least one `image/*` file, accepted or not. */
+  imageAttempt: boolean;
+  /** How many files `pickImages` turned down. */
+  rejected: number;
+};
+
+/**
+ * Split one event's files into "what can be inserted" and "was this even an
+ * image attempt". Takeover is decided by `imageAttempt`, not by
+ * `images.length`: a lone oversized screenshot, a zero-byte file or a HEIC
+ * paste must still explain itself instead of falling through silently.
+ */
+export function classifyImages<T extends { type: string; size: number }>(
+  files: Iterable<T>,
+): ImageBatch<T> {
+  const all = Array.from(files);
+  const images = pickImages(all);
+  return {
+    images,
+    imageAttempt: hasImageCandidate(all),
+    rejected: all.length - images.length,
+  };
+}
+
 /** One markdown image per line, in order; an empty list yields an empty string. */
 export function imageInsertText(markdowns: readonly string[]): string {
   return markdowns.join("\n");

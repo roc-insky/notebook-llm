@@ -8,9 +8,11 @@ import { markdown } from "@codemirror/lang-markdown";
 import { HighlightStyle, syntaxHighlighting } from "@codemirror/language";
 import { tags } from "@lezer/highlight";
 import {
+  IMAGE_BATCH_REJECTED_TEXT,
+  classifyImages,
+  hasImageCandidate,
   imageInsertText,
   mapAnchor,
-  pickImages,
   uploadImage,
   type Anchor,
   type UploadResult,
@@ -206,14 +208,15 @@ function start(root: HTMLElement) {
         location.href = "/login?next=" + encodeURIComponent(location.pathname + location.search);
         return;
       }
-      setState("error", uploadFailureText(failure));
+      setState("error", uploadFailureText(failure), failure.status ? `HTTP ${failure.status}` : failure.reason);
       return;
     }
     const text = imageInsertText(
       results.filter((result): result is Extract<UploadResult, { ok: true }> => result.ok).map((result) => result.markdown),
     );
     // 用户已经把光标挪走时只放图、不抢光标；还停在锚点才跟到插入内容末尾。
-    const keepCaret = view.state.selection.main.head === anchor.pos;
+    const sel = view.state.selection.main;
+    const keepCaret = sel.empty && sel.head === anchor.pos;
     const hadFocus = view.hasFocus;
     view.dispatch({
       changes: { from: anchor.pos, insert: text },
@@ -227,39 +230,36 @@ function start(root: HTMLElement) {
     const data = event.clipboardData;
     if (!data) return false;
     if ((data.getData("text/plain") ?? "").length > 0) return false;
-    const all = Array.from(data.files ?? []);
-    const files = pickImages(all);
-    // 一张允许的图都没有就交回编辑器：粘 PDF、粘普通文件不该被我们吞掉。
-    if (files.length === 0) return false;
+    const batch = classifyImages(data.files ?? []);
+    // 根本不是图片（PDF、普通文件）就交回编辑器；只要是图片，哪怕一张都不合格也由我们来解释。
+    if (!batch.imageAttempt) return false;
     event.preventDefault();
-    if (files.length !== all.length) {
-      setState("error", "有图片超过 10 MB 或格式不支持，整批没有插入");
+    if (batch.rejected > 0) {
+      setState("error", IMAGE_BATCH_REJECTED_TEXT);
       return true;
     }
-    void insertImages(files, view.state.selection.main.from);
+    void insertImages(batch.images, view.state.selection.main.from);
     return true;
   };
 
   const handleDragOver = (event: DragEvent): boolean => {
-    // 只有允许的图片才拦下默认行为：否则浏览器会把它当导航打开；别的文件/文字照旧。
-    const all = Array.from(event.dataTransfer?.files ?? []);
-    if (pickImages(all).length === 0) return false;
+    // 只有图片才拦下默认行为：否则浏览器会把它当导航打开；别的文件/文字照旧。
+    if (!hasImageCandidate(event.dataTransfer?.files ?? [])) return false;
     event.preventDefault();
     if (event.dataTransfer) event.dataTransfer.dropEffect = "copy";
     return true;
   };
 
   const handleDrop = (event: DragEvent): boolean => {
-    const all = Array.from(event.dataTransfer?.files ?? []);
-    const files = pickImages(all);
-    if (files.length === 0) return false;
+    const batch = classifyImages(event.dataTransfer?.files ?? []);
+    if (!batch.imageAttempt) return false;
     event.preventDefault();
-    if (files.length !== all.length) {
-      setState("error", "有图片超过 10 MB 或格式不支持，整批没有插入");
+    if (batch.rejected > 0) {
+      setState("error", IMAGE_BATCH_REJECTED_TEXT);
       return true;
     }
     const pos = view.posAtCoords({ x: event.clientX, y: event.clientY }) ?? view.state.selection.main.head;
-    void insertImages(files, pos);
+    void insertImages(batch.images, pos);
     return true;
   };
 
