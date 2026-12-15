@@ -45,7 +45,7 @@
 - [ ] **Step 2: 运行确认失败** — `go test ./internal/store -run TestCountAndPageNotes`，预期 `undefined: CountNotes`。
 - [ ] **Step 3: 实现** — 抽 `func notesWhere(userID, q string) (string, []any)` 返回 `"user_id = ? AND deleted_at IS NULL"`（q 非空时追加 `AND (title LIKE ? ESCAPE '\\' OR body_text LIKE ? ESCAPE '\\')`，pattern 用现有 `escapeLike`）；`ListNotesPage` 用它拼 `ORDER BY updated_at DESC, id DESC LIMIT ? OFFSET ?`（limit<=0 视为 50）；`CountNotes` 拼 `SELECT count(*) FROM notes WHERE ` + 同款 WHERE；`ListNotes` 委托。
 - [ ] **Step 4: 运行确认通过** — `go test ./internal/store -run TestCountAndPageNotes -v`。
-- [ ] **Step 5: 提交** — `git add internal/store/notes.go internal/store/notes_test.go && git commit -m "feat(store): count notes and page the list query"`
+- [ ] **Step 5: 提交** — `git add internal/store/notes.go internal/store/notes_pagination_test.go && git commit -m "feat(store): count notes and page the list query"`
 
 ### Task 2: 列表页分页条
 
@@ -53,7 +53,7 @@
 - Modify: `internal/httpapi/ui.go:415-483`（`listPageData`、`handleListPage`）
 - Modify: `web/templates/list.html`
 - Modify: `web/src/app.css`（`.pager` 等）
-- Rebuild: `web/dist/app.css`（`cd web && node web/build.mjs`）
+- Rebuild: `web/dist/app.css`（`cd web && node build.mjs`）
 - Test: `internal/httpapi/ui_test.go`
 
 **Interfaces:**
@@ -69,7 +69,7 @@
 - [ ] **Step 2: 运行确认失败** — `go test ./internal/httpapi -run TestListPagination`，预期缺少 `共 35 篇`。
 - [ ] **Step 3: 实现 handler** — `handleListPage`：`page := parsePage(r.URL.Query().Get("page"))`（`strconv.Atoi`，err 或 <1 → 1）；`total, _ := s.db.CountNotes(...)`；`totalPages := (total+notesPageSize-1)/notesPageSize`，最小 1；`page = min(page, totalPages)`；`notes := s.db.ListNotesPage(..., notesPageSize, (page-1)*notesPageSize)`；计数失败按 500 处理。填 `Page/TotalPages/TotalNotes`，`ShowPager = total > 0`；`PrevURL` = page>1 时 `/?page=`+(page-1)+qSuffix，`NextURL` = page<totalPages 时 page+1；`qSuffix` 由 `url.Values{"q":{q}}.Encode()` 生成（q 为空则空串），拼在 `page` 之后。
 - [ ] **Step 4: 实现模板与样式** — `list.html` 在 `.groups` 之后、`.list-error` 之前加 `{{if .ShowPager}}` 分页条：`<nav class="pager" aria-label="分页"><span class="pager-count">共 {{.TotalNotes}} 篇 · 第 {{.Page}} / {{.TotalPages}} 页</span>` + 上一页（`.PrevURL` 或置灰 span）+ 下一页（`.NextURL` 或置灰 span）。`.pager`：`margin-top:44px; padding-top:18px; border-top:1px solid var(--rule); display:flex; align-items:baseline; gap:18px; font-size:13px; color:var(--ink-2)`；`.pager-count{margin-right:auto}`；`.pager-off{opacity:.4}`。颜色用文件里已有的 CSS 变量（先 grep 确认变量名存在）。
-- [ ] **Step 5: 重建并跑全量测试** — `cd web && node web/build.mjs && cd .. && go test ./...`，全绿。
+- [ ] **Step 5: 重建并跑全量测试** — `cd web && node build.mjs && cd .. && go test ./...`，全绿。
 - [ ] **Step 6: 提交** — `git add internal/httpapi/ui.go internal/httpapi/ui_test.go web/templates/list.html web/src/app.css web/dist && git commit -m "feat(list): paginate notes 30 per page with prev/next"`（`git add web/dist` 会提示 ignored，但已跟踪文件仍会暂存）。
 
 ### Task 3: 部署与线上验证
