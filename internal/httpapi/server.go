@@ -79,6 +79,8 @@ func New(cfg config.Config, deps Deps) *Server {
 	mux.Handle("/api/logout", http.HandlerFunc(s.handleLogout))
 	mux.Handle("/api/me", auth.RequireUser(http.HandlerFunc(s.handleMe)))
 	mux.Handle("POST /api/password", auth.RequireUser(http.HandlerFunc(s.handlePassword)))
+	mux.Handle("/api/tokens", auth.RequireUser(http.HandlerFunc(s.handleAPITokens)))
+	mux.Handle("/api/tokens/{id}", auth.RequireUser(http.HandlerFunc(s.handleAPIToken)))
 	mux.Handle("/api/preview", auth.RequireUser(s.previewHandler()))
 	mux.Handle("/api/admin/users", auth.RequireAdmin(http.HandlerFunc(s.handleAdminUsers)))
 	mux.Handle("/api/admin/users/{id}", auth.RequireAdmin(http.HandlerFunc(s.handleAdminUser)))
@@ -110,6 +112,8 @@ func New(cfg config.Config, deps Deps) *Server {
 	mux.HandleFunc("POST /admin/users/{id}/toggle", s.handleAdminToggleUserPage)
 	mux.HandleFunc("GET /account", s.handleAccountPage)
 	mux.HandleFunc("POST /account", s.handleAccountSubmit)
+	mux.HandleFunc("POST /account/tokens", s.handleAccountTokenCreate)
+	mux.HandleFunc("POST /account/tokens/{id}/revoke", s.handleAccountTokenRevoke)
 	mux.HandleFunc("GET /preview-frame", s.handlePreviewFrame)
 	mux.Handle("/static/", s.handleStatic())
 	mux.HandleFunc("/", s.handlePageNotFound)
@@ -134,6 +138,29 @@ func (s *Server) withSession(next http.Handler) http.Handler {
 			next.ServeHTTP(w, r)
 			return
 		}
+		// An API token is checked first: a request that presents one is
+		// authenticated by it, and an invalid token must fail closed rather
+		// than silently fall back to a cookie the caller did not mean to use.
+		if token := auth.BearerToken(r); token != "" {
+			u, err := s.db.UserByAPIToken(r.Context(), token)
+			if err != nil {
+				if errors.Is(err, store.ErrNotFound) {
+					writeError(w, http.StatusUnauthorized, "unauthorized", "invalid or revoked API token")
+					return
+				}
+				log.Printf("httpapi: resolve API token: %v", err)
+				writeError(w, http.StatusInternalServerError, "internal_error", "internal error")
+				return
+			}
+			ctx := auth.WithUser(r.Context(), auth.User{
+				ID:       u.ID,
+				Username: u.Username,
+				Role:     u.Role,
+			})
+			next.ServeHTTP(w, r.WithContext(ctx))
+			return
+		}
+
 		c, err := r.Cookie(auth.CookieName)
 		if err != nil || c.Value == "" {
 			next.ServeHTTP(w, r)

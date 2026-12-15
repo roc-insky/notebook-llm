@@ -221,3 +221,28 @@ func sessionCookie(t *testing.T, rec *httptest.ResponseRecorder) (*http.Cookie, 
 	}
 	return nil, false
 }
+
+func TestBearerToken(t *testing.T) {
+	cases := []struct {
+		header string
+		want   string
+	}{
+		{"", ""},
+		{"Bearer nb_abc", "nb_abc"},
+		{"bearer nb_abc", "nb_abc"},
+		{"  Bearer   nb_abc  ", "nb_abc"},
+		{"Basic abc", ""},
+		{"Bearer", ""},
+		{"Bearernb_abc", ""},
+	}
+	for _, c := range cases {
+		r := httptest.NewRequest(http.MethodGet, "/", nil)
+		if c.header != "" {
+			r.Header.Set("Authorization", c.header)
+		}
+		if got := auth.BearerToken(r); got != c.want {
+			t.Errorf("BearerToken(%q) = %q, want %q", c.header, got, c.want)
+		}
+	}
+}
+

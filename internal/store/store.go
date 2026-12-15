@@ -31,7 +31,7 @@ var (
 
 // schemaVersion is the PRAGMA user_version this binary expects. Bump it and
 // append a migration step when the schema changes.
-const schemaVersion = 1
+const schemaVersion = 2
 
 // timeLayout is the on-disk timestamp format: RFC3339 in UTC, second
 // precision. Fixed-width text timestamps sort lexicographically exactly like
@@ -99,6 +99,22 @@ var migrations = [][]string{
 		)`,
 		`CREATE INDEX IF NOT EXISTS idx_notes_user_updated ON notes(user_id, updated_at DESC)`,
 		`CREATE INDEX IF NOT EXISTS idx_notes_render ON notes(render_status, updated_at)`,
+	},
+	// v2 — long-lived API tokens. Only the hash is stored; prefix is the
+	// readable stub the account page lists, and revoked_at keeps a revocation
+	// auditable instead of deleting the row.
+	{
+		`CREATE TABLE IF NOT EXISTS api_tokens (
+			id           TEXT PRIMARY KEY,
+			user_id      TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+			name         TEXT NOT NULL,
+			token_hash   TEXT NOT NULL UNIQUE,
+			prefix       TEXT NOT NULL,
+			created_at   TEXT NOT NULL,
+			last_used_at TEXT,
+			revoked_at   TEXT
+		)`,
+		`CREATE INDEX IF NOT EXISTS idx_api_tokens_user ON api_tokens(user_id)`,
 	},
 }
 

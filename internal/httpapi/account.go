@@ -11,6 +11,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"strings"
 	"time"
 	"unicode/utf8"
 
@@ -31,6 +32,9 @@ type accountPageData struct {
 	Error         string
 	ResetAt       string
 	ResetDatetime string
+	Tokens        []store.APIToken
+	NewToken      string
+	TokenNotice   string
 }
 
 // passwordChangeRequest is the JSON body of POST /api/password.
@@ -173,7 +177,75 @@ func (s *Server) handleAccountPage(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	s.renderAccount(w, r, u, http.StatusOK, "", r.URL.Query().Get("ok") == "1")
+	notice := ""
+	if r.URL.Query().Get("revoked") == "1" {
+		notice = "token 已撤销，使用它的脚本会立即失效。"
+	}
+	s.renderAccountWithToken(w, r, u, http.StatusOK, "", r.URL.Query().Get("ok") == "1", "", notice)
+}
+
+// handleAccountTokenCreate implements POST /account/tokens, the no-JS form
+// path for issuing a token. The new secret is rendered once, in the page
+// response; it is not stored anywhere a later page load could recover.
+func (s *Server) handleAccountTokenCreate(w http.ResponseWriter, r *http.Request) {
+	u, ok := auth.UserFrom(r.Context())
+	if !ok {
+		s.renderLogin(w, r, http.StatusUnauthorized, "请先登录，再创建 token。", "/account", "")
+		return
+	}
+	if s.db == nil {
+		http.Error(w, "服务还没准备好，稍后重试。", http.StatusServiceUnavailable)
+		return
+	}
+
+	r.Body = http.MaxBytesReader(w, r.Body, loginBodyLimit)
+	if err := r.ParseForm(); err != nil {
+		status := http.StatusBadRequest
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) {
+			status = http.StatusRequestEntityTooLarge
+		}
+		s.renderAccount(w, r, u, status, "请求格式不对，重新提交一次。", false)
+		return
+	}
+	name := strings.TrimSpace(r.PostFormValue("name"))
+	if name == "" || utf8.RuneCountInString(name) > store.APITokenNameMaxRunes {
+		s.renderAccount(w, r, u, http.StatusBadRequest,
+			fmt.Sprintf("token 名称需要 1–%d 个字符。", store.APITokenNameMaxRunes), false)
+		return
+	}
+
+	token, _, err := s.db.CreateAPIToken(r.Context(), u.ID, name)
+	if err != nil {
+		log.Printf("httpapi: account form: create API token: %v", err)
+		http.Error(w, "token 创建失败，刷新重试。", http.StatusInternalServerError)
+		return
+	}
+	s.renderAccountWithToken(w, r, u, http.StatusOK, "", false, token, "")
+}
+
+// handleAccountTokenRevoke implements POST /account/tokens/{id}/revoke. It
+// redirects back to the page so a refresh does not resubmit the form.
+func (s *Server) handleAccountTokenRevoke(w http.ResponseWriter, r *http.Request) {
+	u, ok := auth.UserFrom(r.Context())
+	if !ok {
+		s.renderLogin(w, r, http.StatusUnauthorized, "请先登录，再撤销 token。", "/account", "")
+		return
+	}
+	if s.db == nil {
+		http.Error(w, "服务还没准备好，稍后重试。", http.StatusServiceUnavailable)
+		return
+	}
+	if err := s.db.RevokeAPIToken(r.Context(), u.ID, r.PathValue("id")); err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			http.Error(w, "token 不存在或已撤销。", http.StatusNotFound)
+			return
+		}
+		log.Printf("httpapi: account form: revoke API token: %v", err)
+		http.Error(w, "token 撤销失败，刷新重试。", http.StatusInternalServerError)
+		return
+	}
+	http.Redirect(w, r, "/account?revoked=1", http.StatusSeeOther)
 }
 
 // handleAccountSubmit implements POST /account, the progressive-enhancement form
@@ -253,15 +325,23 @@ func (s *Server) handleAccountSubmit(w http.ResponseWriter, r *http.Request) {
 // renderAccount renders the account page and, when audit_log has a
 // reset_password row targeting this user, the local time of the newest one.
 func (s *Server) renderAccount(w http.ResponseWriter, r *http.Request, u auth.User, status int, message string, ok bool) {
+	s.renderAccountWithToken(w, r, u, status, message, ok, "", "")
+}
+
+// renderAccountWithToken is renderAccount plus the two states only the token
+// forms produce: the one-time secret and the "revoked" notice.
+func (s *Server) renderAccountWithToken(w http.ResponseWriter, r *http.Request, u auth.User, status int, message string, ok bool, newToken, notice string) {
 	nonce, err := newNonce()
 	if err != nil {
 		http.Error(w, "页面渲染失败", http.StatusInternalServerError)
 		return
 	}
 	data := accountPageData{
-		basePage: newBasePage(u, "账号 · 笔记", "account", nonce),
-		OK:       ok,
-		Error:    message,
+		basePage:    newBasePage(u, "账号 · 笔记", "account", nonce),
+		OK:          ok,
+		Error:       message,
+		NewToken:    newToken,
+		TokenNotice: notice,
 	}
 	if s.db != nil {
 		entry, found, err := s.db.LastAudit(r.Context(), store.AuditResetPassword, u.ID)
@@ -273,6 +353,15 @@ func (s *Server) renderAccount(w http.ResponseWriter, r *http.Request, u auth.Us
 			local := entry.At.Local()
 			data.ResetAt = local.Format("2006-01-02 15:04")
 			data.ResetDatetime = local.Format(time.RFC3339)
+		}
+
+		// The list is informative too: never replace the page with an error
+		// because it could not be loaded.
+		tokens, err := s.db.ListAPITokens(r.Context(), u.ID)
+		if err != nil {
+			log.Printf("httpapi: account page: list API tokens: %v", err)
+		} else {
+			data.Tokens = tokens
 		}
 	}
 	writePage(w, status, "account", fmt.Sprintf(appCSP, nonce), data)

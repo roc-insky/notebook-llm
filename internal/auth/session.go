@@ -39,6 +39,23 @@ func UserFrom(ctx context.Context) (User, bool) {
 	return u, ok
 }
 
+
+// BearerToken returns the API token carried in an Authorization header, or ""
+// when the request carries none. Only the standard "Bearer <token>" shape is
+// accepted: the scheme is case-insensitive, the token is not. A malformed
+// header is ignored so cookie authentication keeps working for browsers.
+func BearerToken(r *http.Request) string {
+	const scheme = "Bearer"
+	h := strings.TrimSpace(r.Header.Get("Authorization"))
+	if len(h) <= len(scheme) || !strings.EqualFold(h[:len(scheme)], scheme) {
+		return ""
+	}
+	if h[len(scheme)] != ' ' && h[len(scheme)] != '	' {
+		return ""
+	}
+	return strings.TrimSpace(h[len(scheme)+1:])
+}
+
 // RequireUser rejects requests without an authenticated user using the standard
 // JSON error envelope.
 func RequireUser(next http.Handler) http.Handler {

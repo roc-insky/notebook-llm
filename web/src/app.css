@@ -647,3 +647,41 @@ a:hover { text-decoration: underline; text-underline-offset: 2px; }
     transition-duration: .001ms !important;
   }
 }
+/* ---------- API token ---------- */
+.account-section { margin-top: 52px; max-width: 640px; }
+.section-title { font-size: 15px; font-weight: 600; margin: 0 0 6px; }
+.hint-tight { margin-top: 8px; }
+.token-form { max-width: 316px; margin-top: 18px; }
+.token-value {
+  margin: 16px 0 8px;
+  padding: 12px 14px;
+  border: 1px solid var(--rule);
+  background: var(--code-bg);
+}
+.token-value .form-ok { margin-bottom: 8px; }
+.token-value code {
+  font-family: var(--mono);
+  font-size: 12px;
+  word-break: break-all;
+  white-space: pre-wrap;
+}
+.token-list {
+  list-style: none;
+  margin: 22px 0 0;
+  padding: 0;
+  border-top: 1px solid var(--rule);
+}
+.token-list li {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 14px;
+  align-items: baseline;
+  padding: 12px 0;
+  border-bottom: 1px solid var(--rule);
+  font-size: 13px;
+}
+.token-name { font-weight: 600; }
+.token-prefix { font-family: var(--mono); font-size: 12px; color: var(--ink-2); }
+.token-meta { color: var(--ink-2); font-size: 12px; }
+.token-list form { margin-left: auto; }
+

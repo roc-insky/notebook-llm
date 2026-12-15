@@ -52,6 +52,28 @@ data/
 
 除 `serve` 外的动词都要独占数据目录，因此必须先停服务（`reindex -dry-run` 只读，例外）；这正是防止两个进程互相覆盖的手段。
 
+## API 与 token
+
+JSON API 用会话 cookie 或 API token 认证。token 在「账号」页生成（只显示一次），也可以先用密码登录后调 `POST /api/tokens` 生成；之后每个请求带 `Authorization: Bearer <token>` 即可，不必再传用户名密码。撤销 token 立即生效，脚本随即得到 401。
+
+```sh
+# 用密码换会话（curl 的 cookie 罐）
+curl -sS -c /tmp/nb.cookies -H 'Content-Type: application/json' \
+  -d '{"username":"admin","password":"..."}' https://notebook.example/api/login
+
+# 生成一个长期 token
+curl -sS -b /tmp/nb.cookies -H 'Content-Type: application/json' \
+  -d '{"name":"daily-diary"}' https://notebook.example/api/tokens
+# → {"id":"t-...","token":"nb_...", ...}
+
+# 之后只用 token
+curl -sS -H "Authorization: Bearer nb_..." https://notebook.example/api/notes
+curl -sS -H "Authorization: Bearer nb_..." -H 'Content-Type: application/json' \
+  -d '{"title":"2026-12-15 日记","body":"..."}' https://notebook.example/api/notes
+```
+
+写入接口与限制：`POST /api/notes`（创建，返回 `id` 与 `revision`）、`PUT /api/notes/{id}`（带当前 `revision` 更新，过期返回 409）、`DELETE /api/notes/{id}`（软删除进回收站）、`POST /api/notes/{id}/assets`（multipart 字段 `file`，≤10 MB）。正文 ≤2 MiB；标题是纯文本，日期放进标题即可，系统没有单独的「日记」类型。token 与密码相互独立：改密码不会撤销 token，需要单独撤销。
+
 ## 测试
 
 ```sh
