@@ -137,6 +137,9 @@ function start(root: HTMLElement) {
       changes: { from: edit.from, to: edit.to, insert: edit.insert },
       selection: { anchor: edit.selFrom, head: edit.selTo },
       scrollIntoView: true,
+      // 带非 input.type/delete 的 userEvent，history 就不会把这次改动并进上一次
+      // （包装后 500ms 内点拆包，重叠区间会被合并）；一次点击 = 一步撤销。
+      userEvent: "input.toolbar",
     });
     if (view.hasFocus) view.focus();
   };
@@ -150,7 +153,9 @@ function start(root: HTMLElement) {
     // 点按钮不能让编辑器失焦：sel 和光标都要留着。
     toolbar.addEventListener("mousedown", (event) => event.preventDefault());
     toolbar.addEventListener("click", (event) => {
-      const button = (event.target as HTMLElement).closest<HTMLButtonElement>("button[data-md]");
+      const target = event.target;
+      if (!(target instanceof Element)) return;
+      const button = target.closest<HTMLButtonElement>("button[data-md]");
       const id = button?.dataset.md as ActionId | undefined;
       if (id) runAction(id);
     });
