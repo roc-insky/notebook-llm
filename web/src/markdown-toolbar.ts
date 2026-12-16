@@ -35,14 +35,14 @@ const ICON_ATTRS =
 
 /** Headings draw their label as monospace text; everything else is stroked paths. */
 function headingIcon(text: string): string {
-  return `<svg ${ICON_ATTRS}><text x="1.5" y="12" font-family="ui-monospace,monospace" font-size="9" fill="currentColor" stroke="none">${text}</text></svg>`;
+  return `<svg ${ICON_ATTRS}><text font-family="ui-monospace,monospace" font-size="9"><tspan x="1.5" y="12" fill="currentColor" stroke="none">${text}</tspan></text></svg>`;
 }
 
 /** Toolbar order is the array order. */
 export const ACTIONS: Action[] = [
-  { id: "h1", label: "一级标题", title: "一级标题 ⌘1 — # 文字", icon: headingIcon("H1") },
-  { id: "h2", label: "二级标题", title: "二级标题 ⌘2 — ## 文字", icon: headingIcon("H2") },
-  { id: "h3", label: "三级标题", title: "三级标题 ⌘3 — ### 文字", icon: headingIcon("H3") },
+  { id: "h1", label: "一级标题", title: "一级标题 — # 文字", icon: headingIcon("H1") },
+  { id: "h2", label: "二级标题", title: "二级标题 — ## 文字", icon: headingIcon("H2") },
+  { id: "h3", label: "三级标题", title: "三级标题 — ### 文字", icon: headingIcon("H3") },
   {
     id: "bold",
     label: "粗体",
@@ -123,33 +123,61 @@ export const ACTIONS: Action[] = [
   },
 ];
 
-/** True when a complete `marker` sits immediately before `pos`. */
+/** Length of the maximal run of `doc[index]`'s character that contains `index`. */
+function runLength(doc: string, index: number): number {
+  const ch = doc[index];
+  let left = index;
+  while (left > 0 && doc[left - 1] === ch) left -= 1;
+  let right = index + 1;
+  while (right < doc.length && doc[right] === ch) right += 1;
+  return right - left;
+}
+
+/**
+ * True when a complete `marker` sits immediately before `pos` as a run of its
+ * own. A marker inside a longer same-character run is ambiguous — the first
+ * `*` of `**` is not italic — so only an exactly marker-length run counts.
+ */
 function markerEndsAt(doc: string, pos: number, marker: string): boolean {
   const start = pos - marker.length;
   if (start < 0 || doc.slice(start, pos) !== marker) return false;
-  // A lone `*` inside `**` is not an italic marker: the glyph just outside must differ.
-  return doc[start - 1] !== marker[0];
+  return runLength(doc, start) === marker.length;
 }
 
-/** True when a complete `marker` sits immediately after `pos`. */
+/** True when a complete `marker` sits immediately after `pos` as a run of its own. */
 function markerStartsAt(doc: string, pos: number, marker: string): boolean {
   const end = pos + marker.length;
   if (end > doc.length || doc.slice(pos, end) !== marker) return false;
-  return doc[end] !== marker[0];
+  return runLength(doc, pos) === marker.length;
+}
+
+/**
+ * True when the caret sits at the centre of an empty pair, so a second click
+ * can take the pair away again. The run must be exactly two markers long and
+ * centred on the caret, and it must not itself be a marker of the same
+ * character: a run of two `*` is the bold marker, so it is never two adjacent
+ * italic halves. Without that clause the empty-pair rule would eat the bold
+ * opener of `**x**`.
+ */
+function emptyPairAt(doc: string, pos: number, marker: string): boolean {
+  const len = marker.length;
+  if (doc.slice(pos - len, pos) !== marker || doc.slice(pos, pos + len) !== marker) return false;
+  if (runLength(doc, pos - 1) !== 2 * len) return false;
+  return !Object.values(MARKERS).some((m) => m[0] === marker[0] && m.length === 2 * len);
 }
 
 function inline(doc: string, from: number, to: number, marker: string): Edit {
   const len = marker.length;
-  const bothSides = markerEndsAt(doc, from, marker) && markerStartsAt(doc, to, marker);
 
   // Caret between an empty pair: the second click takes the pair away again.
-  if (from === to && bothSides) {
-    return { from: from - len, to: to + len, insert: "", selFrom: from - len, selTo: from - len };
-  }
   if (from === to) {
+    if (emptyPairAt(doc, from, marker)) {
+      return { from: from - len, to: to + len, insert: "", selFrom: from - len, selTo: from - len };
+    }
     return { from, to, insert: marker + marker, selFrom: from + len, selTo: from + len };
   }
 
+  const bothSides = markerEndsAt(doc, from, marker) && markerStartsAt(doc, to, marker);
   const inner = doc.slice(from, to);
 
   // Selection inside a wrapped run: drop the outer pair, keep the text selected.
@@ -190,10 +218,117 @@ function image(from: number, to: number): Edit {
   return { from, to, insert: "![](url)", selFrom: from + 4, selTo: from + 7 };
 }
 
+type LineParts = { indent: string; quote: string; heading: string; list: string; rest: string };
+
+const HEADING_PREFIX = /^(#{1,6}) /;
+/** Longest first so `- [ ] ` wins over `- ` and a task item is not a bullet. */
+const LIST_PREFIXES = ["- [ ] ", "- [x] ", "- ", "* ", "+ ", "1. "];
+
+const HEADING_LEVEL: Partial<Record<ActionId, number>> = { h1: 1, h2: 2, h3: 3 };
+const LIST_TARGET: Partial<Record<ActionId, string>> = { ul: "- ", ol: "1. ", task: "- [ ] " };
+
+function parseLine(line: string): LineParts {
+  const indent = /^\s*/.exec(line)![0];
+  let rest = line.slice(indent.length);
+  let quote = "";
+  if (rest.startsWith("> ")) {
+    quote = "> ";
+    rest = rest.slice(quote.length);
+  }
+  let heading = "";
+  const match = HEADING_PREFIX.exec(rest);
+  if (match) {
+    heading = match[0];
+    rest = rest.slice(heading.length);
+  }
+  let list = "";
+  for (const prefix of LIST_PREFIXES) {
+    if (rest.startsWith(prefix)) {
+      list = prefix;
+      rest = rest.slice(list.length);
+      break;
+    }
+  }
+  return { indent, quote, heading, list, rest };
+}
+
 /**
- * Turn one toolbar action into the single change that implements it. Line
- * prefixes and block insertions belong to the later tasks and fall through to
- * the unchanged default for now.
+ * Rewrite one line for a line-prefix action: toggle the clicked group off when
+ * the line already carries exactly that prefix, otherwise replace it. Heading
+ * and list share the line's block prefix, so setting one clears the other;
+ * quote stacks around both.
+ */
+function rewriteLine(line: string, id: ActionId): { text: string; prefixBefore: number; prefixAfter: number } {
+  const parts = parseLine(line);
+  let { quote, heading, list } = parts;
+  const prefixBefore = quote.length + heading.length + list.length;
+
+  const level = HEADING_LEVEL[id];
+  const listTarget = LIST_TARGET[id];
+
+  if (level !== undefined) {
+    const target = "#".repeat(level) + " ";
+    if (heading === target) {
+      heading = "";
+    } else {
+      heading = target;
+      list = "";
+    }
+  } else if (id === "quote") {
+    quote = quote === "> " ? "" : "> ";
+  } else if (listTarget !== undefined) {
+    if (list === listTarget) {
+      list = "";
+    } else {
+      list = listTarget;
+      heading = "";
+    }
+  }
+
+  const prefixAfter = quote.length + heading.length + list.length;
+  return { text: parts.indent + quote + heading + list + parts.rest, prefixBefore, prefixAfter };
+}
+
+function lineStartAt(doc: string, pos: number): number {
+  return doc.lastIndexOf("\n", pos - 1) + 1;
+}
+
+function lineEndAt(doc: string, start: number): number {
+  const newline = doc.indexOf("\n", start);
+  return newline === -1 ? doc.length : newline;
+}
+
+/** Prefix the lines a selection touches, keeping indentation and block nesting. */
+function linePrefixEdit(doc: string, from: number, to: number, id: ActionId): Edit {
+  const start = lineStartAt(doc, from);
+  const lastPos = to === from ? from : to - 1;
+  const lastStart = lineStartAt(doc, lastPos);
+  const end = lineEndAt(doc, lastStart);
+
+  if (start === lastStart) {
+    const line = doc.slice(start, end);
+    const parts = parseLine(line);
+    const rewritten = rewriteLine(line, id);
+    if (from !== to) {
+      return { from: start, to: end, insert: rewritten.text, selFrom: start, selTo: start + rewritten.text.length };
+    }
+    // The caret keeps its column in the text by shifting with the prefix.
+    const offset = from - start - parts.indent.length - rewritten.prefixBefore;
+    const caret = Math.min(
+      Math.max(start + parts.indent.length + rewritten.prefixAfter + offset, start),
+      start + rewritten.text.length,
+    );
+    return { from: start, to: end, insert: rewritten.text, selFrom: caret, selTo: caret };
+  }
+
+  const lines = doc.slice(start, end).split("\n");
+  const insert = lines.map((line) => rewriteLine(line, id).text).join("\n");
+  return { from: start, to: end, insert, selFrom: start, selTo: start + insert.length };
+}
+
+/**
+ * Turn one toolbar action into the single change that implements it. Block
+ * insertions belong to a later task and fall through to the unchanged default.
  */
 export function applyAction(doc: string, from: number, to: number, id: ActionId): Edit {
   if (Object.prototype.hasOwnProperty.call(MARKERS, id)) {
@@ -201,5 +336,11 @@ export function applyAction(doc: string, from: number, to: number, id: ActionId)
   }
   if (id === "link") return link(doc, from, to);
   if (id === "image") return image(from, to);
+  if (
+    id === "h1" || id === "h2" || id === "h3" || id === "quote" ||
+    id === "ul" || id === "ol" || id === "task"
+  ) {
+    return linePrefixEdit(doc, from, to, id);
+  }
   return { from, to, insert: doc.slice(from, to), selFrom: from, selTo: to };
 }
