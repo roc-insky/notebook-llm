@@ -329,9 +329,42 @@ function linePrefixEdit(doc: string, from: number, to: number, id: ActionId): Ed
 }
 
 /**
- * Turn one toolbar action into the single change that implements it. Block
- * insertions belong to a later task and fall through to the unchanged default.
+ * A block has to start on its own line, so an insertion point in the middle of
+ * a line needs one newline in front of it. At the start of a line (or of the
+ * document) the block already sits in its own paragraph.
  */
+function padBlock(doc: string, pos: number): string {
+  return pos > 0 && doc[pos - 1] !== "\n" ? "\n" : "";
+}
+
+/** Fence the selection, or leave an empty middle line for the caret to type in. */
+function codeBlock(doc: string, from: number, to: number): Edit {
+  const pad = padBlock(doc, from);
+  const inner = doc.slice(from, to);
+  const start = from + pad.length + 4;
+  if (inner.length === 0) {
+    return { from, to, insert: pad + "```\n\n```", selFrom: start, selTo: start };
+  }
+  return { from, to, insert: pad + "```\n" + inner + "\n```", selFrom: start, selTo: start + inner.length };
+}
+
+const TABLE = "| 列 1 | 列 2 |\n| --- | --- |\n|  |  |";
+
+/** Table gets its three rows with the first header cell selected so it can be typed over. */
+function table(doc: string, from: number, to: number): Edit {
+  const pad = padBlock(doc, from);
+  const start = from + pad.length;
+  return { from, to, insert: pad + TABLE, selFrom: start + 2, selTo: start + 5 };
+}
+
+/** A rule is one line; the caret lands at its end. */
+function rule(doc: string, from: number, to: number): Edit {
+  const insert = padBlock(doc, from) + "---";
+  const end = from + insert.length;
+  return { from, to, insert, selFrom: end, selTo: end };
+}
+
+/** Turn one toolbar action into the single change that implements it. */
 export function applyAction(doc: string, from: number, to: number, id: ActionId): Edit {
   if (Object.prototype.hasOwnProperty.call(MARKERS, id)) {
     return inline(doc, from, to, MARKERS[id as keyof typeof MARKERS]);
@@ -344,5 +377,8 @@ export function applyAction(doc: string, from: number, to: number, id: ActionId)
   ) {
     return linePrefixEdit(doc, from, to, id);
   }
+  if (id === "codeblock") return codeBlock(doc, from, to);
+  if (id === "table") return table(doc, from, to);
+  if (id === "hr") return rule(doc, from, to);
   return { from, to, insert: doc.slice(from, to), selFrom: from, selTo: to };
 }

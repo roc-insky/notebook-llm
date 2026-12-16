@@ -188,3 +188,37 @@ test("CRLF 空行：回车符不被当成缩进（回归）", () => {
   assert.deepEqual(edit, { from: 0, to: 6, insert: "- a\r\n- \r\n- b", selFrom: 0, selTo: 12 });
   assert.equal(doc.slice(0, edit.from) + edit.insert + doc.slice(edit.to), "- a\r\n- \r\n- b");
 });
+
+test("代码块：无选中插入三行，光标在中间空行", () => {
+  assert.deepEqual(applyAction("", 0, 0, "codeblock"),
+    { from: 0, to: 0, insert: "```\n\n```", selFrom: 4, selTo: 4 });
+});
+
+test("代码块：有选中把选区夹进围栏并保持选中", () => {
+  assert.deepEqual(applyAction("x=1", 0, 3, "codeblock"),
+    { from: 0, to: 3, insert: "```\nx=1\n```", selFrom: 4, selTo: 7 });
+});
+
+test("分段中间插入：先补换行，块不粘在上一行", () => {
+  assert.deepEqual(applyAction("上一行", 3, 3, "codeblock"),
+    { from: 3, to: 3, insert: "\n```\n\n```", selFrom: 8, selTo: 8 });
+  assert.deepEqual(applyAction("上一行", 3, 3, "hr"),
+    { from: 3, to: 3, insert: "\n---", selFrom: 7, selTo: 7 });
+});
+
+test("空行里插分隔线不补换行", () => {
+  assert.deepEqual(applyAction("", 0, 0, "hr"),
+    { from: 0, to: 0, insert: "---", selFrom: 3, selTo: 3 });
+});
+
+test("表格：三行模板，光标选中「列 1」", () => {
+  assert.deepEqual(applyAction("", 0, 0, "table"),
+    { from: 0, to: 0, insert: "| 列 1 | 列 2 |\n| --- | --- |\n|  |  |", selFrom: 2, selTo: 5 });
+});
+
+test("块插入后，插入点同一行剩余的文字留在块后面", () => {
+  const doc = "abc";
+  const edit = applyAction(doc, 1, 1, "hr");
+  assert.deepEqual(edit, { from: 1, to: 1, insert: "\n---", selFrom: 5, selTo: 5 });
+  assert.equal(doc.slice(0, edit.from) + edit.insert + doc.slice(edit.to), "a\n---bc");
+});
