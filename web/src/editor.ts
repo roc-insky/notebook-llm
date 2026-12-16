@@ -141,7 +141,9 @@ function start(root: HTMLElement) {
       // （包装后 500ms 内点拆包，重叠区间会被合并）；一次点击 = 一步撤销。
       userEvent: "input.toolbar",
     });
-    if (view.hasFocus) view.focus();
+    // 焦点可能在别处（例如标题输入框）：这次点击把焦点交给编辑器并滚到插入点。
+    // 工具栏按钮的 mousedown 已 preventDefault，编辑器本来有焦点时这里是无害的。
+    view.focus();
   };
 
   const toolbar = document.getElementById("md-toolbar");

@@ -152,18 +152,34 @@ function markerStartsAt(doc: string, pos: number, marker: string): boolean {
 }
 
 /**
+ * A run can only belong to another marker if it can actually open emphasis
+ * there. `**` at the end of the document, or right after a letter, is not a
+ * bold opener — it is just two adjacent `*`, so an empty italic pair can be
+ * taken apart again.
+ */
+function opensEmphasis(doc: string, runStart: number, runLength: number): boolean {
+  const after = doc[runStart + runLength];
+  if (after === undefined || /\s/.test(after)) return false;
+  if (runStart === 0) return true;
+  return /[\s、，。；：！？（）【】《》「」『』"'“”‘’(\[{>]/.test(doc[runStart - 1]);
+}
+
+/**
  * True when the caret sits at the centre of an empty pair, so a second click
  * can take the pair away again. The run must be exactly two markers long and
- * centred on the caret, and it must not itself be a marker of the same
- * character: a run of two `*` is the bold marker, so it is never two adjacent
- * italic halves. Without that clause the empty-pair rule would eat the bold
- * opener of `**x**`.
+ * centred on the caret. A longer same-character run is another marker (two
+ * `*` are the bold marker), so it is vetoed — but only when that run really
+ * reads as an opener: `**x**` keeps its bold actor, while the `**` we just
+ * inserted in an empty line stays a splittable pair.
  */
 function emptyPairAt(doc: string, pos: number, marker: string): boolean {
   const len = marker.length;
   if (doc.slice(pos - len, pos) !== marker || doc.slice(pos, pos + len) !== marker) return false;
   if (runLength(doc, pos - 1) !== 2 * len) return false;
-  return !Object.values(MARKERS).some((m) => m[0] === marker[0] && m.length === 2 * len);
+  const runStart = pos - len;
+  return !Object.values(MARKERS).some(
+    (m) => m[0] === marker[0] && m.length === 2 * len && opensEmphasis(doc, runStart, 2 * len),
+  );
 }
 
 function inline(doc: string, from: number, to: number, marker: string): Edit {
@@ -263,6 +279,7 @@ function parseLine(line: string): LineParts {
 function rewriteLine(line: string, id: ActionId): { text: string; prefixBefore: number; prefixAfter: number } {
   const parts = parseLine(line);
   let { quote, heading, list } = parts;
+  let rest = parts.rest;
   const prefixBefore = quote.length + heading.length + list.length;
 
   const level = HEADING_LEVEL[id];
@@ -275,6 +292,9 @@ function rewriteLine(line: string, id: ActionId): { text: string; prefixBefore: 
     } else {
       heading = target;
       list = "";
+      // `- ## a` parses the heading into `rest` (after the list marker); drop it
+      // so setting a heading does not stack a second prefix.
+      rest = rest.replace(/^#{1,6} /, "");
     }
   } else if (id === "quote") {
     quote = quote === "> " ? "" : "> ";
@@ -288,7 +308,7 @@ function rewriteLine(line: string, id: ActionId): { text: string; prefixBefore: 
   }
 
   const prefixAfter = quote.length + heading.length + list.length;
-  return { text: parts.indent + quote + heading + list + parts.rest, prefixBefore, prefixAfter };
+  return { text: parts.indent + quote + heading + list + rest, prefixBefore, prefixAfter };
 }
 
 function lineStartAt(doc: string, pos: number): number {
@@ -298,6 +318,11 @@ function lineStartAt(doc: string, pos: number): number {
 function lineEndAt(doc: string, start: number): number {
   const newline = doc.indexOf("\n", start);
   return newline === -1 ? doc.length : newline;
+}
+
+/** Text after the insertion point on that line has to move below the block. */
+function padTail(doc: string, to: number): string {
+  return doc.slice(to, lineEndAt(doc, to)).trim() !== "" ? "\n" : "";
 }
 
 /** Prefix the lines a selection touches, keeping indentation and block nesting. */
@@ -340,12 +365,13 @@ function padBlock(doc: string, pos: number): string {
 /** Fence the selection, or leave an empty middle line for the caret to type in. */
 function codeBlock(doc: string, from: number, to: number): Edit {
   const pad = padBlock(doc, from);
+  const tail = padTail(doc, to);
   const inner = doc.slice(from, to);
   const start = from + pad.length + 4;
   if (inner.length === 0) {
-    return { from, to, insert: pad + "```\n\n```", selFrom: start, selTo: start };
+    return { from, to, insert: pad + "```\n\n```" + tail, selFrom: start, selTo: start };
   }
-  return { from, to, insert: pad + "```\n" + inner + "\n```", selFrom: start, selTo: start + inner.length };
+  return { from, to, insert: pad + "```\n" + inner + "\n```" + tail, selFrom: start, selTo: start + inner.length };
 }
 
 const TABLE = "| 列 1 | 列 2 |\n| --- | --- |\n|  |  |";
@@ -354,13 +380,14 @@ const TABLE = "| 列 1 | 列 2 |\n| --- | --- |\n|  |  |";
 function table(doc: string, from: number, to: number): Edit {
   const pad = padBlock(doc, from);
   const start = from + pad.length;
-  return { from, to, insert: pad + TABLE, selFrom: start + 2, selTo: start + 5 };
+  return { from, to, insert: pad + TABLE + padTail(doc, to), selFrom: start + 2, selTo: start + 5 };
 }
 
 /** A rule is one line; the caret lands at its end. */
 function rule(doc: string, from: number, to: number): Edit {
-  const insert = padBlock(doc, from) + "---";
-  const end = from + insert.length;
+  const pad = padBlock(doc, from);
+  const insert = pad + "---" + padTail(doc, to);
+  const end = from + pad.length + 3;
   return { from, to, insert, selFrom: end, selTo: end };
 }
 

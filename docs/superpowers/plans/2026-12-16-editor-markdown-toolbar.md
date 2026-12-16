@@ -362,7 +362,7 @@ const runAction = (id: ActionId) => {
     selection: { anchor: edit.selFrom, head: edit.selTo },
     scrollIntoView: true,
   });
-  if (view.hasFocus) view.focus();
+  view.focus();
 };
 ```
 

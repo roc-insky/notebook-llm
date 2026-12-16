@@ -154,11 +154,27 @@ test("ACTIONS 契约：16 项、工具栏顺序与图标结构", () => {
   }
 });
 
-test("斜体点在空的粗体符号中间：不拆粗体，插一对斜体（R10 锁定）", () => {
+test("斜体点在空的一对符号中间：再点一次拆掉（R10 修订）", () => {
   const doc = "**";
   const edit = applyAction(doc, 1, 1, "italic");
-  assert.deepEqual(edit, { from: 1, to: 1, insert: "**", selFrom: 2, selTo: 2 });
-  assert.equal(doc.slice(0, edit.from) + edit.insert + doc.slice(edit.to), "****");
+  assert.deepEqual(edit, { from: 0, to: 2, insert: "", selFrom: 0, selTo: 0 });
+  assert.equal(doc.slice(0, edit.from) + edit.insert + doc.slice(edit.to), "");
+});
+
+test("斜体点在两侧都是星号、且星号后紧跟文字的位置：不误删（回归）", () => {
+  const doc = "a**bc";
+  const edit = applyAction(doc, 2, 2, "italic");
+  assert.deepEqual(edit, { from: 1, to: 3, insert: "", selFrom: 1, selTo: 1 });
+  assert.equal(doc.slice(0, edit.from) + edit.insert + doc.slice(edit.to), "abc");
+});
+
+test("空文档四种成对动作各点两次都回到空文档", () => {
+  for (const id of ["bold", "italic", "strike", "code"] as const) {
+    const first = applyAction("", 0, 0, id);
+    const doc = first.insert;
+    const second = applyAction(doc, first.selFrom, first.selTo, id);
+    assert.equal(doc.slice(0, second.from) + second.insert + doc.slice(second.to), "", id);
+  }
 });
 
 test("选中整段粗体文字点斜体：包成粗+斜，不降级成斜体（回归）", () => {
@@ -216,9 +232,54 @@ test("表格：三行模板，光标选中「列 1」", () => {
     { from: 0, to: 0, insert: "| 列 1 | 列 2 |\n| --- | --- |\n|  |  |", selFrom: 2, selTo: 5 });
 });
 
-test("块插入后，插入点同一行剩余的文字留在块后面", () => {
+test("同一行剩余的文字被移到块下方", () => {
   const doc = "abc";
   const edit = applyAction(doc, 1, 1, "hr");
-  assert.deepEqual(edit, { from: 1, to: 1, insert: "\n---", selFrom: 5, selTo: 5 });
-  assert.equal(doc.slice(0, edit.from) + edit.insert + doc.slice(edit.to), "a\n---bc");
+  assert.deepEqual(edit, { from: 1, to: 1, insert: "\n---\n", selFrom: 5, selTo: 5 });
+  assert.equal(doc.slice(0, edit.from) + edit.insert + doc.slice(edit.to), "a\n---\nbc");
+});
+
+test("块插入：行尾有文字时补尾换行（代码块/表格/分隔线）", () => {
+  assert.deepEqual(applyAction("abc", 1, 1, "codeblock"),
+    { from: 1, to: 1, insert: "\n```\n\n```\n", selFrom: 6, selTo: 6 });
+  assert.deepEqual(applyAction("abc", 1, 1, "table"),
+    { from: 1, to: 1, insert: "\n| 列 1 | 列 2 |\n| --- | --- |\n|  |  |\n", selFrom: 4, selTo: 7 });
+  assert.deepEqual(applyAction("abcd", 1, 3, "codeblock"),
+    { from: 1, to: 3, insert: "\n```\nbc\n```\n", selFrom: 6, selTo: 8 });
+  assert.deepEqual(applyAction("abcd", 1, 3, "hr"),
+    { from: 1, to: 3, insert: "\n---\n", selFrom: 5, selTo: 5 });
+});
+
+test("块插入：插入点是行尾（文档末尾）时不补尾换行", () => {
+  assert.deepEqual(applyAction("abc", 3, 3, "hr"),
+    { from: 3, to: 3, insert: "\n---", selFrom: 7, selTo: 7 });
+});
+
+test("块插入：行首不补前导换行，行尾有文字补尾换行", () => {
+  assert.deepEqual(applyAction("\nabc", 1, 1, "hr"),
+    { from: 1, to: 1, insert: "---\n", selFrom: 4, selTo: 4 });
+});
+
+test("已有列表下的标题：残留的标题前缀被剥掉，不叠成 ## ##", () => {
+  assert.deepEqual(applyAction("- ## a", 7, 7, "h2"),
+    { from: 0, to: 6, insert: "## a", selFrom: 4, selTo: 4 });
+  assert.deepEqual(applyAction("- ## a", 6, 6, "h2"),
+    { from: 0, to: 6, insert: "## a", selFrom: 4, selTo: 4 });
+});
+
+test("多行都变成任务列表，整块被重新选中", () => {
+  assert.deepEqual(applyAction("- a\n- b", 0, 7, "task"),
+    { from: 0, to: 7, insert: "- [ ] a\n- [ ] b", selFrom: 0, selTo: 15 });
+});
+
+test("非折叠的单行选区加前缀：整行改写并全选中", () => {
+  assert.deepEqual(applyAction("hello", 1, 4, "ul"),
+    { from: 0, to: 5, insert: "- hello", selFrom: 0, selTo: 7 });
+});
+
+test("已勾选的任务再点任务列表：取消勾选", () => {
+  assert.deepEqual(applyAction("- [x] a", 4, 4, "task"),
+    { from: 0, to: 7, insert: "- [ ] a", selFrom: 4, selTo: 4 });
+  assert.deepEqual(applyAction("- [x] a", 0, 7, "task"),
+    { from: 0, to: 7, insert: "- [ ] a", selFrom: 0, selTo: 7 });
 });
