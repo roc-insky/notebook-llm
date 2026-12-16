@@ -24,7 +24,10 @@
   </div>
 
   <div class="panes" id="panes" data-view="write">
-    <div class="pane pane-write"><div class="cm-host" id="cm"></div></div>
+    <div class="pane pane-write">
+      <div class="md-toolbar" id="md-toolbar" role="toolbar" aria-label="Markdown 语法"></div>
+      <div class="cm-host" id="cm"></div>
+    </div>
     <div class="pane pane-read"><iframe id="preview" title="预览" src="/preview-frame?note={{.Note.ID}}"></iframe></div>
   </div>
 </div>

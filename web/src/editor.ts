@@ -17,6 +17,7 @@ import {
   type Anchor,
   type UploadResult,
 } from "./image-paste.ts";
+import { ACTIONS, applyAction, type ActionId } from "./markdown-toolbar.ts";
 
 const SAVE_DELAY = 800;
 const PREVIEW_DELAY = 350;
@@ -105,6 +106,11 @@ function start(root: HTMLElement) {
         syntaxHighlighting(highlightStyle),
         placeholder("开始写。"),
         keymap.of([
+          // defaultKeymap 把 Mod-i 绑成了 selectParentSyntax（选父级语法节点）。
+          // 同一个 keymap 里先列出的绑定先试，所以这三条排在它前面，⌘I 才是斜体。
+          { key: "Mod-b", run: () => (runAction("bold"), true) },
+          { key: "Mod-i", run: () => (runAction("italic"), true) },
+          { key: "Mod-k", run: () => (runAction("link"), true) },
           ...defaultKeymap,
           ...historyKeymap,
           indentWithTab,
@@ -122,6 +128,33 @@ function start(root: HTMLElement) {
     }),
     parent: cmHost,
   });
+
+  const runAction = (id: ActionId) => {
+    if (view.composing) return; // 输入法组字中途不动文档
+    const sel = view.state.selection.main;
+    const edit = applyAction(view.state.doc.toString(), sel.from, sel.to, id);
+    view.dispatch({
+      changes: { from: edit.from, to: edit.to, insert: edit.insert },
+      selection: { anchor: edit.selFrom, head: edit.selTo },
+      scrollIntoView: true,
+    });
+    if (view.hasFocus) view.focus();
+  };
+
+  const toolbar = document.getElementById("md-toolbar");
+  if (toolbar) {
+    toolbar.innerHTML = ACTIONS.map(
+      (a) =>
+        `<button type="button" class="md-btn" data-md="${a.id}" title="${a.title}" aria-label="${a.label}"><span aria-hidden="true">${a.icon}</span></button>`,
+    ).join("");
+    // 点按钮不能让编辑器失焦：sel 和光标都要留着。
+    toolbar.addEventListener("mousedown", (event) => event.preventDefault());
+    toolbar.addEventListener("click", (event) => {
+      const button = (event.target as HTMLElement).closest<HTMLButtonElement>("button[data-md]");
+      const id = button?.dataset.md as ActionId | undefined;
+      if (id) runAction(id);
+    });
+  }
 
   const pendingAnchors: Anchor[] = [];
 
