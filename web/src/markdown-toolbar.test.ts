@@ -153,3 +153,38 @@ test("ACTIONS 契约：16 项、工具栏顺序与图标结构", () => {
     );
   }
 });
+
+test("斜体点在空的粗体符号中间：不拆粗体，插一对斜体（R10 锁定）", () => {
+  const doc = "**";
+  const edit = applyAction(doc, 1, 1, "italic");
+  assert.deepEqual(edit, { from: 1, to: 1, insert: "**", selFrom: 2, selTo: 2 });
+  assert.equal(doc.slice(0, edit.from) + edit.insert + doc.slice(edit.to), "****");
+});
+
+test("选中整段粗体文字点斜体：包成粗+斜，不降级成斜体（回归）", () => {
+  const doc = "**a**";
+  const edit = applyAction(doc, 0, 5, "italic");
+  assert.deepEqual(edit, { from: 0, to: 5, insert: "***a***", selFrom: 1, selTo: 6 });
+  assert.equal(doc.slice(0, edit.from) + edit.insert + doc.slice(edit.to), "***a***");
+});
+
+test("行首就是换行符：光标在第一行，不跳到第二行（回归）", () => {
+  const doc = "\nabc";
+  const edit = applyAction(doc, 0, 0, "ul");
+  assert.deepEqual(edit, { from: 0, to: 0, insert: "- ", selFrom: 2, selTo: 2 });
+  assert.equal(doc.slice(0, edit.from) + edit.insert + doc.slice(edit.to), "- \nabc");
+});
+
+test("文档只有一个换行符：引用插在第一行，不插到换行之后（回归）", () => {
+  const doc = "\n";
+  const edit = applyAction(doc, 0, 0, "quote");
+  assert.deepEqual(edit, { from: 0, to: 0, insert: "> ", selFrom: 2, selTo: 2 });
+  assert.equal(doc.slice(0, edit.from) + edit.insert + doc.slice(edit.to), "> \n");
+});
+
+test("CRLF 空行：回车符不被当成缩进（回归）", () => {
+  const doc = "a\r\n\r\nb";
+  const edit = applyAction(doc, 0, 6, "ul");
+  assert.deepEqual(edit, { from: 0, to: 6, insert: "- a\r\n- \r\n- b", selFrom: 0, selTo: 12 });
+  assert.equal(doc.slice(0, edit.from) + edit.insert + doc.slice(edit.to), "- a\r\n- \r\n- b");
+});

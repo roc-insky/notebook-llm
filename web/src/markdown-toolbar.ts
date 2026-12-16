@@ -191,8 +191,10 @@ function inline(doc: string, from: number, to: number, marker: string): Edit {
     };
   }
 
-  // Selection that already includes the pair: strip the inner pair.
-  if (inner.length >= 2 * len && inner.startsWith(marker) && inner.endsWith(marker)) {
+  // Selection that already includes the pair: strip the inner pair. The gate
+  // uses the same run-length helpers, so a selection covering a longer run
+  // (e.g. bold while italic is asked for) is wrapped instead of restyled.
+  if (inner.length >= 2 * len && markerStartsAt(doc, from, marker) && markerEndsAt(doc, to, marker)) {
     const stripped = inner.slice(len, inner.length - len);
     return { from, to, insert: stripped, selFrom: from, selTo: from + stripped.length };
   }
@@ -228,7 +230,7 @@ const HEADING_LEVEL: Partial<Record<ActionId, number>> = { h1: 1, h2: 2, h3: 3 }
 const LIST_TARGET: Partial<Record<ActionId, string>> = { ul: "- ", ol: "1. ", task: "- [ ] " };
 
 function parseLine(line: string): LineParts {
-  const indent = /^\s*/.exec(line)![0];
+  const indent = /^[ \t]*/.exec(line)![0];
   let rest = line.slice(indent.length);
   let quote = "";
   if (rest.startsWith("> ")) {
@@ -290,7 +292,7 @@ function rewriteLine(line: string, id: ActionId): { text: string; prefixBefore: 
 }
 
 function lineStartAt(doc: string, pos: number): number {
-  return doc.lastIndexOf("\n", pos - 1) + 1;
+  return pos === 0 ? 0 : doc.lastIndexOf("\n", pos - 1) + 1;
 }
 
 function lineEndAt(doc: string, start: number): number {
