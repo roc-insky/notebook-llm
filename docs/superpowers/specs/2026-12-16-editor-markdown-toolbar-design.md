@@ -1,6 +1,6 @@
 # 编辑器左侧的 Markdown 语法工具栏 — 设计
 
-状态：待批准
+状态：已批准
 日期：2026-12-16
 关联：编辑器 `web/src/editor.ts`、编辑器模板 `web/templates/editor.html`、样式 `web/src/app.css`、构建 `web/build.mjs`
 
