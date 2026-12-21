@@ -98,7 +98,7 @@ curl -sS https://notebook.example/s/<token>/assets/<name>
 ```sh
 # 标签目录（q 可选，子串匹配）
 curl -sS -b /tmp/nb.cookies 'https://notebook.example/api/tags?q=读'
-# → {"items":[{"id":"tg_...","name":"读书"}]}
+# → {"items":[{"id":"<tagID>","name":"读书"}]}
 
 curl -sS -b /tmp/nb.cookies -H 'Content-Type: application/json' \
   -d '{"name":"读书"}' https://notebook.example/api/tags
@@ -113,7 +113,7 @@ curl -sS -b /tmp/nb.cookies -X DELETE https://notebook.example/api/tags/<tagID>
 
 ```json
 {"error":{"code":"tag_exposure_confirmation_required","message":"..."},
- "confirmation":"...","tags":[{"id":"tg_...","name":"读书","lifetimes":["30m","long"]}]}
+ "confirmation":"...","tags":[{"id":"<tagID>","name":"读书","lifetimes":["30m","long"]}]}
 ```
 
 客户端必须展示服务端返回的 `tags`（标签名与链接类型），确认后用同一个请求加 `X-Tag-Exposure-Confirmation: <confirmation>` 重试；`confirmation` 是一次性的，绑定这次改动范围和当前有效链接。如果期间链接范围变了，重试会拿到新的 409，需要重新向用户确认。如果只是撤销/过期了一部分链接、公开范围变小，服务端仍会接受原来的确认。不涉及已分享标签的正文保存永远不会触发确认。
@@ -124,11 +124,11 @@ curl -sS -b /tmp/nb.cookies -X DELETE https://notebook.example/api/tags/<tagID>
 # 生成，lifetime 必填：30m 或 long（管理页面默认选 30m）
 curl -sS -b /tmp/nb.cookies -H 'Content-Type: application/json' \
   -d '{"lifetime":"long"}' https://notebook.example/api/tags/<tagID>/shares
-# → {"id":"ts_...","url":"https://notebook.example/collections/<token>/",
+# → {"id":"<shareID>","url":"https://notebook.example/collections/<token>/",
 #    "path":"/collections/<token>/","createdAt":"...","expiresAt":null}
 
 curl -sS -b /tmp/nb.cookies https://notebook.example/api/tags/<tagID>/shares
-# → {"items":[{"id":"ts_...","lifetime":"long","createdAt":"...","expiresAt":null}]}
+# → {"items":[{"id":"<shareID>","lifetime":"long","createdAt":"...","expiresAt":null}]}
 
 curl -sS -b /tmp/nb.cookies -X DELETE \
   https://notebook.example/api/tags/<tagID>/shares/<shareID>
@@ -137,7 +137,7 @@ curl -sS -b /tmp/nb.cookies -X POST \
 ```
 
 - 公开地址是 `/collections/<token>/`，单篇是 `/collections/<token>/notes/<id>/`，资源在 `/collections/<token>/notes/<id>/assets/<name>`；不需要账号。
-- **动态公开**：合集列出该标签下当前所有未删除的笔记（按时间倒序分页）。链接发出后，把新笔记加入这个标签、或把笔记从标签移除，都会立刻反映在公开页面上，不需要重新生成链接；编辑标题或正文也会立即生效。
+- **动态公开**：合集列出该标签下当前所有未删除的笔记（按时间倒序分页）。链接发出后，把新笔记加入这个标签、或把笔记从标签移除，都会立刻反映在公开页面上，不需要重新生成链接。标题或正文保存后，单篇页面在新版渲染完成前会暂时返回 503，不会继续展示旧内容；此时旧资源也不可访问。只改标签不会使仍属于该合集的笔记重新等待渲染。合集只提供渲染结果中引用的 `assets/<name>` 相对路径；请使用上传时生成的 Markdown 链接。
 - 完整的 `url`/`path`（含 `token`）只在生成或替换的响应里出现一次，之后列表里只有 id、类型、创建时间和到期时间；库里只存 token 的 SHA-256。链接一旦关闭页面就无法再查看，只能重新生成或替换；服务端无法找回旧链接。页面上「替换旧链接」会原子地撤销指定的一条长期链接并生成新链接；替换成功会返回完整新链接，失败时以刷新后的链接列表为准（例如旧链接已失效、已撤销或不是长期链接时返回 409/404），不要假设旧地址仍然可用。替换成功后旧地址立即失效，需要把新地址重新发给收件人。
 - 30m 链接在到期时间后失效；long 链接不自动到期。到期、单独撤销、删除标签、删除/移走笔记都会让对应地址返回 404。仅把笔记从标签移除即可让它从合集消失（连同单篇地址和资源）。
 - 合集响应带 `Cache-Control: no-store` 和 `Referrer-Policy: no-referrer`，页面里也有 `no-referrer` 的 referrer meta。应用自身不记录请求行，也不把完整 token 写进日志或页面；但**入口层代理的访问日志会记录原始 URL**，生产部署必须按 deploy/README.md 的清单关闭或脱敏 `/collections/` 与 `/s/` 路径的访问日志。
