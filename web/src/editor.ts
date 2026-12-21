@@ -18,11 +18,11 @@ import {
   type UploadResult,
 } from "./image-paste.ts";
 import { ACTIONS, applyAction, type ActionId } from "./markdown-toolbar.ts";
-import { confirmExposure, sameTagSet, sharedLabels } from "./tag-state.ts";
+import { confirmExposure, sharedLabels } from "./tag-state.ts";
 import {
   createSaveController,
   readStoredDraft,
-  storedDraftTagIds,
+  resolveEditorStartup,
   type SaveController,
 } from "./editor-sync.ts";
 
@@ -50,7 +50,7 @@ if (root) start(root);
 function start(root: HTMLElement) {
   const noteId = root.dataset.noteId ?? "";
   const nonce = root.dataset.nonce ?? "";
-  const initialRevision = Number(root.dataset.revision ?? "0") || 0;
+  const serverRevision = Number(root.dataset.revision ?? "0") || 0;
 
   const titleInput = document.getElementById("note-title") as HTMLInputElement;
   const stateEl = document.getElementById("save-state") as HTMLElement;
@@ -102,7 +102,6 @@ function start(root: HTMLElement) {
       // 服务端渲染的 JSON 异常时退回空状态，不阻断正文编辑。
     }
   }
-  let initialPendingTagIds = [...initialSavedTagIds];
   const tagNames = new Map<string, string>();
   for (const chip of Array.from(document.querySelectorAll<HTMLElement>("#tag-chips [data-tag-chip]"))) {
     const id = chip.dataset.tagChip ?? "";
@@ -111,18 +110,28 @@ function start(root: HTMLElement) {
   }
 
   const draftKey = `note-draft-${noteId}`;
-
+  const serverTitle = titleInput.value;
   const draft = readStoredDraft(localStorage, draftKey);
-  const draftTagIds = storedDraftTagIds(draft, initialSavedTagIds);
-  const bodyDraftDiffers = draft !== null && (draft.body !== serverBody || draft.title !== titleInput.value);
-  const tagDraftDiffers = draft !== null && !sameTagSet(draftTagIds, initialSavedTagIds);
-  const draftDiffers = bodyDraftDiffers || tagDraftDiffers;
-
-  if (draftDiffers && draft) {
-    titleInput.value = draft.title;
-    initialPendingTagIds = [...draftTagIds];
+  const startup = resolveEditorStartup({
+    draft,
+    serverRevision,
+    serverTitle,
+    serverBody,
+    serverSavedTagIds: initialSavedTagIds,
+    serverSharedTagIds: initialSharedTagIds,
+  });
+  titleInput.value = startup.title;
+  const initialPendingTagIds = startup.pendingTagIds;
+  const initialBaseTagIds = startup.baseTagIds;
+  const bodyDraftDiffers = startup.bodyDirty;
+  const initialBody = startup.body;
+  if (startup.discardDraft) {
+    try {
+      localStorage.removeItem(draftKey);
+    } catch {
+      // Storage may be unavailable; the clean server state is already applied.
+    }
   }
-  const initialBody = draftDiffers && draft ? draft.body : serverBody;
 
   const view = new EditorView({
     state: EditorState.create({
@@ -442,8 +451,8 @@ function start(root: HTMLElement) {
         : "";
     bannerDetail.textContent =
       current > 0
-        ? `服务器上是第 ${current} 版${serverTitle !== "" ? `「${serverTitle}」` : ""}，你的文字还在。`
-        : "服务器上的版本更新了，你的文字还在。";
+        ? `服务器上是第 ${current} 版${serverTitle !== "" ? `「${serverTitle}」` : ""}。你的未保存内容还在；在明确覆盖前不会自动保存，标签改动会合并服务器上新增的标签。`
+        : "服务器上的版本更新了。你的未保存内容还在；在明确覆盖前不会自动保存，标签改动会合并服务器上新增的标签。";
     banner.hidden = false;
   };
 
@@ -829,11 +838,13 @@ function start(root: HTMLElement) {
 
   sync = createSaveController({
     noteId,
-    revision: initialRevision,
-    savedTagIds: initialSavedTagIds,
-    sharedTagIds: initialSharedTagIds,
+    revision: startup.revision,
+    savedTagIds: startup.savedTagIds,
+    sharedTagIds: startup.sharedTagIds,
     pendingTagIds: initialPendingTagIds,
+    baseTagIds: initialBaseTagIds,
     bodyDirty: bodyDraftDiffers,
+    conflict: startup.conflict,
     draftKey,
     storage: localStorage,
     fetch: (url, init) => fetch(url, init),
@@ -1052,7 +1063,10 @@ function start(root: HTMLElement) {
   updateWordCount();
   renderTagChips();
   renderTagBanner();
-  if (sync.isBodyDirty()) {
+  if (startup.conflict) {
+    showConflict({ currentRevision: startup.serverRevision, title: serverTitle });
+    setState("dirty", "未保存", "这一版在别处改过");
+  } else if (sync.isBodyDirty()) {
     setState("dirty", "未保存");
   } else if (sync.tagsDiffer()) {
     setState("dirty", "标签未保存");

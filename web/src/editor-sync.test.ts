@@ -2,7 +2,9 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
 	createSaveController,
+	mergeTagIntent,
 	readStoredDraft,
+	resolveEditorStartup,
 	storedDraftTagIds,
 } from "./editor-sync.ts";
 
@@ -39,7 +41,9 @@ type HarnessOptions = {
 	savedTagIds?: string[];
 	sharedTagIds?: string[];
 	pendingTagIds?: string[];
+	baseTagIds?: string[];
 	bodyDirty?: boolean;
+	conflict?: boolean;
 	title?: string;
 	body?: string;
 	storage?: ReturnType<typeof memoryStorage>;
@@ -75,7 +79,9 @@ function harness(options: HarnessOptions) {
 		savedTagIds: options.savedTagIds ?? ["a"],
 		sharedTagIds: options.sharedTagIds ?? [],
 		pendingTagIds: options.pendingTagIds ?? options.savedTagIds ?? ["a"],
+		baseTagIds: options.baseTagIds ?? options.savedTagIds ?? ["a"],
 		bodyDirty: options.bodyDirty ?? false,
+		conflict: options.conflict ?? false,
 		draftKey: "note-draft-n1",
 		storage,
 		fetch: fetchImpl,
@@ -394,4 +400,304 @@ test("unload and force body saves never carry tagIds, and body-only unload draft
 	const force = h.calls[1];
 	assert.deepEqual(force.body, { title: "标题", body: "新正文" });
 	assert.deepEqual(Object.keys(force.body).sort(), ["body", "title"]);
+});
+
+
+test("startup restores tag-only intent, ignores its stale title/body snapshot, and preserves the stale base revision", () => {
+	const draft = {
+		title: "旧标题",
+		body: "旧正文",
+		baseRevision: 1,
+		savedAt: 10,
+		bodyIntent: false,
+		tagIds: ["a", "b"],
+		baseTagIds: ["a"],
+	};
+	const startup = resolveEditorStartup({
+		draft,
+		serverRevision: 3,
+		serverTitle: "新标题",
+		serverBody: "另一台改的正文",
+		serverSavedTagIds: ["a"],
+		serverSharedTagIds: ["a"],
+	});
+	assert.equal(startup.bodyDirty, false);
+	assert.equal(startup.tagDirty, true);
+	assert.equal(startup.conflict, true);
+	assert.equal(startup.revision, 1);
+	assert.equal(startup.serverRevision, 3);
+	assert.equal(startup.title, "新标题");
+	assert.equal(startup.body, "另一台改的正文");
+	assert.deepEqual(startup.pendingTagIds, ["a", "b"]);
+	assert.deepEqual(startup.baseTagIds, ["a"]);
+	assert.deepEqual(startup.savedTagIds, ["a"]);
+	assert.equal(startup.discardDraft, false);
+});
+
+test("startup keeps legacy body-only drafts compatible and detects a stale body draft", () => {
+	const fresh = resolveEditorStartup({
+		draft: { title: "我的标题", body: "我的正文", baseRevision: 2, savedAt: 1 },
+		serverRevision: 2,
+		serverTitle: "服务器标题",
+		serverBody: "服务器正文",
+		serverSavedTagIds: ["a"],
+		serverSharedTagIds: [],
+	});
+	assert.equal(fresh.bodyDirty, true);
+	assert.equal(fresh.tagDirty, false);
+	assert.equal(fresh.conflict, false);
+	assert.equal(fresh.revision, 2);
+	assert.equal(fresh.title, "我的标题");
+	assert.equal(fresh.body, "我的正文");
+	assert.deepEqual(fresh.pendingTagIds, ["a"]);
+
+	const stale = resolveEditorStartup({
+		draft: { title: "我的标题", body: "我的正文", baseRevision: 1, savedAt: 1 },
+		serverRevision: 2,
+		serverTitle: "服务器标题",
+		serverBody: "服务器正文",
+		serverSavedTagIds: ["a"],
+		serverSharedTagIds: [],
+	});
+	assert.equal(stale.bodyDirty, true);
+	assert.equal(stale.conflict, true);
+	assert.equal(stale.revision, 1);
+	assert.equal(stale.title, "我的标题");
+	assert.equal(stale.body, "我的正文");
+	assert.equal(stale.discardDraft, false);
+});
+
+test("startup does nothing with a clean draft", () => {
+	const startup = resolveEditorStartup({
+		draft: { title: "标题", body: "正文", baseRevision: 2, savedAt: 1, bodyIntent: true },
+		serverRevision: 2,
+		serverTitle: "标题",
+		serverBody: "正文",
+		serverSavedTagIds: ["a"],
+		serverSharedTagIds: [],
+	});
+	assert.equal(startup.bodyDirty, false);
+	assert.equal(startup.tagDirty, false);
+	assert.equal(startup.conflict, false);
+	assert.equal(startup.revision, 2);
+	assert.equal(startup.title, "标题");
+	assert.equal(startup.body, "正文");
+	assert.deepEqual(startup.pendingTagIds, ["a"]);
+	assert.equal(startup.discardDraft, true);
+});
+
+test("mergeTagIntent applies a local delta without dropping tags added by another tab", () => {
+	assert.deepEqual(mergeTagIntent(["a"], ["a", "c"], ["a", "b"]), ["a", "b", "c"]);
+	assert.deepEqual(mergeTagIntent(["a", "b"], ["a", "b", "c"], ["b"]), ["b", "c"]);
+	assert.deepEqual(mergeTagIntent(["a"], ["a", "b"], ["a"]), ["a", "b"]);
+});
+
+test("tag-only drafts write an explicit body intent without a body snapshot", () => {
+	const h = harness({
+		savedTagIds: ["a"],
+		pendingTagIds: ["a"],
+		bodyDirty: false,
+		title: "服务器标题",
+		body: "服务器正文",
+		handler: () => {
+			throw new Error("no requests expected");
+		},
+	});
+	h.controller.setPendingTagIds(["a", "b"]);
+	h.controller.writeDraft();
+	const raw = JSON.parse(h.storage.getItem("note-draft-n1") ?? "{}");
+	assert.equal(raw.bodyIntent, false);
+	assert.equal("title" in raw, false);
+	assert.equal("body" in raw, false);
+	assert.deepEqual(raw.tagIds, ["a", "b"]);
+	assert.deepEqual(raw.baseTagIds, ["a"]);
+	const reread = readStoredDraft(h.storage, "note-draft-n1");
+	assert.ok(reread);
+	assert.equal(reread.bodyIntent, false);
+	assert.equal(reread.body, undefined);
+	assert.deepEqual(reread.tagIds, ["a", "b"]);
+
+	h.controller.markBodyEdited();
+	h.controller.writeDraft();
+	const withBody = JSON.parse(h.storage.getItem("note-draft-n1") ?? "{}");
+	assert.equal(withBody.bodyIntent, true);
+	assert.equal(withBody.title, "服务器标题");
+	assert.equal(withBody.body, "服务器正文");
+	assert.deepEqual(withBody.tagIds, ["a", "b"]);
+});
+
+test("a stale conflict writes the draft but blocks the unload keepalive until explicit resolution", async () => {
+	const h = harness({
+		bodyDirty: true,
+		savedTagIds: ["a"],
+		pendingTagIds: ["a", "b"],
+		title: "本地标题",
+		body: "本地正文",
+		handler: (call) => {
+			if (call.init?.method === "PUT") return json(412, { currentRevision: 5, title: "服务器标题" });
+			if (call.url === "/api/notes/n1") return json(200, { tagIds: ["a"], sharedTagIds: [] });
+			throw new Error(`unexpected request ${call.url}`);
+		},
+	});
+	await h.controller.runSave(false);
+	await settle();
+	assert.equal(h.controller.isConflict(), true);
+	const putsBefore = h.calls.filter((call) => call.init?.method === "PUT").length;
+	await h.controller.flushOnHide();
+	const putsAfter = h.calls.filter((call) => call.init?.method === "PUT").length;
+	assert.equal(putsAfter, putsBefore);
+	assert.equal(h.controller.isConflict(), true);
+	const draft = readStoredDraft(h.storage, "note-draft-n1");
+	assert.ok(draft);
+	assert.equal(draft.body, "本地正文");
+	assert.deepEqual(draft.tagIds, ["a", "b"]);
+});
+
+test("resolving a tag-only conflict merges the local delta into latest tags with CAS and keeps the exposure challenge", async () => {
+	let puts = 0;
+	let confirmCalls = 0;
+	const h = harness({
+		savedTagIds: ["a"],
+		pendingTagIds: ["a", "b"],
+		bodyDirty: false,
+		title: "服务器标题",
+		body: "服务器正文",
+		confirm: async () => {
+			confirmCalls += 1;
+			return true;
+		},
+		handler: (call) => {
+			if (call.init?.method === "PUT") {
+				puts += 1;
+				if (puts === 1) return json(412, { currentRevision: 2, title: "服务器标题" });
+				if (call.headers["X-Tag-Exposure-Confirmation"] === "c1") {
+					return json(200, { revision: 3, tagIds: ["a", "b", "c"], sharedTagIds: ["c"] });
+				}
+				return json(409, {
+					error: { code: "tag_exposure_confirmation_required", message: "confirm" },
+					confirmation: "c1",
+					tags: [{ id: "c", name: "合集", lifetimes: ["30m", "long"] }],
+				});
+			}
+			if (call.url === "/api/notes/n1") return json(200, { revision: 2, tagIds: ["a", "c"], sharedTagIds: ["c"] });
+			throw new Error(`unexpected request ${call.url}`);
+		},
+	});
+	await h.controller.runSave(false);
+	await settle();
+	assert.equal(h.controller.isConflict(), true);
+
+	await h.controller.runSave(true, true);
+	await settle();
+
+	const putCalls = h.calls.filter((call) => call.init?.method === "PUT");
+	assert.deepEqual(putCalls[0].body, { revision: 1, tagIds: ["a", "b"] });
+	assert.deepEqual(putCalls[1].body, { revision: 2, tagIds: ["a", "b", "c"] });
+	assert.deepEqual(Object.keys(putCalls[1].body).sort(), ["revision", "tagIds"]);
+	assert.deepEqual(putCalls[2].body, { revision: 2, tagIds: ["a", "b", "c"] });
+	assert.equal(putCalls[2].headers["X-Tag-Exposure-Confirmation"], "c1");
+	assert.equal(confirmCalls, 1);
+	assert.equal(h.calls.some((call) => call.init?.method === "PUT" && call.body?.tagIds === undefined), false);
+	assert.deepEqual(h.controller.savedTagIds, ["a", "b", "c"]);
+	assert.deepEqual(h.controller.pendingTagIds, ["a", "b", "c"]);
+	assert.equal(h.controller.isConflict(), false);
+	assert.equal(h.controller.revision, 3);
+});
+
+test("overwriting a body conflict applies the local tag delta on top of tags another tab added", async () => {
+	const h = harness({
+		bodyDirty: true,
+		savedTagIds: ["a"],
+		pendingTagIds: ["a", "b"],
+		title: "本地标题",
+		body: "本地正文",
+		handler: (call) => {
+			if (call.init?.method === "PUT") {
+				if (call.url.includes("force=1")) {
+					return json(200, { revision: 3, tagIds: ["a", "c"], sharedTagIds: [] });
+				}
+				if (call.body?.tagIds !== undefined) {
+					return json(200, { revision: 4, tagIds: ["a", "b", "c"], sharedTagIds: [] });
+				}
+				return json(412, { currentRevision: 2, title: "服务器标题" });
+			}
+			if (call.url === "/api/notes/n1") return json(200, { tagIds: ["a", "c"], sharedTagIds: [] });
+			throw new Error(`unexpected request ${call.url}`);
+		},
+	});
+	await h.controller.runSave(false);
+	await settle();
+	assert.equal(h.controller.isConflict(), true);
+
+	await h.controller.runSave(true, true);
+	await settle();
+
+	const force = h.calls.find((call) => call.url.includes("force=1"));
+	assert.ok(force);
+	assert.deepEqual(force.body, { title: "本地标题", body: "本地正文" });
+	const tagPut = h.calls.find((call) => call.init?.method === "PUT" && call.body?.tagIds !== undefined);
+	assert.ok(tagPut);
+	assert.deepEqual(tagPut.body, { revision: 3, tagIds: ["a", "b", "c"] });
+	assert.deepEqual(h.controller.savedTagIds, ["a", "b", "c"]);
+	assert.equal(h.controller.isConflict(), false);
+});
+
+test("a reloaded stale tag draft blocks normal saves and unload until an explicit merge with latest tags", async () => {
+	const storage = memoryStorage();
+	const draft = {
+		baseRevision: 1,
+		savedAt: 1,
+		bodyIntent: false,
+		tagIds: ["a", "b"],
+		baseTagIds: ["a"],
+	};
+	storage.setItem("note-draft-n1", JSON.stringify(draft));
+	const startup = resolveEditorStartup({
+		draft,
+		serverRevision: 2,
+		serverTitle: "服务器标题",
+		serverBody: "服务器正文",
+		serverSavedTagIds: ["a", "c"],
+		serverSharedTagIds: ["c"],
+	});
+	assert.equal(startup.conflict, true);
+	assert.equal(startup.bodyDirty, false);
+	const calls: Call[] = [];
+	const controller = createSaveController({
+		noteId: "n1",
+		revision: startup.revision,
+		savedTagIds: startup.savedTagIds,
+		sharedTagIds: startup.sharedTagIds,
+		pendingTagIds: startup.pendingTagIds,
+		baseTagIds: startup.baseTagIds,
+		bodyDirty: startup.bodyDirty,
+		conflict: startup.conflict,
+		draftKey: "note-draft-n1",
+		storage,
+		fetch: async (url: string, init?: RequestInit) => {
+			const body = typeof init?.body === "string" ? JSON.parse(init.body) : undefined;
+			const headers = (init?.headers ?? {}) as Record<string, string>;
+			const call = { url, init, body, headers };
+			calls.push(call);
+			if (init?.method === "PUT") return json(200, { revision: 3, tagIds: ["a", "b", "c"], sharedTagIds: [] });
+			if (url === "/api/notes/n1") return json(200, { revision: 2, tagIds: ["a", "c"], sharedTagIds: ["c"] });
+			throw new Error(`unexpected request ${url}`);
+		},
+		confirm: async () => true,
+		getTitle: () => "服务器标题",
+		getBody: () => "服务器正文",
+	});
+	await controller.runSave(false);
+	await controller.flushOnHide();
+	assert.equal(calls.length, 0);
+
+	await controller.runSave(true, true);
+	await settle();
+	const puts = calls.filter((call) => call.init?.method === "PUT");
+	assert.equal(puts.length, 1);
+	assert.deepEqual(puts[0].body, { revision: 2, tagIds: ["a", "b", "c"] });
+	assert.deepEqual(controller.savedTagIds, ["a", "b", "c"]);
+	assert.deepEqual(controller.pendingTagIds, ["a", "b", "c"]);
+	assert.equal(controller.isConflict(), false);
+	assert.deepEqual(controller.sharedTagIds, []);
 });

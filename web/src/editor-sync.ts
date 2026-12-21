@@ -41,11 +41,16 @@ export type FetchInit = {
 export type FetchLike = (url: string, init?: FetchInit) => Promise<FetchResponse>;
 
 export type Draft = {
-  title: string;
-  body: string;
+  title?: string;
+  body?: string;
   baseRevision: number;
   savedAt: number;
+  // New drafts always say whether the body (title/body) is part of the local
+  // intent. Tag-only drafts carry no title/body snapshot at all. Legacy drafts
+  // written before this flag existed are inferred from the snapshot.
+  bodyIntent?: boolean;
   tagIds?: string[];
+  baseTagIds?: string[];
 };
 
 export type SaveState = "dirty" | "saving" | "saved" | "error";
@@ -56,7 +61,9 @@ export type SaveControllerOptions = {
   savedTagIds: string[];
   sharedTagIds: string[];
   pendingTagIds: string[];
+  baseTagIds?: string[];
   bodyDirty: boolean;
+  conflict?: boolean;
   draftKey: string;
   storage: StorageLike;
   fetch: FetchLike;
@@ -138,14 +145,22 @@ export function readStoredDraft(storage: StorageLike, key: string): Draft | null
     if (!raw) return null;
     const parsed = JSON.parse(raw) as Partial<Draft> | null;
     if (typeof parsed !== "object" || parsed === null) return null;
-    if (typeof parsed.body !== "string") return null;
+    const bodyIntent = typeof parsed.bodyIntent === "boolean" ? parsed.bodyIntent : undefined;
+    const hasBody = typeof parsed.body === "string";
+    // A new tag-only draft has bodyIntent=false and no body snapshot. Legacy
+    // drafts always stored the snapshot and have no bodyIntent flag.
+    if (bodyIntent === undefined && !hasBody) return null;
+    if (bodyIntent !== false && !hasBody) return null;
     const tagIds = Array.isArray(parsed.tagIds) ? stringArray(parsed.tagIds) : undefined;
+    const baseTagIds = Array.isArray(parsed.baseTagIds) ? stringArray(parsed.baseTagIds) : undefined;
     return {
-      title: typeof parsed.title === "string" ? parsed.title : "",
-      body: parsed.body,
+      ...(typeof parsed.title === "string" ? { title: parsed.title } : {}),
+      ...(hasBody ? { body: parsed.body as string } : {}),
       baseRevision: typeof parsed.baseRevision === "number" ? parsed.baseRevision : 0,
       savedAt: typeof parsed.savedAt === "number" ? parsed.savedAt : 0,
+      ...(bodyIntent !== undefined ? { bodyIntent } : {}),
       ...(tagIds !== undefined ? { tagIds } : {}),
+      ...(baseTagIds !== undefined ? { baseTagIds } : {}),
     };
   } catch {
     return null;
@@ -167,17 +182,27 @@ export function writeStoredDraft(
     body: string;
     baseRevision: number;
     savedAt: number;
+    bodyDirty: boolean;
     savedTagIds: readonly string[];
+    baseTagIds: readonly string[];
     pendingTagIds: readonly string[];
   },
 ): void {
   const draft: Draft = {
-    title: value.title,
-    body: value.body,
     baseRevision: value.baseRevision,
     savedAt: value.savedAt,
+    bodyIntent: value.bodyDirty,
   };
-  if (!sameTagSet(value.pendingTagIds, value.savedTagIds)) draft.tagIds = [...value.pendingTagIds];
+  // Only a body edit owns title/body. A tag-only draft keeps no snapshot, so
+  // reloading it can never replay stale text over a newer server revision.
+  if (value.bodyDirty) {
+    draft.title = value.title;
+    draft.body = value.body;
+  }
+  if (!sameTagSet(value.pendingTagIds, value.savedTagIds)) {
+    draft.tagIds = [...value.pendingTagIds];
+    draft.baseTagIds = [...value.baseTagIds];
+  }
   try {
     storage.setItem(key, JSON.stringify(draft));
   } catch {
@@ -191,6 +216,110 @@ export function clearStoredDraft(storage: StorageLike, key: string): void {
   } catch {
     // Nothing useful to do when storage is unavailable.
   }
+}
+
+// mergeTagIntent applies the user's intentional tag delta (pending relative
+// to base) on top of the latest server tag set. Tags the user never touched
+// stay as the server has them, so resolving a conflict cannot silently drop a
+// tag another tab added. The result is sorted to match the server's tag order.
+export function mergeTagIntent(
+  base: readonly string[],
+  latest: readonly string[],
+  pending: readonly string[],
+): string[] {
+  const baseSet = new Set(base);
+  const pendingSet = new Set(pending);
+  const out: string[] = [];
+  for (const id of latest) {
+    if (baseSet.has(id) && !pendingSet.has(id)) continue;
+    if (!out.includes(id)) out.push(id);
+  }
+  for (const id of pending) {
+    if (!baseSet.has(id) && !out.includes(id)) out.push(id);
+  }
+  return out.sort();
+}
+
+export type EditorStartupInput = {
+  draft: Draft | null;
+  serverRevision: number;
+  serverTitle: string;
+  serverBody: string;
+  serverSavedTagIds: readonly string[];
+  serverSharedTagIds: readonly string[];
+};
+
+export type EditorStartup = {
+  revision: number;
+  serverRevision: number;
+  savedTagIds: string[];
+  sharedTagIds: string[];
+  pendingTagIds: string[];
+  baseTagIds: string[];
+  bodyDirty: boolean;
+  tagDirty: boolean;
+  conflict: boolean;
+  title: string;
+  body: string;
+  discardDraft: boolean;
+};
+
+// resolveEditorStartup merges a stored draft with the server-rendered note.
+// It is kept free of DOM access so node:test can drive the real reload logic.
+export function resolveEditorStartup(input: EditorStartupInput): EditorStartup {
+  const saved = stringArray(input.serverSavedTagIds);
+  const shared = stringArray(input.serverSharedTagIds);
+  const clean = (discardDraft: boolean): EditorStartup => ({
+    revision: input.serverRevision,
+    serverRevision: input.serverRevision,
+    savedTagIds: saved,
+    sharedTagIds: shared,
+    pendingTagIds: [...saved],
+    baseTagIds: [...saved],
+    bodyDirty: false,
+    tagDirty: false,
+    conflict: false,
+    title: input.serverTitle,
+    body: input.serverBody,
+    discardDraft,
+  });
+  const draft = input.draft;
+  if (!draft) return clean(false);
+
+  const pending = draft.tagIds !== undefined ? stringArray(draft.tagIds) : [...saved];
+  const base = draft.baseTagIds !== undefined ? stringArray(draft.baseTagIds) : [...saved];
+  const tagDirty = draft.tagIds !== undefined && !sameTagSet(pending, saved);
+
+  // An explicit bodyIntent=false means tag-only: never compare or replay its
+  // title/body snapshot. Body drafts (explicit true or legacy without a flag)
+  // are dirty only while their snapshot actually differs from the server.
+  const bodyDirty =
+    draft.bodyIntent === false
+      ? false
+      : (draft.body ?? "") !== input.serverBody || (draft.title ?? "") !== input.serverTitle;
+
+  const hasIntent = bodyDirty || tagDirty;
+  if (!hasIntent) return clean(true);
+
+  // Keep the revision the local draft was based on. If the server moved on,
+  // normal save and pagehide must not silently rebase onto the newer revision;
+  // the user resolves the conflict explicitly first.
+  const baseRevision = draft.baseRevision;
+  const conflict = baseRevision !== input.serverRevision;
+  return {
+    revision: baseRevision,
+    serverRevision: input.serverRevision,
+    savedTagIds: saved,
+    sharedTagIds: shared,
+    pendingTagIds: pending,
+    baseTagIds: base,
+    bodyDirty,
+    tagDirty,
+    conflict,
+    title: bodyDirty ? (draft.title ?? input.serverTitle) : input.serverTitle,
+    body: bodyDirty ? (draft.body ?? input.serverBody) : input.serverBody,
+    discardDraft: false,
+  };
 }
 
 function jsonHeaders(extra?: Record<string, string>): Record<string, string> {
@@ -224,8 +353,9 @@ export function createSaveController(options: SaveControllerOptions): SaveContro
   let saved = stringArray(options.savedTagIds);
   let shared = stringArray(options.sharedTagIds);
   let pending = stringArray(options.pendingTagIds);
+  let baseTags = stringArray(options.baseTagIds ?? options.savedTagIds);
   let bodyDirty = options.bodyDirty;
-  let conflict = false;
+  let conflict = options.conflict ?? false;
   let saving = false;
   let queued = false;
   let queuedForce = false;
@@ -248,7 +378,9 @@ export function createSaveController(options: SaveControllerOptions): SaveContro
       body: getBody(),
       baseRevision: revision,
       savedAt: now(),
+      bodyDirty,
       savedTagIds: saved,
+      baseTagIds: baseTags,
       pendingTagIds: pending,
     });
   };
@@ -286,7 +418,10 @@ export function createSaveController(options: SaveControllerOptions): SaveContro
       const hadLocalIntent = !sameTagSet(pending, saved);
       saved = nextSaved;
       shared = nextShared;
-      if (!hadLocalIntent) pending = [...saved];
+      if (!hadLocalIntent) {
+        pending = [...saved];
+        baseTags = [...saved];
+      }
       tagVersion += 1;
       options.onTagsChanged?.();
       if (bodyDirty || tagsDiffer() || conflict) writeDraft();
@@ -359,8 +494,10 @@ export function createSaveController(options: SaveControllerOptions): SaveContro
         setRevision((data as { revision?: unknown } | null)?.revision);
         adoptResponseTags(data);
         // If the user edited tags while this request was in flight, keep the
-        // newer pending set and loop to send it with the new revision.
+        // newer pending set and loop to send it with the new revision. The
+        // baseline becomes the set the server just confirmed.
         if (sameTagSet(pending, sentTagIds)) pending = [...saved];
+        baseTags = [...saved];
         tagVersion += 1;
         options.onTagsChanged?.();
         if (tagsDiffer()) break;
@@ -368,6 +505,43 @@ export function createSaveController(options: SaveControllerOptions): SaveContro
         return "ok";
       }
     }
+  };
+
+  type LatestNote = { revision: number; tagIds: string[]; sharedTagIds: string[] };
+
+  // fetchLatestNote is used only for explicit conflict resolution: it reads
+  // the newest revision and tag set so the local tag delta can be applied to
+  // it with a fresh compare-and-swap instead of blindly replacing the set.
+  const fetchLatestNote = async (): Promise<LatestNote | "stop" | "error"> => {
+    let res: FetchResponse;
+    try {
+      res = await fetchImpl(`/api/notes/${encodeURIComponent(noteId)}`, {
+        method: "GET",
+        credentials: "same-origin",
+        headers: { "X-Requested-With": "fetch" },
+      });
+    } catch {
+      state("error", "保存失败", "连不上服务");
+      writeDraft();
+      return "error";
+    }
+    if (res.status === 401) {
+      writeDraft();
+      options.onLogin?.();
+      return "stop";
+    }
+    if (!res.ok) {
+      state("error", "保存失败", `服务返回 ${res.status}`);
+      writeDraft();
+      return "error";
+    }
+    const data = await readJSON(res);
+    const found = typeof data === "object" && data !== null ? (data as Record<string, unknown>) : {};
+    return {
+      revision: typeof found.revision === "number" ? found.revision : revision,
+      tagIds: Array.isArray(found.tagIds) ? stringArray(found.tagIds) : [...saved],
+      sharedTagIds: Array.isArray(found.sharedTagIds) ? stringArray(found.sharedTagIds) : [...shared],
+    };
   };
 
   const runSave = async (force = false, retryTags = false): Promise<void> => {
@@ -392,7 +566,33 @@ export function createSaveController(options: SaveControllerOptions): SaveContro
     let stopped = false;
 
     try {
-      if (bodyDirtyAtStart || force) {
+      // A forced save only means "overwrite the body" when there is body
+      // intent. A tag-only conflict must never PUT the old/snapshot title or
+      // body, even when the overwrite button was pressed to resolve it.
+      const resolvingTagConflict = force && !bodyDirtyAtStart && conflict;
+      if (resolvingTagConflict) {
+        state("saving", "保存中");
+        const latest = await fetchLatestNote();
+        if (latest === "stop" || latest === "error") {
+          stopped = true;
+          return;
+        }
+        // Re-apply only the tags the user intentionally added/removed on top
+        // of the newest saved set; remote additions are preserved. The write
+        // below uses this newest revision as its CAS precondition.
+        saved = latest.tagIds;
+        shared = latest.sharedTagIds;
+        pending = mergeTagIntent(baseTags, latest.tagIds, pending);
+        baseTags = [...saved];
+        if (latest.revision !== revision) setRevision(latest.revision);
+        conflict = false;
+        options.onHideConflict?.();
+        tagVersion += 1;
+        options.onTagsChanged?.();
+        didSave = true;
+      }
+
+      if (bodyDirtyAtStart) {
         state("saving", "保存中");
         const title = getTitle();
         const body = getBody();
@@ -439,7 +639,16 @@ export function createSaveController(options: SaveControllerOptions): SaveContro
         // mistake a remote tag change for local intent (or vice versa).
         const hadLocalIntent = !sameTagSet(pending, saved);
         adoptResponseTags(data);
-        if (!hadLocalIntent) pending = [...saved];
+        if (hadLocalIntent) {
+          // Keep the user's intentional delta (whatever changed while the body
+          // PUT was in flight) on top of the newest saved tags; a remote tag
+          // change must not be lost when resolving a body conflict with force.
+          pending = mergeTagIntent(baseTags, saved, pending);
+          baseTags = [...saved];
+        } else {
+          pending = [...saved];
+          baseTags = [...saved];
+        }
         setRevision((data as { revision?: unknown } | null)?.revision);
         bodyDirty = getTitle() !== title || getBody() !== body;
         conflict = false;
@@ -487,7 +696,10 @@ export function createSaveController(options: SaveControllerOptions): SaveContro
       queued = false;
       queuedForce = false;
       queuedRetryTags = false;
-      if (didSave || conflict) await refreshFromServer();
+      // An explicit conflict resolution already fetched the newest note and
+      // wrote the merged tag set; re-reading a possibly stale list right away
+      // would undo it. Ordinary saves and unresolved conflicts still refresh.
+      if (conflict || (didSave && !force)) await refreshFromServer();
       if (didSave) options.onAfterSave?.();
       if (nextQueued) await runSave(nextForce, nextRetryTags);
     }
@@ -496,7 +708,9 @@ export function createSaveController(options: SaveControllerOptions): SaveContro
   const flushOnHide = async (): Promise<void> => {
     if (!bodyDirty && !tagsDiffer()) return;
     writeDraft();
-    if (!bodyDirty) return;
+    // A pending conflict must be resolved explicitly. The keepalive write
+    // would bypass the conflict check and overwrite a newer server revision.
+    if (conflict || !bodyDirty) return;
     const body = getBody();
     if (body.length > UNLOAD_LIMIT) return;
     try {
@@ -534,7 +748,13 @@ export function createSaveController(options: SaveControllerOptions): SaveContro
       bodyDirty = true;
     },
     setPendingTagIds(ids: readonly string[]) {
-      pending = stringArray(ids);
+      const hadIntent = !sameTagSet(pending, saved);
+      const next = stringArray(ids);
+      // The delta is always measured from the saved set the user started
+      // editing, so remote additions survive a later merge.
+      if (!hadIntent) baseTags = [...saved];
+      pending = next;
+      if (sameTagSet(pending, saved)) baseTags = [...saved];
       tagVersion += 1;
       tagSaveDeferred = false;
     },
