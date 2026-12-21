@@ -356,6 +356,12 @@ export function createSaveController(options: SaveControllerOptions): SaveContro
   let baseTags = stringArray(options.baseTagIds ?? options.savedTagIds);
   let bodyDirty = options.bodyDirty;
   let conflict = options.conflict ?? false;
+  // Revision the editor title/body are based on. It can lag `revision` after a
+  // tag-only conflict resolution advances the server revision without syncing
+  // the (possibly stale) DOM text; body writes must use this baseline so the
+  // server rejects them with 412 instead of letting stale text win.
+  let bodyBaseRevision = options.revision;
+  let bodyStale = false;
   let saving = false;
   let queued = false;
   let queuedForce = false;
@@ -376,7 +382,7 @@ export function createSaveController(options: SaveControllerOptions): SaveContro
     writeStoredDraft(storage, draftKey, {
       title: getTitle(),
       body: getBody(),
-      baseRevision: revision,
+      baseRevision: bodyBaseRevision,
       savedAt: now(),
       bodyDirty,
       savedTagIds: saved,
@@ -435,6 +441,7 @@ export function createSaveController(options: SaveControllerOptions): SaveContro
     for (;;) {
       if (conflict || tagSaveDeferred || !tagsDiffer()) return "ok";
       const sentTagIds = [...pending];
+      const sentRevision = revision;
       let confirmation = "";
       for (;;) {
         let res: FetchResponse;
@@ -445,7 +452,7 @@ export function createSaveController(options: SaveControllerOptions): SaveContro
             headers: jsonHeaders(
               confirmation === "" ? undefined : { "X-Tag-Exposure-Confirmation": confirmation },
             ),
-            body: JSON.stringify(tagSavePayload(revision, sentTagIds)),
+            body: JSON.stringify(tagSavePayload(sentRevision, sentTagIds)),
           });
         } catch {
           state("error", "保存失败", "连不上服务");
@@ -491,7 +498,14 @@ export function createSaveController(options: SaveControllerOptions): SaveContro
           return "error";
         }
         const data = await readJSON(res);
-        setRevision((data as { revision?: unknown } | null)?.revision);
+        const nextRevision = (data as { revision?: unknown } | null)?.revision;
+        // A successful tag write moves the server revision without changing
+        // the body. Advance the body baseline only when the editor text is
+        // known to be based on the revision we just wrote from; otherwise keep
+        // the old baseline so a later body edit/pagehide still conflicts.
+        const advanceBodyBase = !bodyStale && bodyBaseRevision === sentRevision;
+        setRevision(nextRevision);
+        if (advanceBodyBase && typeof nextRevision === "number") bodyBaseRevision = nextRevision;
         adoptResponseTags(data);
         // If the user edited tags while this request was in flight, keep the
         // newer pending set and loop to send it with the new revision. The
@@ -507,7 +521,13 @@ export function createSaveController(options: SaveControllerOptions): SaveContro
     }
   };
 
-  type LatestNote = { revision: number; tagIds: string[]; sharedTagIds: string[] };
+  type LatestNote = {
+    revision: number;
+    title: string | null;
+    body: string | null;
+    tagIds: string[];
+    sharedTagIds: string[];
+  };
 
   // fetchLatestNote is used only for explicit conflict resolution: it reads
   // the newest revision and tag set so the local tag delta can be applied to
@@ -539,6 +559,8 @@ export function createSaveController(options: SaveControllerOptions): SaveContro
     const found = typeof data === "object" && data !== null ? (data as Record<string, unknown>) : {};
     return {
       revision: typeof found.revision === "number" ? found.revision : revision,
+      title: typeof found.title === "string" ? found.title : null,
+      body: typeof found.body === "string" ? found.body : null,
       tagIds: Array.isArray(found.tagIds) ? stringArray(found.tagIds) : [...saved],
       sharedTagIds: Array.isArray(found.sharedTagIds) ? stringArray(found.sharedTagIds) : [...shared],
     };
@@ -584,6 +606,24 @@ export function createSaveController(options: SaveControllerOptions): SaveContro
         shared = latest.sharedTagIds;
         pending = mergeTagIntent(baseTags, latest.tagIds, pending);
         baseTags = [...saved];
+        // The newer revision may include a remote body change. Adopt it as the
+        // body baseline only when the editor text is known to match the latest
+        // body (or was already based on that revision); otherwise keep the old
+        // baseline so a later body edit/pagehide still conflicts instead of
+        // overwriting remote text with the stale DOM.
+        if (bodyBaseRevision === latest.revision) {
+          bodyStale = false;
+        } else if (
+          latest.title !== null &&
+          latest.body !== null &&
+          latest.title === getTitle() &&
+          latest.body === getBody()
+        ) {
+          bodyBaseRevision = latest.revision;
+          bodyStale = false;
+        } else {
+          bodyStale = true;
+        }
         if (latest.revision !== revision) setRevision(latest.revision);
         conflict = false;
         options.onHideConflict?.();
@@ -603,8 +643,11 @@ export function createSaveController(options: SaveControllerOptions): SaveContro
             method: "PUT",
             credentials: "same-origin",
             headers: jsonHeaders(),
-            // Ordinary, force and unload body writes never carry tagIds.
-            body: JSON.stringify(bodySavePayload(force, revision, title, body)),
+            // Ordinary, force and unload body writes never carry tagIds. Use
+            // the body baseline, which can lag the latest server revision after
+            // a tag-only resolution so stale DOM text conflicts instead of
+            // overwriting a remote body change.
+            body: JSON.stringify(bodySavePayload(force, bodyBaseRevision, title, body)),
           });
         } catch {
           state("error", "保存失败", "连不上服务");
@@ -649,7 +692,12 @@ export function createSaveController(options: SaveControllerOptions): SaveContro
           pending = [...saved];
           baseTags = [...saved];
         }
-        setRevision((data as { revision?: unknown } | null)?.revision);
+        const nextRevision = (data as { revision?: unknown } | null)?.revision;
+        setRevision(nextRevision);
+        if (typeof nextRevision === "number") {
+          bodyBaseRevision = nextRevision;
+          bodyStale = false;
+        }
         bodyDirty = getTitle() !== title || getBody() !== body;
         conflict = false;
         options.onHideConflict?.();
@@ -710,7 +758,9 @@ export function createSaveController(options: SaveControllerOptions): SaveContro
     writeDraft();
     // A pending conflict must be resolved explicitly. The keepalive write
     // would bypass the conflict check and overwrite a newer server revision.
-    if (conflict || !bodyDirty) return;
+    // A stale body baseline after tag-only conflict resolution is equally
+    // unsafe: only the draft is written until the user resolves it.
+    if (conflict || !bodyDirty || bodyStale) return;
     const body = getBody();
     if (body.length > UNLOAD_LIMIT) return;
     try {
@@ -719,7 +769,7 @@ export function createSaveController(options: SaveControllerOptions): SaveContro
         credentials: "same-origin",
         keepalive: true,
         headers: jsonHeaders(),
-        body: JSON.stringify(unloadSavePayload(revision, getTitle(), body)),
+        body: JSON.stringify(unloadSavePayload(bodyBaseRevision, getTitle(), body)),
       });
     } catch {
       // The draft above is the fallback when the unload write cannot finish.

@@ -701,3 +701,154 @@ test("a reloaded stale tag draft blocks normal saves and unload until an explici
 	assert.equal(controller.isConflict(), false);
 	assert.deepEqual(controller.sharedTagIds, []);
 });
+
+
+test("a live tag-only conflict resolution keeps a stale body baseline so a later body edit conflicts and unload cannot overwrite", async () => {
+	let tagPuts = 0;
+	const h = harness({
+		savedTagIds: ["a"],
+		pendingTagIds: ["a"],
+		bodyDirty: false,
+		title: "旧标题",
+		body: "旧正文",
+		handler: (call) => {
+			if (call.init?.method === "PUT") {
+				if (call.body?.tagIds !== undefined) {
+					tagPuts += 1;
+					if (tagPuts === 1) return json(412, { currentRevision: 2, title: "新标题" });
+					return json(200, { revision: 3, tagIds: ["a", "b", "c"], sharedTagIds: [] });
+				}
+				// Only the stale body baseline conflicts; a newer revision would
+				// let the stale DOM text overwrite the newer server body.
+				if (call.body?.revision === 1) return json(412, { currentRevision: 3, title: "新标题" });
+				return json(200, { revision: 4, tagIds: ["a", "b", "c"], sharedTagIds: [] });
+			}
+			if (call.url === "/api/notes/n1") {
+				return json(200, { revision: 2, title: "新标题", body: "新正文", tagIds: ["a", "c"], sharedTagIds: [] });
+			}
+			throw new Error(`unexpected request ${call.url}`);
+		},
+	});
+	h.controller.setPendingTagIds(["a", "b"]);
+	await h.controller.runSave(false);
+	await settle();
+	assert.equal(h.controller.isConflict(), true);
+
+	await h.controller.runSave(true, true);
+	await settle();
+	assert.equal(h.controller.isConflict(), false);
+	assert.equal(h.controller.revision, 3);
+	assert.deepEqual(h.controller.pendingTagIds, ["a", "b", "c"]);
+	const bodyPuts = () => h.calls.filter((call) => call.init?.method === "PUT" && call.body?.tagIds === undefined);
+	assert.equal(bodyPuts().length, 0);
+
+	h.doc.title = "本地标题";
+	h.doc.body = "本地正文";
+	h.controller.markBodyEdited();
+	await h.controller.flushOnHide();
+	assert.equal(bodyPuts().length, 0);
+	const draft = readStoredDraft(h.storage, "note-draft-n1");
+	assert.ok(draft);
+	assert.equal(draft.body, "本地正文");
+	assert.equal(draft.baseRevision, 1);
+
+	await h.controller.runSave(false);
+	await settle();
+	assert.equal(bodyPuts().length, 1);
+	assert.deepEqual(bodyPuts()[0].body, { revision: 1, title: "本地标题", body: "本地正文" });
+	assert.equal(h.controller.isConflict(), true);
+	assert.equal(readStoredDraft(h.storage, "note-draft-n1")?.body, "本地正文");
+});
+
+test("a body edit made while the latest-note read for tag conflict resolution is pending does not adopt the new body revision", async () => {
+	const gate = deferred<JsonResponse>();
+	const h = harness({
+		revision: 1,
+		savedTagIds: ["a"],
+		pendingTagIds: ["a", "b"],
+		baseTagIds: ["a"],
+		bodyDirty: false,
+		conflict: true,
+		title: "旧标题",
+		body: "旧正文",
+		handler: (call) => {
+			if (call.init?.method === "PUT") {
+				if (call.body?.tagIds !== undefined) {
+					return json(200, { revision: 3, tagIds: ["a", "b", "c"], sharedTagIds: [] });
+				}
+				if (call.body?.revision === 1) return json(412, { currentRevision: 3, title: "服务器标题" });
+				return json(200, { revision: 4, tagIds: ["a", "b", "c"], sharedTagIds: [] });
+			}
+			if (call.url === "/api/notes/n1") return gate.promise;
+			throw new Error(`unexpected request ${call.url}`);
+		},
+	});
+	const saving = h.controller.runSave(true, true);
+	await settle();
+	assert.equal(h.calls.some((call) => call.url === "/api/notes/n1"), true);
+
+	h.doc.title = "本地标题";
+	h.doc.body = "本地正文";
+	h.controller.markBodyEdited();
+	gate.resolve(json(200, { revision: 2, title: "服务器标题", body: "服务器正文", tagIds: ["a", "c"], sharedTagIds: [] }));
+	await saving;
+	await settle();
+
+	const putCalls = h.calls.filter((call) => call.init?.method === "PUT");
+	assert.deepEqual(putCalls[0].body, { revision: 2, tagIds: ["a", "b", "c"] });
+	assert.equal(h.controller.isConflict(), false);
+	assert.equal(h.controller.isBodyDirty(), true);
+	assert.equal(h.controller.revision, 3);
+	const draft = readStoredDraft(h.storage, "note-draft-n1");
+	assert.ok(draft);
+	assert.equal(draft.body, "本地正文");
+	assert.equal(draft.baseRevision, 1);
+
+	const bodyPuts = () => h.calls.filter((call) => call.init?.method === "PUT" && call.body?.tagIds === undefined);
+	await h.controller.flushOnHide();
+	assert.equal(bodyPuts().length, 0);
+	await h.controller.runSave(false);
+	await settle();
+	assert.equal(bodyPuts().length, 1);
+	assert.deepEqual(bodyPuts()[0].body, { revision: 1, title: "本地标题", body: "本地正文" });
+	assert.equal(h.controller.isConflict(), true);
+});
+
+test("tag-only conflict resolution advances the body baseline when the editor text already matches latest", async () => {
+	const h = harness({
+		revision: 1,
+		savedTagIds: ["a"],
+		pendingTagIds: ["a", "b"],
+		baseTagIds: ["a"],
+		bodyDirty: false,
+		conflict: true,
+		title: "标题",
+		body: "正文",
+		handler: (call) => {
+			if (call.init?.method === "PUT") {
+				if (call.body?.tagIds !== undefined) {
+					return json(200, { revision: 3, tagIds: ["a", "b", "c"], sharedTagIds: [] });
+				}
+				return json(200, { revision: 4, tagIds: ["a", "b", "c"], sharedTagIds: [] });
+			}
+			if (call.url === "/api/notes/n1") {
+				return json(200, { revision: 2, title: "标题", body: "正文", tagIds: ["a", "c"], sharedTagIds: [] });
+			}
+			throw new Error(`unexpected request ${call.url}`);
+		},
+	});
+	await h.controller.runSave(true, true);
+	await settle();
+	assert.equal(h.controller.isConflict(), false);
+	assert.equal(h.controller.revision, 3);
+
+	h.doc.body = "本地正文";
+	h.controller.markBodyEdited();
+	await h.controller.runSave(false);
+	await settle();
+	const bodyPut = h.calls.find((call) => call.init?.method === "PUT" && call.body?.tagIds === undefined);
+	assert.ok(bodyPut);
+	assert.deepEqual(bodyPut.body, { revision: 3, title: "标题", body: "本地正文" });
+	assert.equal(h.controller.isConflict(), false);
+	assert.equal(h.controller.revision, 4);
+});
