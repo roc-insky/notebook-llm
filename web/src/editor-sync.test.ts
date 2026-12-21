@@ -757,7 +757,122 @@ test("a live tag-only conflict resolution keeps a stale body baseline so a later
 	assert.equal(bodyPuts().length, 1);
 	assert.deepEqual(bodyPuts()[0].body, { revision: 1, title: "本地标题", body: "本地正文" });
 	assert.equal(h.controller.isConflict(), true);
-	assert.equal(readStoredDraft(h.storage, "note-draft-n1")?.body, "本地正文");
+	const stored = readStoredDraft(h.storage, "note-draft-n1");
+	assert.equal(stored?.body, "本地正文");
+
+	// The stale body baseline must survive a reload: the draft's base revision
+	// stays old, so the reloaded editor shows a conflict and blocks writes.
+	const startup = resolveEditorStartup({
+		draft: stored,
+		serverRevision: 3,
+		serverTitle: "新标题",
+		serverBody: "新正文",
+		serverSavedTagIds: ["a", "b", "c"],
+		serverSharedTagIds: [],
+	});
+	assert.equal(startup.conflict, true);
+	assert.equal(startup.revision, 1);
+	assert.equal(startup.bodyDirty, true);
+	assert.equal(startup.title, "本地标题");
+	assert.equal(startup.body, "本地正文");
+	const reloadCalls: Call[] = [];
+	const reloaded = createSaveController({
+		noteId: "n1",
+		revision: startup.revision,
+		savedTagIds: startup.savedTagIds,
+		sharedTagIds: startup.sharedTagIds,
+		pendingTagIds: startup.pendingTagIds,
+		baseTagIds: startup.baseTagIds,
+		bodyDirty: startup.bodyDirty,
+		conflict: startup.conflict,
+		draftKey: "note-draft-n1",
+		storage: h.storage,
+		fetch: async (url: string, init?: RequestInit) => {
+			reloadCalls.push({ url, init, body: undefined, headers: {} });
+			return json(200, { revision: 4, tagIds: ["a", "b", "c"], sharedTagIds: [] });
+		},
+		confirm: async () => true,
+		getTitle: () => startup.title,
+		getBody: () => startup.body,
+	});
+	await reloaded.runSave(false);
+	await reloaded.flushOnHide();
+	assert.equal(reloadCalls.length, 0);
+	assert.equal(reloaded.isConflict(), true);
+	assert.equal(reloaded.revision, 1);
+});
+
+test("legacy tag drafts without baseTagIds suppress ambiguous tag intent instead of inferring removals", () => {
+	// A draft written before baseTagIds existed stores a pending snapshot, not
+	// a trusted delta. Treating the current saved set as its baseline would make
+	// a remote addition look like an intentional removal; treating it as
+	// additions could republish old tags. Suppress the ambiguous tag part.
+	const legacyTagOnly = {
+		baseRevision: 1,
+		savedAt: 1,
+		title: "旧标题",
+		body: "旧正文",
+		tagIds: ["a", "b"],
+	};
+	const tagOnly = resolveEditorStartup({
+		draft: legacyTagOnly,
+		serverRevision: 2,
+		serverTitle: "旧标题",
+		serverBody: "旧正文",
+		serverSavedTagIds: ["a", "c"],
+		serverSharedTagIds: ["c"],
+	});
+	assert.equal(tagOnly.conflict, false);
+	assert.equal(tagOnly.bodyDirty, false);
+	assert.equal(tagOnly.tagDirty, false);
+	assert.deepEqual(tagOnly.pendingTagIds, ["a", "c"]);
+	assert.deepEqual(tagOnly.baseTagIds, ["a", "c"]);
+	assert.equal(tagOnly.revision, 2);
+	assert.equal(tagOnly.discardDraft, true);
+
+	const ambiguousEmpty = resolveEditorStartup({
+		draft: { ...legacyTagOnly, tagIds: [] },
+		serverRevision: 2,
+		serverTitle: "旧标题",
+		serverBody: "旧正文",
+		serverSavedTagIds: ["a", "c"],
+		serverSharedTagIds: ["c"],
+	});
+	assert.deepEqual(ambiguousEmpty.pendingTagIds, ["a", "c"]);
+	assert.equal(ambiguousEmpty.tagDirty, false);
+	assert.equal(ambiguousEmpty.discardDraft, true);
+
+	const legacyBodyAndTags = resolveEditorStartup({
+		draft: { ...legacyTagOnly, title: "本地标题", body: "本地正文" },
+		serverRevision: 3,
+		serverTitle: "服务器标题",
+		serverBody: "服务器正文",
+		serverSavedTagIds: ["a", "c"],
+		serverSharedTagIds: ["c"],
+	});
+	assert.equal(legacyBodyAndTags.conflict, true);
+	assert.equal(legacyBodyAndTags.bodyDirty, true);
+	assert.equal(legacyBodyAndTags.tagDirty, false);
+	assert.equal(legacyBodyAndTags.revision, 1);
+	assert.deepEqual(legacyBodyAndTags.pendingTagIds, ["a", "c"]);
+	assert.deepEqual(legacyBodyAndTags.baseTagIds, ["a", "c"]);
+	assert.equal(legacyBodyAndTags.title, "本地标题");
+	assert.equal(legacyBodyAndTags.body, "本地正文");
+	assert.equal(legacyBodyAndTags.discardDraft, false);
+
+	// A trusted baseline still applies intentional removals/additions normally.
+	const trusted = resolveEditorStartup({
+		draft: { baseRevision: 2, savedAt: 1, bodyIntent: false, tagIds: ["a", "b"], baseTagIds: ["a", "c"] },
+		serverRevision: 2,
+		serverTitle: "旧标题",
+		serverBody: "旧正文",
+		serverSavedTagIds: ["a", "c"],
+		serverSharedTagIds: [],
+	});
+	assert.equal(trusted.tagDirty, true);
+	assert.deepEqual(trusted.pendingTagIds, ["a", "b"]);
+	assert.deepEqual(trusted.baseTagIds, ["a", "c"]);
+	assert.equal(trusted.conflict, false);
 });
 
 test("a body edit made while the latest-note read for tag conflict resolution is pending does not adopt the new body revision", async () => {

@@ -286,9 +286,18 @@ export function resolveEditorStartup(input: EditorStartupInput): EditorStartup {
   const draft = input.draft;
   if (!draft) return clean(false);
 
-  const pending = draft.tagIds !== undefined ? stringArray(draft.tagIds) : [...saved];
+  // Drafts written before baseTagIds existed stored only a pending tag
+  // snapshot. That snapshot may simply have mirrored the saved set at the time,
+  // so it cannot tell us which tags were deliberate local changes. Treating it
+  // as a delta against today's saved set would remove tags added remotely;
+  // treating every entry as an addition could republish tags that were removed.
+  // Suppress ambiguous legacy tag intent entirely and restore only body intent.
+  const hasLegacyTagIntent = draft.tagIds !== undefined && draft.baseTagIds === undefined;
+  const pending =
+    !hasLegacyTagIntent && draft.tagIds !== undefined ? stringArray(draft.tagIds) : [...saved];
   const base = draft.baseTagIds !== undefined ? stringArray(draft.baseTagIds) : [...saved];
-  const tagDirty = draft.tagIds !== undefined && !sameTagSet(pending, saved);
+  const tagDirty =
+    !hasLegacyTagIntent && draft.tagIds !== undefined && !sameTagSet(pending, saved);
 
   // An explicit bodyIntent=false means tag-only: never compare or replay its
   // title/body snapshot. Body drafts (explicit true or legacy without a flag)
