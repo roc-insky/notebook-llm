@@ -1,0 +1,99 @@
+{{define "content"}}
+{{template "appbar" .}}
+<main class="page">
+  <div class="page-head">
+    <h1 class="page-title">标签</h1>
+  </div>
+  <p class="lede">用标签整理笔记。标签名在账号内唯一，改名不会改变笔记关联或已有链接；删除标签不会删除笔记，但会移除全部标签关联，并让它的所有分享链接立即失效。标签是动态合集：分享后，之后加入这个标签的笔记也会出现在公开合集里。</p>
+
+  <section class="tag-create-panel" aria-labelledby="tag-create-title">
+    <h2 class="section-title" id="tag-create-title">新建标签</h2>
+    <form class="tag-create" id="tag-create-form" data-create-tag>
+      <label class="sr-only" for="tag-create-name">标签名</label>
+      <input class="input" id="tag-create-name" name="name" type="text" maxlength="80" required placeholder="例如：读书笔记" autocomplete="off">
+      <button class="btn btn-primary" type="submit">创建标签</button>
+    </form>
+  </section>
+
+  <section class="tag-list-panel" aria-labelledby="tag-list-title">
+    <div class="tag-list-head">
+      <h2 class="section-title" id="tag-list-title">所有标签</h2>
+      <form class="search tag-search-form" method="get" action="/tags" role="search">
+        <label class="sr-only" for="tag-q">搜索标签</label>
+        <input class="input" id="tag-q" name="q" type="search" value="{{.Query}}" placeholder="搜索标签" autocomplete="off">
+      </form>
+    </div>
+
+    {{if .EmptyAll}}<p class="empty">还没有标签</p>{{end}}
+    {{if .NoMatch}}<p class="empty">没有匹配「{{.Query}}」的标签</p>{{end}}
+
+    {{if .Tags}}
+    <ul class="tag-rows">
+      {{range .Tags}}
+      {{$tag := .}}
+      <li class="tag-row" data-tag-row="{{.ID}}">
+        <div class="tag-row-head">
+          <span class="tag-name">{{.Name}}</span>
+          <span class="tag-meta">共 {{.NoteCount}} 篇笔记 · {{len .Shares}} 条有效链接</span>
+          <a class="tag-filter-link" href="/?tag={{.ID}}">查看笔记</a>
+        </div>
+        <div class="tag-row-actions">
+          <form class="tag-rename" data-rename-tag="{{.ID}}">
+            <label class="sr-only" for="tag-rename-{{.ID}}">改名：{{.Name}}</label>
+            <input class="input" id="tag-rename-{{.ID}}" name="name" type="text" value="{{.Name}}" maxlength="80" required autocomplete="off">
+            <button class="btn" type="submit">改名</button>
+          </form>
+          <button class="btn btn-danger" type="button" data-delete-tag="{{.ID}}" data-note-count="{{.NoteCount}}" data-share-count="{{len .Shares}}" data-tag-name="{{.Name}}">删除标签</button>
+        </div>
+
+        <div class="tag-shares">
+          <div class="tag-share-create">
+            <form data-create-share="{{.ID}}">
+              <label class="sr-only" for="tag-share-lifetime-{{.ID}}">链接有效期</label>
+              <select class="input" id="tag-share-lifetime-{{.ID}}" name="lifetime">
+                <option value="30m" selected>30 分钟</option>
+                <option value="long">长期（不自动到期）</option>
+              </select>
+              <button class="btn" type="submit">生成链接</button>
+            </form>
+            <p class="hint">生成后完整链接只显示一次，请立即复制。分享后，之后加入这个标签的笔记也会出现在公开合集里。</p>
+          </div>
+
+          <ul class="share-list" data-share-list="{{.ID}}">
+            {{range .Shares}}
+            <li class="share-item" data-share-id="{{.ID}}" data-tag-id="{{$tag.ID}}">
+              <span class="share-kind share-kind-{{.Lifetime}}">{{.LifetimeLabel}}</span>
+              <span class="share-times"><time datetime="{{.CreatedAt}}">{{.CreatedLabel}}</time> · {{.ExpiresLabel}}</span>
+              <span class="share-actions">
+                <button class="btn-quiet btn-danger" type="button" data-revoke-share="{{.ID}}">撤销链接</button>
+                {{if .Long}}<button class="btn-quiet" type="button" data-replace-share="{{.ID}}">替换旧链接</button>{{end}}
+              </span>
+            </li>
+            {{else}}
+            <li class="share-empty">还没有有效链接</li>
+            {{end}}
+          </ul>
+        </div>
+      </li>
+      {{end}}
+    </ul>
+    {{end}}
+  </section>
+
+  <p class="list-error" id="list-error" role="alert" hidden></p>
+
+  <div class="link-reveal" id="link-reveal" hidden>
+    <div class="link-reveal-dialog" role="dialog" aria-modal="true" aria-labelledby="link-reveal-title">
+      <h2 class="link-reveal-title" id="link-reveal-title"></h2>
+      <p class="link-reveal-note" id="link-reveal-note"></p>
+      <div class="link-reveal-url share-url-text" id="link-reveal-url"></div>
+      <div class="link-reveal-actions">
+        <button class="btn btn-primary" type="button" data-copy-link>复制链接</button>
+        <button class="btn" type="button" data-close-link-reveal>我已复制，关闭</button>
+      </div>
+      <p class="link-reveal-warning">完整链接只显示这一次；关闭后无法再次查看，只能重新生成或替换链接。</p>
+    </div>
+  </div>
+</main>
+<script type="module" src="{{asset "app.js"}}"></script>
+{{end}}

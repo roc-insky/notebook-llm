@@ -8,8 +8,17 @@
 
   <form class="search" method="get" action="/" role="search">
     <label class="sr-only" for="q">搜索笔记</label>
+    {{if .ActiveTag}}<input type="hidden" name="tag" value="{{.ActiveTag.ID}}">{{end}}
     <input class="input" id="q" name="q" type="search" value="{{.Query}}" placeholder="搜索标题和正文" autocomplete="off">
   </form>
+
+  {{if .ActiveTag}}
+  <div class="active-filter" aria-label="当前筛选">
+    <span class="active-filter-label">标签</span>
+    <strong class="active-filter-name">{{.ActiveTag.Name}}</strong>
+    <a class="active-filter-clear" href="{{.ClearTagURL}}">清除标签筛选</a>
+  </div>
+  {{end}}
 
   {{if .EmptyAll}}<p class="empty">还没有笔记</p>{{end}}
 
@@ -21,7 +30,15 @@
       <ul class="note-list">
         {{range .Notes}}
         <li class="note-row">
-          <a class="note-title" href="/edit/{{.ID}}">{{.Title}}</a>
+          <div class="note-head">
+            <a class="note-title" href="/edit/{{.ID}}">{{.Title}}</a>
+            {{if .Public}}<span class="public-mark" title="这篇笔记带有正在共享的标签，公开链接可查看">公开</span>{{end}}
+          </div>
+          {{if .Tags}}
+          <div class="note-tags">
+            {{range .Tags}}<a class="tag-link" href="{{.URL}}">{{.Name}}</a>{{end}}
+          </div>
+          {{end}}
           <span class="note-meta">
             <time datetime="{{.Datetime}}" title="{{.FullTime}}">{{.Date}}</time>
             {{if .Status}}<span aria-hidden="true">·</span><span class="status">{{.Status}}</span>{{end}}
@@ -45,7 +62,7 @@
   </nav>
   {{end}}
 
-  {{if .NoMatch}}<p class="empty">没有匹配「{{.Query}}」的笔记</p>{{end}}
+  {{if .NoMatch}}<p class="empty">{{.NoMatchText}}</p>{{end}}
 
   <p class="list-error" id="list-error" role="alert" hidden></p>
 </main>

@@ -91,6 +91,58 @@ curl -sS https://notebook.example/s/<token>/assets/<name>
 
 `token` 只在生成时出现一次，库里只存它的 SHA-256；`GET /api/notes/{id}/shares` 列出仍未过期的链接（不含 token 明文），`DELETE /api/notes/{id}/shares/{shareId}` 立即撤销。过期、撤销、笔记进回收站一律 404。分享 token 不是 API 凭据，拿它调 `/api/*` 仍然 401，它只能读这一篇笔记的成品页和资源。
 
+### 标签与动态合集链接
+
+标签属于账号，名字去掉首尾空格后 1–80 个字符、同账号内不区分大小写唯一（保留你输入的大小写）。标签关系保存在笔记的 front-matter 和索引里；删除标签不会改动任何笔记正文，只会移除关联并让它名下的所有合集链接立即失效；改名保留关联和链接。删掉后用同名新建的标签不会恢复旧的关联或链接。
+
+```sh
+# 标签目录（q 可选，子串匹配）
+curl -sS -b /tmp/nb.cookies 'https://notebook.example/api/tags?q=读'
+# → {"items":[{"id":"tg_...","name":"读书"}]}
+
+curl -sS -b /tmp/nb.cookies -H 'Content-Type: application/json' \
+  -d '{"name":"读书"}' https://notebook.example/api/tags
+curl -sS -b /tmp/nb.cookies -X PATCH -H 'Content-Type: application/json' \
+  -d '{"name":"阅读"}' https://notebook.example/api/tags/<tagID>
+curl -sS -b /tmp/nb.cookies -X DELETE https://notebook.example/api/tags/<tagID>
+```
+
+笔记接口的 JSON 里多了 `tagIds`（这篇笔记保存的标签 id，排序去重）和 `sharedTagIds`（其中当前至少有一条有效分享链接的标签）。`POST /api/notes` 与 `PUT /api/notes/{id}` 可以带 `tagIds`：更新时省略表示保持原样，`[]` 表示清空，`null` 会被拒绝。只改标签可以只发 `{"revision":<n>,"tagIds":[...]}`，不用带标题或正文；只改正文时不要带 `tagIds`，普通保存不会改变标签。`PUT` 的 `revision` 过期返回 412，`?force=1` 用请求里的标题和正文覆盖当前版本；正文和标签各自成功保存都会让 `revision` 加一。
+
+如果把一篇笔记新加入某个正被分享的标签（或恢复这样的笔记），服务端会先返回 409 要求确认公开范围：
+
+```json
+{"error":{"code":"tag_exposure_confirmation_required","message":"..."},
+ "confirmation":"...","tags":[{"id":"tg_...","name":"读书","lifetimes":["30m","long"]}]}
+```
+
+客户端必须展示服务端返回的 `tags`（标签名与链接类型），确认后用同一个请求加 `X-Tag-Exposure-Confirmation: <confirmation>` 重试；`confirmation` 是一次性的，绑定这次改动范围和当前有效链接。如果期间链接范围变了，重试会拿到新的 409，需要重新向用户确认。如果只是撤销/过期了一部分链接、公开范围变小，服务端仍会接受原来的确认。不涉及已分享标签的正文保存永远不会触发确认。
+
+合集链接（标签的动态公开合集）：
+
+```sh
+# 生成，lifetime 省略时默认 30m；可选 long
+curl -sS -b /tmp/nb.cookies -H 'Content-Type: application/json' \
+  -d '{"lifetime":"long"}' https://notebook.example/api/tags/<tagID>/shares
+# → {"id":"ts_...","url":"https://notebook.example/collections/<token>/",
+#    "path":"/collections/<token>/","createdAt":"...","expiresAt":null}
+
+curl -sS -b /tmp/nb.cookies https://notebook.example/api/tags/<tagID>/shares
+# → {"items":[{"id":"ts_...","lifetime":"long","createdAt":"...","expiresAt":null}]}
+
+curl -sS -b /tmp/nb.cookies -X DELETE \
+  https://notebook.example/api/tags/<tagID>/shares/<shareID>
+curl -sS -b /tmp/nb.cookies -X POST \
+  https://notebook.example/api/tags/<tagID>/shares/<shareID>/replace
+```
+
+- 公开地址是 `/collections/<token>/`，单篇是 `/collections/<token>/notes/<id>/`，资源在 `/collections/<token>/notes/<id>/assets/<name>`；不需要账号。
+- **动态公开**：合集列出该标签下当前所有未删除的笔记（按时间倒序分页）。链接发出后，把新笔记加入这个标签、或把笔记从标签移除，都会立刻反映在公开页面上，不需要重新生成链接；编辑标题或正文也会立即生效。
+- 完整的 `url`/`path`（含 `token`）只在生成或替换的响应里出现一次，之后列表里只有 id、类型、创建时间和到期时间；库里只存 token 的 SHA-256。链接一旦关闭页面就无法再查看，只能重新生成或替换；服务端无法找回旧链接。页面上「替换旧链接」会原子地撤销指定的一条长期链接并生成新链接（失败时旧链接仍有效）；替换后旧地址立即失效，需要把新地址重新发给收件人。
+- 30m 链接在到期时间后失效；long 链接不自动到期。到期、单独撤销、删除标签、删除/移走笔记都会让对应地址返回 404。仅把笔记从标签移除即可让它从合集消失（连同单篇地址和资源）。
+- 合集响应带 `Cache-Control: no-store` 和 `Referrer-Policy: no-referrer`，页面里也有 `no-referrer` 的 referrer meta。应用自身不记录请求行，也不把完整 token 写进日志或页面；但**入口层代理的访问日志会记录原始 URL**，生产部署必须按 deploy/README.md 的清单关闭或脱敏 `/collections/` 与 `/s/` 路径的访问日志。
+- **备份恢复会使全部合集链接失效**：`notebook restore` 激活恢复后的数据库前会撤销其中所有合集链接（单篇分享链接保持原有行为），恢复后旧合集地址一律 404，需要重新生成。恢复前的旧进程/旧链接不会因为备份里还有记录而继续可用。
+
 写入接口与限制：`POST /api/notes`（创建，返回 `id` 与 `revision`）、`PUT /api/notes/{id}`（带当前 `revision` 更新，过期返回 409）、`DELETE /api/notes/{id}`（软删除进回收站）、`POST /api/notes/{id}/assets`（multipart 字段 `file`，≤10 MB）。正文 ≤2 MiB；标题是纯文本，日期放进标题即可，系统没有单独的「日记」类型。token 与密码相互独立：改密码不会撤销 token，需要单独撤销。
 
 ## 测试
@@ -103,7 +155,7 @@ go test -tags chromium ./internal/render   # 真 Chrome 渲染 Mermaid（需要�
 前端（编辑器）的纯逻辑测试用 `node --test`（需要 Node >= 22.18），打包用 esbuild、产物已提交：
 
 ```sh
-cd web && npm test       # image-paste 辅助函数
+cd web && npm test       # image-paste、markdown-toolbar、标签状态等纯逻辑
 cd web && node build.mjs
 ```
 
@@ -117,6 +169,7 @@ cd web && node build.mjs
 - [前端设计](docs/superpowers/specs/2026-12-14-notebook-frontend-design.md)
 - [设计评审](docs/superpowers/specs/2026-12-14-notebook-design-review.md) 与 [实现前评审](docs/superpowers/specs/2026-12-14-notebook-review.md)
 - [实施计划](docs/superpowers/plans/2026-12-14-notebook-implementation.md)
+- [标签与合集分享设计](docs/superpowers/specs/2026-12-20-note-tags-design.md) 与 [实施计划](docs/superpowers/plans/2026-12-20-note-tags.md)
 
 ## 已知边界
 

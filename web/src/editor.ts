@@ -18,6 +18,12 @@ import {
   type UploadResult,
 } from "./image-paste.ts";
 import { ACTIONS, applyAction, type ActionId } from "./markdown-toolbar.ts";
+import {
+  confirmExposure,
+  parseExposureChallenge,
+  sameTagSet,
+  sharedLabels,
+} from "./tag-state.ts";
 
 const SAVE_DELAY = 800;
 const PREVIEW_DELAY = 350;
@@ -60,10 +66,58 @@ function start(root: HTMLElement) {
   const cmHost = document.getElementById("cm") as HTMLElement;
   const bodyField = document.getElementById("note-body") as HTMLTextAreaElement | null;
   const serverBody = bodyField ? bodyField.value : "";
+  const tagStateField = document.getElementById("tag-state") as HTMLTextAreaElement | null;
+  const tagChipsEl = document.getElementById("tag-chips") as HTMLElement | null;
+  const tagBanner = document.getElementById("tag-banner") as HTMLElement | null;
+  const tagBannerDetail = document.getElementById("tag-banner-detail") as HTMLElement | null;
+  const tagSearch = document.getElementById("tag-search") as HTMLInputElement | null;
+  const tagAddForm = document.getElementById("tag-add-form") as HTMLFormElement | null;
+  const tagAddSubmit = document.getElementById("tag-add-submit") as HTMLButtonElement | null;
+  const tagSuggestions = document.getElementById("tag-suggestions") as HTMLUListElement | null;
+  const tagEditorHint = document.getElementById("tag-editor-hint") as HTMLElement | null;
+  const DEFAULT_TAG_HINT =
+    "标签修改会单独保存，不触碰正文；若加入的标签正在分享，会先确认公开范围。";
+
+  const stringArray = (value: unknown): string[] => {
+    if (!Array.isArray(value)) return [];
+    const out: string[] = [];
+    for (const item of value) {
+      if (typeof item === "string" && item !== "" && !out.includes(item)) out.push(item);
+    }
+    return out;
+  };
+
+  // 已保存的标签关联和公开状态来自服务端（隐藏的 tag-state JSON）。
+  // 待保存的标签单独放在 pendingTagIds 里；只有正文保存之外的标签写请求
+  // 才会发送它，普通/强制/卸载正文保存一律不带 tagIds。
+  let savedTagIds: string[] = [];
+  let sharedTagIds: string[] = [];
+  if (tagStateField) {
+    try {
+      const parsed = JSON.parse(tagStateField.value) as { tagIds?: unknown; sharedTagIds?: unknown };
+      savedTagIds = stringArray(parsed.tagIds);
+      sharedTagIds = stringArray(parsed.sharedTagIds);
+    } catch {
+      // 服务端渲染的 JSON 异常时退回空状态，不阻断正文编辑。
+    }
+  }
+  let pendingTagIds = [...savedTagIds];
+  const tagNames = new Map<string, string>();
+  for (const chip of Array.from(document.querySelectorAll<HTMLElement>("#tag-chips [data-tag-chip]"))) {
+    const id = chip.dataset.tagChip ?? "";
+    const name = chip.querySelector<HTMLElement>(".tag-chip-name")?.textContent ?? "";
+    if (id !== "") tagNames.set(id, name);
+  }
 
   const draftKey = `note-draft-${noteId}`;
 
-  type Draft = { title: string; body: string; baseRevision: number; savedAt: number };
+  type Draft = {
+    title: string;
+    body: string;
+    baseRevision: number;
+    savedAt: number;
+    tagIds?: string[];
+  };
 
   const readDraft = (): Draft | null => {
     try {
@@ -71,11 +125,13 @@ function start(root: HTMLElement) {
       if (!raw) return null;
       const parsed = JSON.parse(raw) as Partial<Draft>;
       if (typeof parsed.body !== "string") return null;
+      const tagIds = Array.isArray(parsed.tagIds) ? stringArray(parsed.tagIds) : undefined;
       return {
         title: typeof parsed.title === "string" ? parsed.title : "",
         body: parsed.body,
         baseRevision: typeof parsed.baseRevision === "number" ? parsed.baseRevision : 0,
         savedAt: typeof parsed.savedAt === "number" ? parsed.savedAt : 0,
+        ...(tagIds !== undefined ? { tagIds } : {}),
       };
     } catch {
       return null;
@@ -83,10 +139,14 @@ function start(root: HTMLElement) {
   };
 
   const draft = readDraft();
-  const draftDiffers = draft !== null && (draft.body !== serverBody || draft.title !== titleInput.value);
+  const draftTagIds = draft && draft.tagIds !== undefined ? draft.tagIds : savedTagIds;
+  const bodyDraftDiffers = draft !== null && (draft.body !== serverBody || draft.title !== titleInput.value);
+  const tagDraftDiffers = draft !== null && !sameTagSet(draftTagIds, savedTagIds);
+  const draftDiffers = bodyDraftDiffers || tagDraftDiffers;
 
   if (draftDiffers && draft) {
     titleInput.value = draft.title;
+    pendingTagIds = [...draftTagIds];
   }
   const initialBody = draftDiffers && draft ? draft.body : serverBody;
 
@@ -168,11 +228,20 @@ function start(root: HTMLElement) {
   let saving = false;
   let queued = false;
   let queuedForce = false;
+  let queuedRetryTags = false;
   let saveTimer: number | undefined;
   let previewTimer: number | undefined;
   let idleTimer: number | undefined;
   let conflict = false;
-  let dirty = draftDiffers;
+  let dirty = bodyDraftDiffers;
+  // 取消公开确认不是保存：待保存的标签保留，但自动保存正文时不再反复弹确认，
+  // 直到用户再次修改标签或明确点保存。
+  let tagSaveDeferred = false;
+  let tagVersion = 0;
+  let refreshSeq = 0;
+  let catalogSeq = 0;
+  let suggestionSeq = 0;
+  let tagBusy = false;
   // 另存为副本之后，本地这段文字已经写进副本；离开页面时不要再把它存回原笔记的草稿。
   let forkedAway = false;
 
@@ -185,6 +254,7 @@ function start(root: HTMLElement) {
           body: view.state.doc.toString(),
           baseRevision: revision,
           savedAt: Date.now(),
+          tagIds: pendingTagIds,
         }),
       );
     } catch {
@@ -440,76 +510,381 @@ function start(root: HTMLElement) {
     bannerDetail.textContent = "";
   };
 
-  const runSave = async (force: boolean): Promise<void> => {
+  // ---------- 标签 ----------
+
+  const tagsDiffer = () => !sameTagSet(pendingTagIds, savedTagIds);
+
+  const renderTagChips = () => {
+    if (!tagChipsEl) return;
+    tagChipsEl.textContent = "";
+    if (pendingTagIds.length === 0) {
+      const empty = document.createElement("span");
+      empty.className = "tag-empty";
+      empty.id = "tag-empty";
+      empty.textContent = "还没有标签";
+      tagChipsEl.append(empty);
+      return;
+    }
+    for (const id of pendingTagIds) {
+      const name = tagNames.get(id) ?? "未知标签";
+      const chip = document.createElement("span");
+      chip.className = "tag-chip";
+      chip.dataset.tagChip = id;
+      const label = document.createElement("span");
+      label.className = "tag-chip-name";
+      label.textContent = name;
+      const remove = document.createElement("button");
+      remove.type = "button";
+      remove.className = "tag-chip-remove";
+      remove.dataset.removeTag = id;
+      remove.setAttribute("aria-label", `从这篇笔记移除标签：${name}`);
+      remove.textContent = "×";
+      chip.append(label, remove);
+      tagChipsEl.append(chip);
+    }
+  };
+
+  // 公开横幅只认服务端已保存的关联和公开状态；待保存的标签不改变横幅。
+  const renderTagBanner = () => {
+    if (!tagBanner || !tagBannerDetail) return;
+    const tags = Array.from(tagNames, ([id, name]) => ({ id, name }));
+    const labels = sharedLabels(tags, savedTagIds, sharedTagIds);
+    tagBannerDetail.textContent = labels.join("、");
+    tagBanner.hidden = labels.length === 0;
+  };
+
+  const adoptTagState = (data: { tagIds?: unknown; sharedTagIds?: unknown }) => {
+    if (Array.isArray(data.tagIds)) savedTagIds = stringArray(data.tagIds);
+    if (Array.isArray(data.sharedTagIds)) sharedTagIds = stringArray(data.sharedTagIds);
+    renderTagBanner();
+  };
+
+  type TagItem = { id: string; name: string };
+
+  const parseTagItems = (data: unknown): TagItem[] => {
+    if (typeof data !== "object" || data === null) return [];
+    const items = (data as { items?: unknown }).items;
+    if (!Array.isArray(items)) return [];
+    const out: TagItem[] = [];
+    for (const item of items) {
+      if (typeof item !== "object" || item === null) continue;
+      const t = item as { id?: unknown; name?: unknown };
+      if (typeof t.id === "string" && typeof t.name === "string") out.push({ id: t.id, name: t.name });
+    }
+    return out;
+  };
+
+  const hideTagSuggestions = () => {
+    suggestionSeq += 1;
+    if (!tagSuggestions) return;
+    tagSuggestions.hidden = true;
+    tagSuggestions.textContent = "";
+    tagSearch?.setAttribute("aria-expanded", "false");
+  };
+
+  const refreshCatalog = async (): Promise<void> => {
+    const seq = ++catalogSeq;
+    try {
+      const res = await fetch("/api/tags", {
+        credentials: "same-origin",
+        headers: { "X-Requested-With": "fetch" },
+      });
+      if (!res.ok) return;
+      const items = parseTagItems(await res.json().catch(() => null));
+      if (seq !== catalogSeq) return;
+      for (const item of items) tagNames.set(item.id, item.name);
+      renderTagChips();
+      renderTagBanner();
+    } catch {
+      // 目录刷新是后台辅助，失败不影响编辑和保存。
+    }
+  };
+
+  // 保存后或窗口重新聚焦时重读服务端的已保存关联/公开状态。这里从不改
+  // revision（否则会掩盖冲突），也不覆盖用户的正文草稿或待保存标签；
+  // 旧请求若在更新的本地状态或保存之后返回，直接丢弃。
+  const refreshFromServer = async (): Promise<void> => {
+    const seq = ++refreshSeq;
+    const version = tagVersion;
+    try {
+      const res = await fetch(`/api/notes/${encodeURIComponent(noteId)}`, {
+        credentials: "same-origin",
+      });
+      if (!res.ok) return;
+      const data = (await res.json().catch(() => null)) as
+        | { tagIds?: unknown; sharedTagIds?: unknown }
+        | null;
+      if (!data) return;
+      if (seq !== refreshSeq || version !== tagVersion || saving) return;
+      const nextSaved = Array.isArray(data.tagIds) ? stringArray(data.tagIds) : savedTagIds;
+      const nextShared = Array.isArray(data.sharedTagIds) ? stringArray(data.sharedTagIds) : sharedTagIds;
+      const noPending = sameTagSet(pendingTagIds, savedTagIds);
+      savedTagIds = nextSaved;
+      sharedTagIds = nextShared;
+      if (noPending) pendingTagIds = [...savedTagIds];
+      tagVersion += 1;
+      renderTagChips();
+      renderTagBanner();
+      if (dirty || tagsDiffer()) writeDraft();
+      else if (!conflict) clearDraft();
+    } catch {
+      // 后台刷新失败时保留当前显示，下一次聚焦或保存再试。
+    }
+  };
+
+  const loadTagSuggestions = async (value: string): Promise<void> => {
+    const query = value.trim();
+    const seq = ++suggestionSeq;
+    if (!tagSuggestions) return;
+    if (query === "") {
+      hideTagSuggestions();
+      return;
+    }
+    try {
+      const res = await fetch(`/api/tags?q=${encodeURIComponent(query)}`, {
+        credentials: "same-origin",
+        headers: { "X-Requested-With": "fetch" },
+      });
+      if (seq !== suggestionSeq) return;
+      if (!res.ok) {
+        hideTagSuggestions();
+        return;
+      }
+      const items = parseTagItems(await res.json().catch(() => null));
+      if (seq !== suggestionSeq) return;
+      for (const item of items) tagNames.set(item.id, item.name);
+      const lower = query.toLowerCase();
+      const exact = items.some((item) => item.name.trim().toLowerCase() === lower);
+      const available = items.filter((item) => !pendingTagIds.includes(item.id));
+      tagSuggestions.textContent = "";
+      for (const item of available) {
+        const li = document.createElement("li");
+        const button = document.createElement("button");
+        button.type = "button";
+        button.className = "tag-suggestion";
+        button.dataset.tagSuggest = item.id;
+        button.textContent = item.name;
+        li.append(button);
+        tagSuggestions.append(li);
+      }
+      if (!exact) {
+        const li = document.createElement("li");
+        const button = document.createElement("button");
+        button.type = "button";
+        button.className = "tag-suggestion tag-suggestion-create";
+        button.dataset.tagCreate = query;
+        button.textContent = `新建标签「${query}」并添加`;
+        li.append(button);
+        tagSuggestions.append(li);
+      }
+      if (tagSuggestions.childElementCount === 0) {
+        const li = document.createElement("li");
+        li.className = "tag-suggestion-empty";
+        li.textContent = "已经在标签里了";
+        tagSuggestions.append(li);
+      }
+      tagSuggestions.hidden = false;
+      tagSearch?.setAttribute("aria-expanded", "true");
+      renderTagChips();
+      renderTagBanner();
+    } catch {
+      if (seq === suggestionSeq) hideTagSuggestions();
+    }
+  };
+
+  // 标签写请求只带 revision 和 tagIds，不带正文；遇到服务端 409 公开确认
+  // 时只使用服务端返回的 challenge（token、标签和链接类型），确认后原样
+  // 回传 header 重试，范围变了服务端会再次 409，再次询问。
+  const saveTags = async (): Promise<"ok" | "stop"> => {
+    let confirmation = "";
+    for (;;) {
+      const sentTagIds = [...pendingTagIds];
+      const res = await fetch(`/api/notes/${encodeURIComponent(noteId)}`, {
+        method: "PUT",
+        credentials: "same-origin",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Requested-With": "fetch",
+          ...(confirmation === "" ? {} : { "X-Tag-Exposure-Confirmation": confirmation }),
+        },
+        body: JSON.stringify({ revision, tagIds: sentTagIds }),
+      });
+      if (res.status === 401) {
+        writeDraft();
+        location.href = "/login?next=" + encodeURIComponent(location.pathname + location.search);
+        return "stop";
+      }
+      if (res.status === 412) {
+        showConflict(await res.json().catch(() => null));
+        setState("error", "保存失败", "这一版在别处改过");
+        writeDraft();
+        return "stop";
+      }
+      if (res.status === 409) {
+        const challenge = parseExposureChallenge(await res.json().catch(() => null));
+        if (!challenge) {
+          setState("error", "保存失败", `服务返回 ${res.status}`);
+          writeDraft();
+          return "stop";
+        }
+        if (!(await confirmExposure(challenge.tags))) {
+          // 取消不是保存：待保存标签和草稿都留着，但不在自动保存正文时重试。
+          tagSaveDeferred = true;
+          if (tagEditorHint) tagEditorHint.textContent = "已取消公开确认，标签改动尚未保存；正文仍可单独保存。";
+          setState("dirty", "标签未保存", "已取消公开确认");
+          writeDraft();
+          return "stop";
+        }
+        confirmation = challenge.confirmation;
+        continue;
+      }
+      if (!res.ok) {
+        setState("error", "保存失败", `服务返回 ${res.status}`);
+        writeDraft();
+        return "stop";
+      }
+      const data = (await res.json().catch(() => null)) as
+        | { revision?: unknown; tagIds?: unknown; sharedTagIds?: unknown }
+        | null;
+      if (data && typeof data.revision === "number") {
+        revision = data.revision;
+        root.dataset.revision = String(revision);
+      }
+      if (data) adoptTagState(data);
+      // 请求在途时用户又改了标签：保留更新的 pendingTagIds，不用响应覆盖它。
+      if (sameTagSet(pendingTagIds, sentTagIds)) pendingTagIds = [...savedTagIds];
+      renderTagChips();
+      renderTagBanner();
+      if (!tagsDiffer() && tagEditorHint) tagEditorHint.textContent = DEFAULT_TAG_HINT;
+      return "ok";
+    }
+  };
+
+  const runSave = async (force: boolean, retryTags = false): Promise<void> => {
     if (saving) {
       queued = true;
       queuedForce = queuedForce || force;
+      queuedRetryTags = queuedRetryTags || retryTags;
       return;
     }
     if (saveTimer !== undefined) {
       clearTimeout(saveTimer);
       saveTimer = undefined;
     }
-    if (!dirty && !force) return;
+    if (retryTags) tagSaveDeferred = false;
+    const bodyDirty = dirty;
+    const tagDirty = tagsDiffer() && !tagSaveDeferred;
+    if (!bodyDirty && !tagDirty && !force) return;
     if (conflict && !force) {
       writeDraft();
       return;
     }
 
-    const body = view.state.doc.toString();
-    const title = titleInput.value;
     saving = true;
-    setState("saving", "保存中");
+    tagVersion += 1;
+    let didSave = false;
+    let stopped = false;
 
     try {
-      const url = `/api/notes/${encodeURIComponent(noteId)}${force ? "?force=1" : ""}`;
-      const res = await fetch(url, {
-        method: "PUT",
-        credentials: "same-origin",
-        headers: { "Content-Type": "application/json", "X-Requested-With": "fetch" },
-        body: JSON.stringify(force ? { title, body } : { revision, title, body }),
-      });
+      if (bodyDirty || force) {
+        setState("saving", "保存中");
+        const body = view.state.doc.toString();
+        const title = titleInput.value;
+        const hadPendingTags = !sameTagSet(pendingTagIds, savedTagIds);
+        const url = `/api/notes/${encodeURIComponent(noteId)}${force ? "?force=1" : ""}`;
+        const res = await fetch(url, {
+          method: "PUT",
+          credentials: "same-origin",
+          headers: { "Content-Type": "application/json", "X-Requested-With": "fetch" },
+          // 正文保存（普通、强制、卸载）一律不带 tagIds。
+          body: JSON.stringify(force ? { title, body } : { revision, title, body }),
+        });
 
-      if (res.status === 401) {
-        writeDraft();
-        location.href = "/login?next=" + encodeURIComponent(location.pathname + location.search);
-        return;
-      }
-      if (res.status === 412) {
-        showConflict(await res.json().catch(() => null));
-        setState("error", "保存失败", "这一版在别处改过");
-        writeDraft();
-        return;
-      }
-      if (!res.ok) {
-        setState("error", "保存失败", `服务返回 ${res.status}`);
-        writeDraft();
-        return;
+        if (res.status === 401) {
+          writeDraft();
+          location.href = "/login?next=" + encodeURIComponent(location.pathname + location.search);
+          return;
+        }
+        if (res.status === 412) {
+          showConflict(await res.json().catch(() => null));
+          setState("error", "保存失败", "这一版在别处改过");
+          writeDraft();
+          stopped = true;
+          return;
+        }
+        if (!res.ok) {
+          setState("error", "保存失败", `服务返回 ${res.status}`);
+          writeDraft();
+          stopped = true;
+          return;
+        }
+
+        const data = (await res.json().catch(() => null)) as
+          | { revision?: unknown; tagIds?: unknown; sharedTagIds?: unknown }
+          | null;
+        if (data && typeof data.revision === "number") {
+          revision = data.revision;
+          root.dataset.revision = String(revision);
+        }
+        if (data) adoptTagState(data);
+        // 若没有待保存的标签改动，采用服务端返回的已保存关联；有改动时保留 pending。
+        if (!hadPendingTags) {
+          pendingTagIds = [...savedTagIds];
+          renderTagChips();
+        }
+        dirty = view.state.doc.toString() !== body || titleInput.value !== title;
+        hideConflict();
+        setBadge("queued");
+        pollRenderStatus();
+        void refreshPreview(true);
+        didSave = true;
+        tagVersion += 1;
       }
 
-      const data = (await res.json().catch(() => null)) as { revision?: unknown } | null;
-      if (data && typeof data.revision === "number") {
-        revision = data.revision;
-        root.dataset.revision = String(revision);
+      // 正文写完之后再写标签（同一队列里串行），保证两边都用最新 revision。
+      if (!stopped && !conflict && !tagSaveDeferred && tagsDiffer()) {
+        setState("saving", "保存中");
+        const outcome = await saveTags();
+        if (outcome === "ok") {
+          didSave = true;
+          tagVersion += 1;
+        } else {
+          stopped = true;
+        }
       }
-      dirty = view.state.doc.toString() !== body || titleInput.value !== title;
-      clearDraft();
-      hideConflict();
-      setBadge("queued");
-      pollRenderStatus();
-      setState("saved", `已保存 ${clock()}`);
-      if (dirty) scheduleSave();
-      void refreshPreview(true);
+
+      if (!stopped && !conflict) {
+        if (!dirty && !tagsDiffer()) {
+          clearDraft();
+          setState("saved", `已保存 ${clock()}`);
+        } else {
+          writeDraft();
+          if (dirty) {
+            setState("dirty", "未保存");
+            scheduleSave();
+          } else if (tagsDiffer()) {
+            setState("dirty", "标签未保存", tagSaveDeferred ? "已取消公开确认" : "标签改动尚未保存");
+            if (!tagSaveDeferred) scheduleSave();
+          }
+        }
+      }
     } catch {
       setState("error", "保存失败", "连不上服务");
       writeDraft();
+      stopped = true;
     } finally {
       saving = false;
+      if (didSave || conflict) {
+        void refreshFromServer();
+        if (didSave) void refreshCatalog();
+      }
       if (queued) {
         const nextForce = queuedForce;
+        const nextRetryTags = queuedRetryTags;
         queued = false;
         queuedForce = false;
-        void runSave(nextForce);
+        queuedRetryTags = false;
+        void runSave(nextForce, nextRetryTags);
       }
     }
   };
@@ -523,7 +898,7 @@ function start(root: HTMLElement) {
   };
 
   function saveNow(): boolean {
-    void runSave(false);
+    void runSave(false, true);
     return true;
   }
 
@@ -538,6 +913,133 @@ function start(root: HTMLElement) {
     setState("dirty", "未保存");
     scheduleSave();
     schedulePreview();
+  };
+
+  const onTagEdit = () => {
+    tagVersion += 1;
+    tagSaveDeferred = false;
+    if (tagEditorHint) tagEditorHint.textContent = DEFAULT_TAG_HINT;
+    if (conflict) {
+      setState("dirty", "未保存", "这一版在别处改过");
+      writeDraft();
+      return;
+    }
+    setState("dirty", "未保存", "标签未保存");
+    writeDraft();
+    scheduleSave();
+  };
+
+  const addPendingTag = (id: string, name: string) => {
+    if (name !== "") tagNames.set(id, name);
+    if (tagSearch) tagSearch.value = "";
+    hideTagSuggestions();
+    if (pendingTagIds.includes(id)) {
+      if (tagEditorHint) tagEditorHint.textContent = "这个标签已经在笔记里了。";
+      return;
+    }
+    pendingTagIds = [...pendingTagIds, id];
+    renderTagChips();
+    onTagEdit();
+  };
+
+  const createTagRequest = async (
+    name: string,
+  ): Promise<{ item?: TagItem; error?: string; conflict?: boolean }> => {
+    try {
+      const res = await fetch("/api/tags", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "Content-Type": "application/json", "X-Requested-With": "fetch" },
+        body: JSON.stringify({ name }),
+      });
+      if (res.status === 401) {
+        writeDraft();
+        location.href = "/login?next=" + encodeURIComponent(location.pathname + location.search);
+        return {};
+      }
+      if (res.status === 409) return { conflict: true, error: "同名标签已存在，请从建议里选择它。" };
+      if (!res.ok) {
+        return {
+          error:
+            res.status === 400
+              ? "标签名需要 1–80 个字符（去掉首尾空格）。"
+              : `创建标签失败：服务返回 ${res.status}。`,
+        };
+      }
+      const data = (await res.json().catch(() => null)) as { id?: unknown; name?: unknown } | null;
+      if (!data || typeof data.id !== "string") return { error: "创建标签失败：服务没有返回标签。" };
+      return {
+        item: { id: data.id, name: typeof data.name === "string" && data.name !== "" ? data.name : name },
+      };
+    } catch {
+      return { error: "创建标签失败：连不上服务。检查连接后重试。" };
+    }
+  };
+
+  const submitTagQuery = async (value: string): Promise<void> => {
+    const query = value.trim();
+    if (query === "" || tagBusy) return;
+    tagBusy = true;
+    if (tagAddSubmit) tagAddSubmit.disabled = true;
+    try {
+      const res = await fetch(`/api/tags?q=${encodeURIComponent(query)}`, {
+        credentials: "same-origin",
+        headers: { "X-Requested-With": "fetch" },
+      });
+      if (res.status === 401) {
+        writeDraft();
+        location.href = "/login?next=" + encodeURIComponent(location.pathname + location.search);
+        return;
+      }
+      if (!res.ok) {
+        if (tagEditorHint) tagEditorHint.textContent = `查找标签失败：服务返回 ${res.status}。`;
+        return;
+      }
+      const items = parseTagItems(await res.json().catch(() => null));
+      const lower = query.toLowerCase();
+      const exact = items.find((item) => item.name.trim().toLowerCase() === lower);
+      for (const item of items) tagNames.set(item.id, item.name);
+      if (exact) {
+        if (pendingTagIds.includes(exact.id)) {
+          if (tagEditorHint) tagEditorHint.textContent = "这个标签已经在笔记里了。";
+          if (tagSearch) tagSearch.value = "";
+          hideTagSuggestions();
+          return;
+        }
+        addPendingTag(exact.id, exact.name);
+        return;
+      }
+      const created = await createTagRequest(query);
+      if (created.item) {
+        addPendingTag(created.item.id, created.item.name);
+        return;
+      }
+      if (created.error && tagEditorHint) tagEditorHint.textContent = created.error;
+      if (created.conflict) void loadTagSuggestions(query);
+    } catch {
+      if (tagEditorHint) tagEditorHint.textContent = "查找标签失败：连不上服务。检查连接后重试。";
+    } finally {
+      tagBusy = false;
+      if (tagAddSubmit) tagAddSubmit.disabled = false;
+    }
+  };
+
+  const handleSuggestionCreate = async (name: string): Promise<void> => {
+    if (name === "" || tagBusy) return;
+    tagBusy = true;
+    if (tagAddSubmit) tagAddSubmit.disabled = true;
+    try {
+      const created = await createTagRequest(name);
+      if (created.item) {
+        addPendingTag(created.item.id, created.item.name);
+        return;
+      }
+      if (created.error && tagEditorHint) tagEditorHint.textContent = created.error;
+      if (created.conflict) void loadTagSuggestions(name);
+    } finally {
+      tagBusy = false;
+      if (tagAddSubmit) tagAddSubmit.disabled = false;
+    }
   };
 
   // ---------- 预览 ----------
@@ -621,13 +1123,13 @@ function start(root: HTMLElement) {
   });
 
   saveButton?.addEventListener("click", () => {
-    void runSave(false);
+    void runSave(false, true);
   });
 
   overwriteButton.addEventListener("click", async () => {
     overwriteButton.disabled = true;
     try {
-      await runSave(true);
+      await runSave(true, true);
     } finally {
       overwriteButton.disabled = false;
     }
@@ -712,13 +1214,81 @@ function start(root: HTMLElement) {
     if (!(event.metaKey || event.ctrlKey)) return;
     if (event.key === "s" || event.key === "S" || event.key === "Enter") {
       event.preventDefault();
-      void runSave(false);
+      void runSave(false, true);
     }
   });
 
+  // ---------- 标签事件 ----------
+
+  tagChipsEl?.addEventListener("click", (event) => {
+    const button = (event.target as HTMLElement | null)?.closest<HTMLElement>("[data-remove-tag]");
+    if (!button) return;
+    const id = button.dataset.removeTag ?? "";
+    if (id === "" || !pendingTagIds.includes(id)) return;
+    // 单个 × 只解除这篇笔记与这个标签的关联，不删除标签，也不影响其他笔记。
+    pendingTagIds = pendingTagIds.filter((item) => item !== id);
+    renderTagChips();
+    onTagEdit();
+  });
+
+  tagAddForm?.addEventListener("submit", (event) => {
+    event.preventDefault();
+    void submitTagQuery(tagSearch?.value ?? "");
+  });
+
+  tagSearch?.addEventListener("input", () => {
+    void loadTagSuggestions(tagSearch.value);
+  });
+
+  tagSearch?.addEventListener("focus", () => {
+    if (tagSearch.value.trim() !== "") void loadTagSuggestions(tagSearch.value);
+  });
+
+  tagSearch?.addEventListener("keydown", (event) => {
+    if (event.key === "Escape") {
+      hideTagSuggestions();
+    }
+  });
+
+  tagSuggestions?.addEventListener("mousedown", (event) => {
+    event.preventDefault();
+  });
+
+  tagSuggestions?.addEventListener("click", (event) => {
+    const button = (event.target as HTMLElement | null)?.closest<HTMLElement>("button");
+    if (!button) return;
+    const suggestId = button.dataset.tagSuggest;
+    if (suggestId) {
+      addPendingTag(suggestId, tagNames.get(suggestId) ?? "");
+      return;
+    }
+    const createName = button.dataset.tagCreate;
+    if (createName) void handleSuggestionCreate(createName);
+  });
+
+  document.addEventListener("pointerdown", (event) => {
+    const target = event.target as Node | null;
+    if (!target) return;
+    if (tagSearch?.contains(target) || tagSuggestions?.contains(target)) return;
+    hideTagSuggestions();
+  });
+
+  const refreshOnReturn = () => {
+    if (forkedAway) return;
+    void refreshFromServer();
+    void refreshCatalog();
+  };
+
+  window.addEventListener("focus", refreshOnReturn);
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible") refreshOnReturn();
+  });
+
   window.addEventListener("pagehide", () => {
-    if (!dirty || forkedAway) return;
+    if (forkedAway) return;
+    if (!dirty && !tagsDiffer()) return;
     writeDraft();
+    if (!dirty) return;
     const body = view.state.doc.toString();
     if (body.length > 48000) return;
     void fetch(`/api/notes/${encodeURIComponent(noteId)}`, {
@@ -734,13 +1304,19 @@ function start(root: HTMLElement) {
 
   syncTitle();
   updateWordCount();
+  renderTagChips();
+  renderTagBanner();
   if (dirty) {
     setState("dirty", "未保存");
+  } else if (tagsDiffer()) {
+    setState("dirty", "标签未保存");
   } else {
     stateEl.dataset.state = "saved";
     stateEl.textContent = "";
     stateEl.classList.add("idle");
   }
+  void refreshCatalog();
+  void refreshFromServer();
   // 新建的笔记标题是服务端给的「未命名」：把焦点放进标题并全选，
   // 直接打字就是给它起名，不用先删掉占位文字。
   if (titleInput.value === "未命名" && view.state.doc.length === 0) {

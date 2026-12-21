@@ -23,7 +23,7 @@ func nonceFromBody(t *testing.T, body string) string {
 
 func TestPagesRequireLogin(t *testing.T) {
 	e := newTestServer(t)
-	for _, target := range []string{"/", "/trash", "/admin/users"} {
+	for _, target := range []string{"/", "/trash", "/tags", "/admin/users"} {
 		rec := serve(e, newRequest(e, http.MethodGet, target))
 		if rec.Code != http.StatusSeeOther {
 			t.Fatalf("GET %s: status = %d, want 303", target, rec.Code)
@@ -350,6 +350,278 @@ func TestListPagination(t *testing.T) {
 	if !strings.Contains(body, "没有匹配") {
 		t.Fatalf("GET /?q=zzz: missing the no-match copy")
 	}
+}
+
+// TestTagsPages covers the server-rendered tag surface: the nav entry, the
+// management page, filtering and pagination on the list page, the public
+// status indicator, and escaping of hostile tag names.
+func TestTagsPages(t *testing.T) {
+	e := newTestServer(t)
+	u := e.newUser("taylor", "pw", "")
+
+	mkTag := func(name string) string {
+		t.Helper()
+		rec := serveAs(e, u, http.MethodPost, "/api/tags", `{"name":`+quoteJSON(name)+`}`)
+		if rec.Code != http.StatusCreated {
+			t.Fatalf("create tag %q: status = %d, body %q", name, rec.Code, rec.Body.String())
+		}
+		var tag struct {
+			ID string `json:"id"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &tag); err != nil || tag.ID == "" {
+			t.Fatalf("create tag %q: bad body %q (%v)", name, rec.Body.String(), err)
+		}
+		return tag.ID
+	}
+	work := mkTag("工作")
+	hostileName := `阅读 <script>alert(1)</script> & "记"`
+	hostile := mkTag(hostileName)
+	unused := mkTag("未使用")
+
+	// Every app page has the tag management entry in its nav.
+	listBody := serveAs(e, u, http.MethodGet, "/").Body.String()
+	if !strings.Contains(listBody, `href="/tags"`) || !strings.Contains(listBody, ">标签<") {
+		t.Fatalf("list page nav is missing the tags entry")
+	}
+
+	// The management page lists every tag, used or not, and offers the
+	// create and share controls.
+	rec := serveAs(e, u, http.MethodGet, "/tags")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /tags: status = %d, body %q", rec.Code, rec.Body.String())
+	}
+	tagsBody := rec.Body.String()
+	for _, want := range []string{
+		"id=\"tag-create-form\"",
+		"工作",
+		"未使用",
+		"30 分钟",
+		"生成链接",
+		"href=\"/?tag=" + work + "\"",
+	} {
+		if !strings.Contains(tagsBody, want) {
+			t.Fatalf("tags page missing %q", want)
+		}
+	}
+	if strings.Contains(tagsBody, "<script>alert(1)</script>") || !strings.Contains(tagsBody, "&lt;script&gt;alert(1)&lt;/script&gt;") {
+		t.Fatalf("tags page did not escape the tag name")
+	}
+	if unused == "" || !strings.Contains(tagsBody, "共 0 篇笔记") {
+		t.Fatalf("tags page should show an unused tag with a zero note count")
+	}
+
+	// Searching tags is server-rendered and keeps the page usable.
+	searchBody := serveAs(e, u, http.MethodGet, "/tags?q="+url.QueryEscape("工作")).Body.String()
+	if !strings.Contains(searchBody, "工作") || strings.Contains(searchBody, "未使用") {
+		t.Fatalf("tag search did not filter to the matching tag")
+	}
+	noTagBody := serveAs(e, u, http.MethodGet, "/tags?q="+url.QueryEscape("不存在")).Body.String()
+	if !strings.Contains(noTagBody, "没有匹配") {
+		t.Fatalf("tag search with no match is missing its empty state")
+	}
+
+	// Create 35 notes that all carry the work tag and match the keyword.
+	const totalTagged = 35
+	firstNoteID := ""
+	firstRevision := 0
+	for i := 1; i <= totalTagged; i++ {
+		title := "分页笔记 " + fmt.Sprintf("%02d", i)
+		payload := `{"title":` + quoteJSON(title) + `,"tagIds":[` + quoteJSON(work) + `]}`
+		rec := serveAs(e, u, http.MethodPost, "/api/notes", payload)
+		if rec.Code != http.StatusCreated {
+			t.Fatalf("create tagged note %d: status = %d, body %q", i, rec.Code, rec.Body.String())
+		}
+		if i == 1 {
+			var note struct {
+				ID       string `json:"id"`
+				Revision int    `json:"revision"`
+			}
+			if err := json.Unmarshal(rec.Body.Bytes(), &note); err != nil || note.ID == "" {
+				t.Fatalf("create tagged note: bad body %q (%v)", rec.Body.String(), err)
+			}
+			firstNoteID = note.ID
+			firstRevision = note.Revision
+		}
+	}
+	// Give the first note a second tag whose name needs escaping.
+	rec = serveAs(e, u, http.MethodPut, "/api/notes/"+firstNoteID,
+		`{"revision":`+fmt.Sprint(firstRevision)+`,"tagIds":[`+quoteJSON(work)+`,`+quoteJSON(hostile)+`]}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("tag first note: status = %d, body %q", rec.Code, rec.Body.String())
+	}
+
+	// The list page shows clickable tags and escapes the hostile name. The
+	// first (oldest) note is on page two of the unfiltered list.
+	rec = serveAs(e, u, http.MethodGet, "/?page=2")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /?page=2: status = %d", rec.Code)
+	}
+	listBody = rec.Body.String()
+	if !strings.Contains(listBody, `class="tag-link" href="/?tag=`+work+`"`) {
+		t.Fatalf("list rows are missing the clickable work tag")
+	}
+	if !strings.Contains(listBody, `class="tag-link" href="/?tag=`+hostile+`"`) {
+		t.Fatalf("list rows are missing the clickable hostile tag")
+	}
+	if strings.Contains(listBody, "<script>alert(1)</script>") || !strings.Contains(listBody, "&lt;script&gt;alert(1)&lt;/script&gt;") {
+		t.Fatalf("list page did not escape the tag name")
+	}
+
+	// Filter plus keyword pagination keeps both conditions and the tag links
+	// always drop the page parameter (switching filters starts at page one).
+	rec = serveAs(e, u, http.MethodGet, "/?tag="+work+"&q="+url.QueryEscape("分页")+"&page=2")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("filtered page 2: status = %d", rec.Code)
+	}
+	page2 := rec.Body.String()
+	if got := strings.Count(page2, `class="note-row"`); got != 5 {
+		t.Fatalf("filtered page 2: %d rows, want 5", got)
+	}
+	if !strings.Contains(page2, "共 35 篇 · 第 2 / 2 页") {
+		t.Fatalf("filtered page 2: missing the filtered total")
+	}
+	for _, want := range []string{"tag=" + work, "q=%E5%88%86%E9%A1%B5", "page=1"} {
+		if !strings.Contains(page2, want) {
+			t.Fatalf("filtered page 2: previous link lost %q", want)
+		}
+	}
+	if strings.Contains(page2, "page=3") {
+		t.Fatalf("filtered page 2: links past the last page")
+	}
+	tagLinkRE := regexp.MustCompile(`class="tag-link" href="([^"]+)"`)
+	tagLinks := tagLinkRE.FindAllStringSubmatch(page2, -1)
+	if len(tagLinks) == 0 {
+		t.Fatalf("filtered page 2: no tag links found")
+	}
+	for _, m := range tagLinks {
+		if strings.Contains(m[1], "page=") {
+			t.Fatalf("switching a tag filter kept the page parameter: %s", m[1])
+		}
+		if !strings.Contains(m[1], "q=%E5%88%86%E9%A1%B5") {
+			t.Fatalf("tag filter link dropped the active keyword: %s", m[1])
+		}
+	}
+	prevRE := regexp.MustCompile(`href="([^"]*page=1[^"]*)"`)
+	if m := prevRE.FindStringSubmatch(page2); m == nil || !strings.Contains(m[1], "tag="+work) || !strings.Contains(m[1], "q=%E5%88%86%E9%A1%B5") {
+		t.Fatalf("filtered page 2: previous link = %v, want page, tag and q", m)
+	}
+
+	// Filtered search with no hits has no pager and says what was searched.
+	emptyBody := serveAs(e, u, http.MethodGet, "/?tag="+work+"&q=zzz").Body.String()
+	if strings.Contains(emptyBody, `class="pager"`) || !strings.Contains(emptyBody, "没有匹配") {
+		t.Fatalf("filtered no-match page should have no pager and a clear message")
+	}
+
+	// Another account's tag id behaves like a missing tag and never leaks its name.
+	bob := e.newUser("bob", "pw", "")
+	bobTagRec := serveAs(e, bob, http.MethodPost, "/api/tags", `{"name":"秘密"}`)
+	var bobTag struct {
+		ID string `json:"id"`
+	}
+	if err := json.Unmarshal(bobTagRec.Body.Bytes(), &bobTag); err != nil || bobTag.ID == "" {
+		t.Fatalf("bob create tag: %q (%v)", bobTagRec.Body.String(), err)
+	}
+	foreignBody := serveAs(e, u, http.MethodGet, "/?tag="+bobTag.ID).Body.String()
+	if !strings.Contains(foreignBody, "没有找到这个标签") || strings.Contains(foreignBody, "秘密") {
+		t.Fatalf("foreign tag filter should look missing without leaking its name")
+	}
+
+	// Sharing a tag marks its notes as public on the list page. The tags page
+	// then shows both link types with their times, and never the raw token.
+	for _, payload := range []string{
+		`{"lifetime":"long"}`,
+	} {
+		rec = serveAs(e, u, http.MethodPost, "/api/tags/"+work+"/shares", payload)
+		if rec.Code != http.StatusCreated {
+			t.Fatalf("share work tag: status = %d, body %q", rec.Code, rec.Body.String())
+		}
+	}
+	rec = serveAs(e, u, http.MethodPost, "/api/tags/"+hostile+"/shares", `{"lifetime":"30m"}`)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("share hostile tag: status = %d, body %q", rec.Code, rec.Body.String())
+	}
+	listBody = serveAs(e, u, http.MethodGet, "/").Body.String()
+	if !strings.Contains(listBody, `class="public-mark"`) {
+		t.Fatalf("list page is missing the public status marker for shared tags")
+	}
+	tagsBody = serveAs(e, u, http.MethodGet, "/tags").Body.String()
+	for _, want := range []string{"长期链接", "30 分钟链接", "有效至", "data-revoke-share=", "data-replace-share="} {
+		if !strings.Contains(tagsBody, want) {
+			t.Fatalf("tags page after sharing missing %q", want)
+		}
+	}
+	if strings.Contains(tagsBody, "/collections/") || strings.Contains(tagsBody, "ct_") {
+		t.Fatalf("tags page leaked a collection capability token")
+	}
+
+	// The editor receives saved and shared tag state from the server and shows
+	// a persistent banner naming the saved tags that are public right now.
+	rec = serveAs(e, u, http.MethodGet, "/edit/"+firstNoteID)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("editor: status = %d, body %q", rec.Code, rec.Body.String())
+	}
+	editorBody := rec.Body.String()
+	for _, want := range []string{
+		`id="tag-banner"`,
+		`id="tag-state"`,
+		`id="tag-search"`,
+		`id="tag-chips"`,
+		`data-remove-tag="` + work + `"`,
+		`data-remove-tag="` + hostile + `"`,
+	} {
+		if !strings.Contains(editorBody, want) {
+			t.Fatalf("editor page missing %q", want)
+		}
+	}
+	if strings.Contains(editorBody, `id="tag-banner" hidden`) {
+		t.Fatalf("editor banner should be visible when saved tags are shared")
+	}
+	stateRE := regexp.MustCompile(`(?s)id="tag-state"[^>]*>(.*?)</textarea>`)
+	stateMatch := stateRE.FindStringSubmatch(editorBody)
+	if stateMatch == nil {
+		t.Fatalf("editor page has no tag-state payload")
+	}
+	var tagState struct {
+		TagIDs       []string `json:"tagIds"`
+		SharedTagIDs []string `json:"sharedTagIds"`
+	}
+	if err := json.Unmarshal([]byte(htmlUnescape(stateMatch[1])), &tagState); err != nil {
+		t.Fatalf("editor tag-state JSON: %v", err)
+	}
+	if len(tagState.TagIDs) != 2 || len(tagState.SharedTagIDs) != 2 {
+		t.Fatalf("editor tag-state = %+v, want two saved and two shared tags", tagState)
+	}
+	// The banner names both public tags, with the hostile one escaped.
+	if !strings.Contains(editorBody, "公开") || strings.Contains(editorBody, "<script>alert(1)</script>") {
+		t.Fatalf("editor banner lost its public tag labels or failed to escape them")
+	}
+	if !strings.Contains(editorBody, "工作") || !strings.Contains(editorBody, "&lt;script&gt;alert(1)&lt;/script&gt;") {
+		t.Fatalf("editor banner should name saved public tags")
+	}
+
+	if firstNoteID == "" || hostile == "" {
+		t.Fatalf("test setup incomplete")
+	}
+}
+
+// quoteJSON makes a JSON string literal for test payloads built by hand.
+func quoteJSON(s string) string {
+	b, _ := json.Marshal(s)
+	return string(b)
+}
+
+// htmlUnescape reverses the escaping the template applies inside the hidden
+// textarea that carries the editor's tag state.
+func htmlUnescape(s string) string {
+	r := strings.NewReplacer(
+		"&amp;", "&",
+		"&lt;", "<",
+		"&gt;", ">",
+		"&#34;", `"`,
+		"&#39;", "'",
+		"&#43;", "+",
+	)
+	return r.Replace(s)
 }
 
 func TestLoginPageHintWithAccounts(t *testing.T) {

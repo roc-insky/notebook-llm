@@ -149,6 +149,7 @@ func New(cfg config.Config, deps Deps) *Server {
 	mux.HandleFunc("POST /logout", s.handleLogoutPage)
 	mux.HandleFunc("GET /{$}", s.handleListPage)
 	mux.HandleFunc("GET /edit/{id}", s.handleEditorPage)
+	mux.HandleFunc("GET /tags", s.handleTagsPage)
 	mux.HandleFunc("GET /trash", s.handleTrashPage)
 	mux.HandleFunc("GET /admin/users", s.handleAdminUsersPage)
 	mux.HandleFunc("POST /admin/users", s.handleAdminCreateUserPage)

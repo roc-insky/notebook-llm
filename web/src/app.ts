@@ -1,6 +1,12 @@
 // 列表页和回收站页的交互。页面是服务端渲染的，这里只补新建、删除、恢复和分享面板。
 // 失败一律写在一行提示里：发生了什么，下一步做什么。
 
+import {
+  confirmExposure,
+  lifetimeLabel,
+  parseExposureChallenge,
+} from "./tag-state.ts";
+
 const loginHref = () => "/login?next=" + encodeURIComponent(location.pathname + location.search);
 
 const errorBox = document.getElementById("list-error");
@@ -17,13 +23,19 @@ const hideError = () => {
   errorBox.textContent = "";
 };
 
-const send = (method: string, url: string, body?: unknown): Promise<Response> =>
+const send = (
+  method: string,
+  url: string,
+  body?: unknown,
+  extraHeaders?: Record<string, string>,
+): Promise<Response> =>
   fetch(url, {
     method,
     credentials: "same-origin",
     headers: {
       "X-Requested-With": "fetch",
       ...(body === undefined ? {} : { "Content-Type": "application/json" }),
+      ...extraHeaders,
     },
     body: body === undefined ? undefined : JSON.stringify(body),
   });
@@ -93,16 +105,41 @@ for (const button of Array.from(document.querySelectorAll<HTMLButtonElement>("[d
     button.disabled = true;
     hideError();
     try {
-      const res = await send("POST", `/api/notes/${encodeURIComponent(id)}/restore`);
-      if (res.status === 401) {
-        location.href = loginHref();
+      // Restoring a note whose tags are currently shared can publish it
+      // immediately. The server answers the first attempt with a 409
+      // challenge naming the affected tags and link types; only the exact
+      // server token is ever echoed back. Cancelling sends no retry. If the
+      // public scope changed between the challenge and the retry, the server
+      // answers with a fresh challenge and we ask again.
+      let confirmation = "";
+      for (;;) {
+        const res = await send(
+          "POST",
+          `/api/notes/${encodeURIComponent(id)}/restore`,
+          undefined,
+          confirmation === "" ? undefined : { "X-Tag-Exposure-Confirmation": confirmation },
+        );
+        if (res.status === 401) {
+          location.href = loginHref();
+          return;
+        }
+        if (res.status === 409) {
+          const challenge = parseExposureChallenge(await res.json().catch(() => null));
+          if (!challenge) {
+            showError("恢复失败：服务要求确认公开范围，但返回内容无法识别。刷新页面后重试。");
+            return;
+          }
+          if (!(await confirmExposure(challenge.tags))) return;
+          confirmation = challenge.confirmation;
+          continue;
+        }
+        if (!res.ok && res.status !== 404) {
+          showError(`恢复失败：服务返回 ${res.status}。刷新页面后重试。`);
+          return;
+        }
+        location.reload();
         return;
       }
-      if (!res.ok && res.status !== 404) {
-        showError(`恢复失败：服务返回 ${res.status}。刷新页面后重试。`);
-        return;
-      }
-      location.reload();
     } catch {
       showError("恢复失败：连不上服务。检查服务是否在运行，然后重试。");
     } finally {
@@ -368,4 +405,342 @@ document.addEventListener("pointerdown", (ev) => {
   const t = ev.target as Node | null;
   if (t && (openShare.pop.contains(t) || openShare.toggle.contains(t))) return;
   closeSharePop();
+});
+
+// ---------- 标签管理页 ----------
+// 标签管理页由服务端渲染；这里处理创建、改名、删除和分享链接的生命周期。
+// 标签删除、撤销、替换的确认文案各不相同，避免把「撤销单条链接」和
+// 「替换长期链接」做成同一个动作。
+
+const tagErrorText = (res: Response, action: string): string => {
+  if (res.status === 409) return `${action}失败：同名标签已存在（不区分大小写）。换一个名字再试。`;
+  if (res.status === 400) return `${action}失败：标签名需要 1–80 个字符（去掉首尾空格）。`;
+  if (res.status === 404) return `${action}失败：标签不存在了。刷新页面后重试。`;
+  return `${action}失败：服务返回 ${res.status}。刷新页面后重试。`;
+};
+
+// 完整合集链接只在创建或替换成功后展示一次。关闭或刷新页面后，DOM 里
+// 不再保留它；share-list 永远只显示类型和时间，不包含 token。
+const linkReveal = document.getElementById("link-reveal");
+let revealUrl = "";
+let revealShouldReload = false;
+
+function closeLinkReveal(): void {
+  if (!linkReveal || linkReveal.hidden) return;
+  const urlField = linkReveal.querySelector<HTMLElement>("#link-reveal-url");
+  const titleField = linkReveal.querySelector<HTMLElement>("#link-reveal-title");
+  const noteField = linkReveal.querySelector<HTMLElement>("#link-reveal-note");
+  const copy = linkReveal.querySelector<HTMLButtonElement>("[data-copy-link]");
+  revealUrl = "";
+  urlField && (urlField.textContent = "");
+  titleField && (titleField.textContent = "");
+  noteField && (noteField.textContent = "");
+  copy && (copy.textContent = "复制链接");
+  linkReveal.hidden = true;
+  if (revealShouldReload) {
+    revealShouldReload = false;
+    location.reload();
+  }
+}
+
+function showLinkReveal(titleText: string, noteText: string, url: string): void {
+  if (!linkReveal) return;
+  const titleField = linkReveal.querySelector<HTMLElement>("#link-reveal-title");
+  const noteField = linkReveal.querySelector<HTMLElement>("#link-reveal-note");
+  const urlField = linkReveal.querySelector<HTMLElement>("#link-reveal-url");
+  const copy = linkReveal.querySelector<HTMLButtonElement>("[data-copy-link]");
+  if (!titleField || !noteField || !urlField || !copy) return;
+  titleField.textContent = titleText;
+  noteField.textContent = noteText;
+  urlField.textContent = url;
+  copy.textContent = "复制链接";
+  copy.disabled = false;
+  revealUrl = url;
+  revealShouldReload = true;
+  linkReveal.hidden = false;
+  copy.focus();
+}
+
+if (linkReveal) {
+  const copy = linkReveal.querySelector<HTMLButtonElement>("[data-copy-link]");
+  const close = linkReveal.querySelector<HTMLButtonElement>("[data-close-link-reveal]");
+  copy?.addEventListener("click", async () => {
+    if (revealUrl === "") return;
+    const how = await copyShareUrl(linkReveal, revealUrl);
+    if (!copy) return;
+    copy.textContent = how === "manual" ? "已选中，按 Ctrl/Cmd+C" : "已复制";
+    window.setTimeout(() => {
+      if (copy.isConnected) copy.textContent = "复制链接";
+    }, SHARE_FEEDBACK_MS);
+  });
+  close?.addEventListener("click", closeLinkReveal);
+  document.addEventListener("keydown", (ev) => {
+    if (ev.key !== "Escape" || linkReveal.hidden) return;
+    ev.preventDefault();
+    closeLinkReveal();
+  });
+}
+
+async function createTagShare(
+  tagID: string,
+  lifetime: string,
+  button: HTMLButtonElement | null,
+): Promise<void> {
+  hideError();
+  if (button) button.disabled = true;
+  try {
+    const res = await send("POST", `/api/tags/${encodeURIComponent(tagID)}/shares`, { lifetime });
+    if (res.status === 401) {
+      location.href = loginHref();
+      return;
+    }
+    if (!res.ok) {
+      showError(`生成链接失败：服务返回 ${res.status}。刷新页面后重试。`);
+      return;
+    }
+    const body = (await res.json().catch(() => null)) as { url?: unknown; expiresAt?: unknown } | null;
+    const url = body && typeof body.url === "string" ? body.url : "";
+    if (url === "") {
+      showError("生成链接失败：服务没有返回链接。刷新页面后重试。");
+      return;
+    }
+    if (lifetime === "long") {
+      showLinkReveal(
+        lifetimeLabel(lifetime) + "链接已生成",
+        "完整链接只显示这一次。除非你手动撤销或替换，否则不会自动到期；之后加入这个标签的笔记也会出现在合集里。",
+        url,
+      );
+      return;
+    }
+    const expiresAt = body && typeof body.expiresAt === "string" ? Date.parse(body.expiresAt) : NaN;
+    const when = Number.isFinite(expiresAt) ? `，${formatShareUntil(expiresAt)}` : "";
+    showLinkReveal(
+      lifetimeLabel(lifetime) + "链接已生成",
+      `完整链接只显示这一次${when}；之后加入这个标签的笔记也会出现在合集里。`,
+      url,
+    );
+  } catch {
+    showError("生成链接失败：连不上服务。检查服务是否在运行，然后重试。");
+  } finally {
+    if (button) button.disabled = false;
+  }
+}
+
+async function replaceTagShare(
+  tagID: string,
+  shareID: string,
+  button: HTMLButtonElement | null,
+): Promise<void> {
+  if (
+    !window.confirm(
+      "替换这条长期链接？旧链接会立即失效，拿到旧地址的人将无法访问，之后需要把新链接重新发给他们。",
+    )
+  ) {
+    return;
+  }
+  hideError();
+  if (button) button.disabled = true;
+  try {
+    const res = await send(
+      "POST",
+      `/api/tags/${encodeURIComponent(tagID)}/shares/${encodeURIComponent(shareID)}/replace`,
+    );
+    if (res.status === 401) {
+      location.href = loginHref();
+      return;
+    }
+    if (res.status === 409) {
+      showError("替换失败：这条链接已失效或不是长期链接。刷新页面查看当前状态。旧链接是否仍有效以列表为准。");
+      return;
+    }
+    if (!res.ok) {
+      showError(`替换失败：服务返回 ${res.status}。旧链接仍然有效，稍后重试。`);
+      return;
+    }
+    const body = (await res.json().catch(() => null)) as { url?: unknown } | null;
+    const url = body && typeof body.url === "string" ? body.url : "";
+    if (url === "") {
+      showError("替换可能已完成，但服务没有返回新链接。刷新页面检查链接状态。");
+      return;
+    }
+    showLinkReveal(
+      "旧链接已失效，新长期链接已生成",
+      "旧地址立即无法访问，请把新链接重新发给对方。完整新链接只显示这一次；除非手动撤销或替换，否则不会自动到期。",
+      url,
+    );
+  } catch {
+    showError("替换失败：连不上服务。检查服务是否在运行，然后重试。");
+  } finally {
+    if (button) button.disabled = false;
+  }
+}
+
+async function revokeTagShare(
+  tagID: string,
+  shareID: string,
+  button: HTMLButtonElement | null,
+): Promise<void> {
+  if (
+    !window.confirm(
+      "撤销这条链接？撤销后立即失效，拿到链接的人将无法访问对应合集；笔记本身不会被删除。",
+    )
+  ) {
+    return;
+  }
+  hideError();
+  if (button) button.disabled = true;
+  try {
+    const res = await send(
+      "DELETE",
+      `/api/tags/${encodeURIComponent(tagID)}/shares/${encodeURIComponent(shareID)}`,
+    );
+    if (res.status === 401) {
+      location.href = loginHref();
+      return;
+    }
+    if (!res.ok && res.status !== 404) {
+      showError(`撤销失败：服务返回 ${res.status}。刷新页面查看链接状态，然后重试。`);
+      return;
+    }
+    location.reload();
+  } catch {
+    showError("撤销失败：连不上服务。检查服务是否在运行，然后重试。");
+  } finally {
+    if (button) button.disabled = false;
+  }
+}
+
+// Shared by the delete tag button, rename form and share controls.
+document.addEventListener("submit", async (ev) => {
+  const form = ev.target as HTMLFormElement | null;
+  if (!form) return;
+
+  if (form.id === "tag-create-form") {
+    ev.preventDefault();
+    const input = form.querySelector<HTMLInputElement>("#tag-create-name");
+    const name = input?.value.trim() ?? "";
+    if (name === "") {
+      showError("标签名不能为空。");
+      input?.focus();
+      return;
+    }
+    const button = form.querySelector<HTMLButtonElement>("button[type=submit]");
+    if (button) button.disabled = true;
+    hideError();
+    try {
+      const res = await send("POST", "/api/tags", { name });
+      if (res.status === 401) {
+        location.href = loginHref();
+        return;
+      }
+      if (!res.ok) {
+        showError(tagErrorText(res, "创建标签"));
+        return;
+      }
+      location.reload();
+    } catch {
+      showError("创建标签失败：连不上服务。检查服务是否在运行，然后重试。");
+    } finally {
+      if (button) button.disabled = false;
+    }
+    return;
+  }
+
+  const renameID = form.dataset.renameTag ?? "";
+  if (renameID !== "") {
+    ev.preventDefault();
+    const input = form.querySelector<HTMLInputElement>("input[name=name]");
+    const name = input?.value.trim() ?? "";
+    if (name === "") {
+      showError("标签名不能为空。");
+      input?.focus();
+      return;
+    }
+    const button = form.querySelector<HTMLButtonElement>("button[type=submit]");
+    if (button) button.disabled = true;
+    hideError();
+    try {
+      const res = await send("PATCH", `/api/tags/${encodeURIComponent(renameID)}`, { name });
+      if (res.status === 401) {
+        location.href = loginHref();
+        return;
+      }
+      if (!res.ok) {
+        showError(tagErrorText(res, "改名"));
+        return;
+      }
+      location.reload();
+    } catch {
+      showError("改名失败：连不上服务。检查服务是否在运行，然后重试。");
+    } finally {
+      if (button) button.disabled = false;
+    }
+    return;
+  }
+
+  const shareTagID = form.dataset.createShare ?? "";
+  if (shareTagID !== "") {
+    ev.preventDefault();
+    const select = form.querySelector<HTMLSelectElement>("select[name=lifetime]");
+    const lifetime = select?.value === "long" ? "long" : "30m";
+    const button = form.querySelector<HTMLButtonElement>("button[type=submit]");
+    await createTagShare(shareTagID, lifetime, button);
+  }
+});
+
+document.addEventListener("click", async (ev) => {
+  const target = ev.target as Element | null;
+  if (!target) return;
+
+  const deleteButton = target.closest<HTMLButtonElement>("[data-delete-tag]");
+  if (deleteButton) {
+    const id = deleteButton.dataset.deleteTag ?? "";
+    if (id === "") return;
+    const name = deleteButton.dataset.tagName ?? "";
+    const noteCount = deleteButton.dataset.noteCount ?? "0";
+    const shareCount = deleteButton.dataset.shareCount ?? "0";
+    if (
+      !window.confirm(
+        `删除标签「${name}」？\n\n· ${noteCount} 篇笔记会保留，但会移除它们与此标签的关联\n· ${shareCount} 条分享链接会立即失效，已发出的链接将无法访问\n\n此操作不可撤销。`,
+      )
+    ) {
+      return;
+    }
+    deleteButton.disabled = true;
+    hideError();
+    try {
+      const res = await send("DELETE", `/api/tags/${encodeURIComponent(id)}`);
+      if (res.status === 401) {
+        location.href = loginHref();
+        return;
+      }
+      if (!res.ok && res.status !== 404) {
+        showError(`删除标签失败：服务返回 ${res.status}。刷新页面后重试。`);
+        return;
+      }
+      location.reload();
+    } catch {
+      showError("删除标签失败：连不上服务。检查服务是否在运行，然后重试。");
+    } finally {
+      deleteButton.disabled = false;
+    }
+    return;
+  }
+
+  const shareItem = target.closest<HTMLElement>(".share-item");
+  if (!shareItem) return;
+  const tagID = shareItem.dataset.tagId ?? "";
+  const revokeButton = target.closest<HTMLButtonElement>("[data-revoke-share]");
+  if (revokeButton) {
+    const shareID = revokeButton.dataset.revokeShare ?? "";
+    if (tagID === "" || shareID === "") return;
+    await revokeTagShare(tagID, shareID, revokeButton);
+    return;
+  }
+  const replaceButton = target.closest<HTMLButtonElement>("[data-replace-share]");
+  if (replaceButton) {
+    const shareID = replaceButton.dataset.replaceShare ?? "";
+    if (tagID === "" || shareID === "") return;
+    await replaceTagShare(tagID, shareID, replaceButton);
+  }
 });

@@ -4,7 +4,7 @@
   "type": "module",
   "scripts": {
     "build": "node build.mjs",
-    "test": "node --test src/image-paste.test.ts src/markdown-toolbar.test.ts"
+    "test": "node --test src/image-paste.test.ts src/markdown-toolbar.test.ts src/tag-state.test.ts"
   },
   "dependencies": {
     "@codemirror/commands": "^6.7.1",

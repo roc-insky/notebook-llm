@@ -13,6 +13,7 @@ import (
 	"database/sql"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"html/template"
@@ -22,6 +23,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -81,7 +83,7 @@ var pageFuncs = template.FuncMap{
 // process; a template error is a build error, not a runtime condition, but it
 // is reported as a 500 rather than crashing a running server.
 var pages = sync.OnceValues(func() (map[string]*template.Template, error) {
-	names := []string{"login", "list", "trash", "admin", "editor", "account", "notfound"}
+	names := []string{"login", "list", "tags", "trash", "admin", "editor", "account", "notfound"}
 	out := make(map[string]*template.Template, len(names)+1)
 	for _, name := range names {
 		t, err := template.New(name).Funcs(pageFuncs).ParseFS(web.FS, "templates/base.html", "templates/"+name+".html")
@@ -429,6 +431,14 @@ func newBasePage(u auth.User, title, nav, nonce string) basePage {
 
 // ---------- list ----------
 
+// listTag is a tag as shown on the list page: its id, name and the filter
+// link (which keeps the current keyword but drops the page number).
+type listTag struct {
+	ID   string
+	Name string
+	URL  string
+}
+
 type listNote struct {
 	ID          string
 	Title       string
@@ -437,6 +447,8 @@ type listNote struct {
 	Datetime    string
 	Status      string
 	ArtifactURL string
+	Tags        []listTag
+	Public      bool
 }
 
 type listGroup struct {
@@ -452,16 +464,41 @@ const notesPageSize = 30
 
 type listPageData struct {
 	basePage
-	Query      string
-	EmptyAll   bool
-	NoMatch    bool
-	Groups     []listGroup
-	Page       int
-	TotalPages int
-	TotalNotes int
-	PrevURL    string
-	NextURL    string
-	ShowPager  bool
+	Query       string
+	EmptyAll    bool
+	NoMatch     bool
+	NoMatchText string
+	Groups      []listGroup
+	Page        int
+	TotalPages  int
+	TotalNotes  int
+	PrevURL     string
+	NextURL     string
+	ShowPager   bool
+	ActiveTag   *listTag
+	ClearTagURL string
+}
+
+// listQueryURL builds a list URL from the filter state. url.Values keeps a
+// query with & or spaces inside the href and sorts the parameters. Pagination
+// links pass a positive page (page one explicitly included, so a previous
+// link is never a bare filter URL); tag filter links pass zero to drop the
+// page and start at the first page.
+func listQueryURL(tagID, q string, page int) string {
+	v := url.Values{}
+	if page > 0 {
+		v.Set("page", strconv.Itoa(page))
+	}
+	if q != "" {
+		v.Set("q", q)
+	}
+	if tagID != "" {
+		v.Set("tag", tagID)
+	}
+	if len(v) == 0 {
+		return "/"
+	}
+	return "/?" + v.Encode()
 }
 
 // parsePage reads ?page=. A value that is not a positive integer is page one:
@@ -483,14 +520,63 @@ func (s *Server) handleListPage(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "服务还没准备好，稍后重试。", http.StatusServiceUnavailable)
 		return
 	}
+	ctx := r.Context()
 	q := strings.TrimSpace(r.URL.Query().Get("q"))
 	page := parsePage(r.URL.Query().Get("page"))
+	tagParam := strings.TrimSpace(r.URL.Query().Get("tag"))
 
-	total, err := s.db.CountNotes(r.Context(), u.ID, q)
+	// Read the small tag catalog once: it supplies the filter name, the row
+	// chips and the public markers. Only the caller's own tags are visible.
+	catalog, err := s.db.ListTags(ctx, u.ID, "")
 	if err != nil {
-		log.Printf("httpapi: count notes: %v", err)
+		log.Printf("httpapi: list tags: %v", err)
 		http.Error(w, "笔记列表加载失败，刷新重试。", http.StatusInternalServerError)
 		return
+	}
+	tagNames := make(map[string]string, len(catalog))
+	shared := make(map[string]bool, len(catalog))
+	now := time.Now()
+	for _, t := range catalog {
+		tagNames[t.ID] = t.Name
+		shares, shareErr := s.db.ListTagShares(ctx, u.ID, t.ID, now)
+		if shareErr != nil {
+			log.Printf("httpapi: list tag shares: %v", shareErr)
+			continue
+		}
+		if len(shares) > 0 {
+			shared[t.ID] = true
+		}
+	}
+
+	var activeTag *listTag
+	tagMissing := false
+	if tagParam != "" {
+		if name, exists := tagNames[tagParam]; exists {
+			activeTag = &listTag{ID: tagParam, Name: name}
+		} else {
+			tagMissing = true
+		}
+	}
+	activeTagID := ""
+	if activeTag != nil {
+		activeTagID = activeTag.ID
+	}
+
+	// An unknown or foreign tag behaves like an empty result: its existence
+	// in another account is never revealed.
+	total := 0
+	var notes []store.Note
+	if !tagMissing {
+		if activeTag != nil {
+			total, err = s.db.CountTaggedNotes(ctx, u.ID, q, activeTag.ID)
+		} else {
+			total, err = s.db.CountNotes(ctx, u.ID, q)
+		}
+		if err != nil {
+			log.Printf("httpapi: count notes: %v", err)
+			http.Error(w, "笔记列表加载失败，刷新重试。", http.StatusInternalServerError)
+			return
+		}
 	}
 	totalPages := (total + notesPageSize - 1) / notesPageSize
 	if totalPages < 1 {
@@ -499,14 +585,19 @@ func (s *Server) handleListPage(w http.ResponseWriter, r *http.Request) {
 	if page > totalPages {
 		page = totalPages
 	}
-
-	notes, err := s.db.ListNotesPage(r.Context(), u.ID, q, notesPageSize, (page-1)*notesPageSize)
-	if err != nil {
-		log.Printf("httpapi: list notes: %v", err)
-		http.Error(w, "笔记列表加载失败，刷新重试。", http.StatusInternalServerError)
-		return
+	if !tagMissing {
+		if activeTag != nil {
+			notes, err = s.db.ListTaggedNotesPage(ctx, u.ID, q, activeTag.ID, notesPageSize, (page-1)*notesPageSize)
+		} else {
+			notes, err = s.db.ListNotesPage(ctx, u.ID, q, notesPageSize, (page-1)*notesPageSize)
+		}
+		if err != nil {
+			log.Printf("httpapi: list notes: %v", err)
+			http.Error(w, "笔记列表加载失败，刷新重试。", http.StatusInternalServerError)
+			return
+		}
 	}
-	states, err := s.noteRenderStates(r.Context(), u.ID)
+	states, err := s.noteRenderStates(ctx, u.ID)
 	if err != nil {
 		// The render badge is decoration; a failure there must not hide the
 		// list.
@@ -520,28 +611,35 @@ func (s *Server) handleListPage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// The search query rides along on both page links. url.Values does the
-	// escaping so a q with & or spaces cannot break out of the href.
-	qSuffix := ""
-	if q != "" {
-		qSuffix = "&" + url.Values{"q": {q}}.Encode()
-	}
-
 	data := listPageData{
 		basePage:   newBasePage(u, "全部笔记 · 笔记", "notes", nonce),
 		Query:      q,
-		EmptyAll:   q == "" && len(notes) == 0,
-		NoMatch:    q != "" && len(notes) == 0,
 		Page:       page,
 		TotalPages: totalPages,
 		TotalNotes: total,
 		ShowPager:  total > 0,
+		ActiveTag:  activeTag,
 	}
-	if page > 1 {
-		data.PrevURL = "/?page=" + strconv.Itoa(page-1) + qSuffix
+	data.EmptyAll = tagParam == "" && q == "" && len(notes) == 0
+	data.NoMatch = !data.EmptyAll && len(notes) == 0
+	switch {
+	case tagMissing:
+		data.NoMatchText = "没有找到这个标签"
+	case activeTag != nil && q != "":
+		data.NoMatchText = "「" + activeTag.Name + "」下没有匹配「" + q + "」的笔记"
+	case activeTag != nil:
+		data.NoMatchText = "「" + activeTag.Name + "」下还没有笔记"
+	case q != "":
+		data.NoMatchText = "没有匹配「" + q + "」的笔记"
 	}
-	if page < totalPages {
-		data.NextURL = "/?page=" + strconv.Itoa(page+1) + qSuffix
+	if total > 0 && page > 1 {
+		data.PrevURL = listQueryURL(activeTagID, q, page-1)
+	}
+	if total > 0 && page < totalPages {
+		data.NextURL = listQueryURL(activeTagID, q, page+1)
+	}
+	if activeTag != nil {
+		data.ClearTagURL = listQueryURL("", q, 0)
 	}
 
 	var current *listGroup
@@ -555,6 +653,18 @@ func (s *Server) handleListPage(w http.ResponseWriter, r *http.Request) {
 			})
 			current = &data.Groups[len(data.Groups)-1]
 		}
+		noteTags := make([]listTag, 0, len(n.TagIDs))
+		public := false
+		for _, id := range n.TagIDs {
+			name, exists := tagNames[id]
+			if !exists {
+				continue
+			}
+			noteTags = append(noteTags, listTag{ID: id, Name: name, URL: listQueryURL(id, q, 0)})
+			if shared[id] {
+				public = true
+			}
+		}
 		current.Notes = append(current.Notes, listNote{
 			ID:          n.ID,
 			Title:       displayTitle(n.Title),
@@ -563,10 +673,108 @@ func (s *Server) handleListPage(w http.ResponseWriter, r *http.Request) {
 			Datetime:    n.UpdatedAt.UTC().Format(time.RFC3339),
 			Status:      renderLabel(n.Revision, states[n.ID]),
 			ArtifactURL: "/n/" + n.ID + "/",
+			Tags:        noteTags,
+			Public:      public,
 		})
 	}
 
 	writePage(w, http.StatusOK, "list", fmt.Sprintf(appCSP, nonce), data)
+}
+
+// ---------- tags ----------
+
+type tagShareRow struct {
+	ID            string
+	Lifetime      string
+	LifetimeLabel string
+	CreatedAt     string
+	CreatedLabel  string
+	ExpiresAt     string
+	ExpiresLabel  string
+	Long          bool
+}
+
+type tagRow struct {
+	ID        string
+	Name      string
+	NoteCount int
+	Shares    []tagShareRow
+}
+
+type tagsPageData struct {
+	basePage
+	Query    string
+	Tags     []tagRow
+	EmptyAll bool
+	NoMatch  bool
+}
+
+func (s *Server) handleTagsPage(w http.ResponseWriter, r *http.Request) {
+	u, ok := s.pageUser(w, r)
+	if !ok {
+		return
+	}
+	if s.db == nil {
+		http.Error(w, "服务还没准备好，稍后重试。", http.StatusServiceUnavailable)
+		return
+	}
+	ctx := r.Context()
+	q := strings.TrimSpace(r.URL.Query().Get("q"))
+	tags, err := s.db.ListTags(ctx, u.ID, q)
+	if err != nil {
+		log.Printf("httpapi: list tags: %v", err)
+		http.Error(w, "标签加载失败，刷新重试。", http.StatusInternalServerError)
+		return
+	}
+	nonce, err := newNonce()
+	if err != nil {
+		http.Error(w, "页面渲染失败", http.StatusInternalServerError)
+		return
+	}
+
+	now := time.Now()
+	data := tagsPageData{
+		basePage: newBasePage(u, "标签 · 笔记", "tags", nonce),
+		Query:    q,
+	}
+	for _, t := range tags {
+		count, err := s.db.CountTaggedNotes(ctx, u.ID, "", t.ID)
+		if err != nil {
+			log.Printf("httpapi: count tagged notes: %v", err)
+			http.Error(w, "标签加载失败，刷新重试。", http.StatusInternalServerError)
+			return
+		}
+		shares, err := s.db.ListTagShares(ctx, u.ID, t.ID, now)
+		if err != nil {
+			log.Printf("httpapi: list tag shares: %v", err)
+			http.Error(w, "标签加载失败，刷新重试。", http.StatusInternalServerError)
+			return
+		}
+		row := tagRow{ID: t.ID, Name: t.Name, NoteCount: count}
+		for _, sh := range shares {
+			item := tagShareRow{
+				ID:            sh.ID,
+				CreatedAt:     sh.CreatedAt.UTC().Format(time.RFC3339),
+				CreatedLabel:  "创建于 " + sh.CreatedAt.Local().Format("2006-01-02 15:04"),
+				Lifetime:      "30m",
+				LifetimeLabel: "30 分钟链接",
+			}
+			if sh.ExpiresAt == nil {
+				item.Lifetime = "long"
+				item.LifetimeLabel = "长期链接"
+				item.Long = true
+				item.ExpiresLabel = "长期有效"
+			} else {
+				item.ExpiresAt = sh.ExpiresAt.UTC().Format(time.RFC3339)
+				item.ExpiresLabel = "有效至 " + sh.ExpiresAt.Local().Format("2006-01-02 15:04")
+			}
+			row.Shares = append(row.Shares, item)
+		}
+		data.Tags = append(data.Tags, row)
+	}
+	data.EmptyAll = q == "" && len(data.Tags) == 0
+	data.NoMatch = q != "" && len(data.Tags) == 0
+	writePage(w, http.StatusOK, "tags", fmt.Sprintf(appCSP, nonce), data)
 }
 
 // displayTitle substitutes the same placeholder the editor uses.
@@ -650,14 +858,23 @@ func renderLabel(revision int, state renderState) string {
 
 // ---------- editor ----------
 
+type editorTag struct {
+	ID   string
+	Name string
+}
+
 type editorNote struct {
-	ID           string
-	Title        string
-	Body         string
-	Revision     int
-	RenderStatus string
-	RenderLabel  string
-	ArtifactURL  string
+	ID            string
+	Title         string
+	Body          string
+	Revision      int
+	RenderStatus  string
+	RenderLabel   string
+	ArtifactURL   string
+	Tags          []editorTag
+	SharedTagIDs  []string
+	TagStateJSON  string
+	TagBannerText string
 }
 
 type editorPageData struct {
@@ -688,21 +905,80 @@ func (s *Server) handleEditorPage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	state := s.noteRenderState(r.Context(), id, doc.Front.Revision)
+	ctx := r.Context()
+	catalog, err := s.db.ListTags(ctx, u.ID, "")
+	if err != nil {
+		log.Printf("httpapi: list tags: %v", err)
+		http.Error(w, "页面渲染失败，刷新重试。", http.StatusInternalServerError)
+		return
+	}
+	names := make(map[string]string, len(catalog))
+	for _, t := range catalog {
+		names[t.ID] = t.Name
+	}
+	liveIDs := liveTagIDsFrom(names, doc.Front.TagIDs)
+	sharedIDs, err := s.sharedTagIDs(ctx, u.ID, liveIDs, time.Now())
+	if err != nil {
+		log.Printf("httpapi: shared tag ids: %v", err)
+		http.Error(w, "页面渲染失败，刷新重试。", http.StatusInternalServerError)
+		return
+	}
+	sharedSet := make(map[string]bool, len(sharedIDs))
+	for _, tagID := range sharedIDs {
+		sharedSet[tagID] = true
+	}
+	editorTags := make([]editorTag, 0, len(liveIDs))
+	bannerLabels := make([]string, 0, len(sharedIDs))
+	for _, tagID := range liveIDs {
+		editorTags = append(editorTags, editorTag{ID: tagID, Name: names[tagID]})
+		if sharedSet[tagID] {
+			bannerLabels = append(bannerLabels, names[tagID])
+		}
+	}
+	stateJSON, err := json.Marshal(struct {
+		TagIDs       []string `json:"tagIds"`
+		SharedTagIDs []string `json:"sharedTagIds"`
+	}{TagIDs: liveIDs, SharedTagIDs: sharedIDs})
+	if err != nil {
+		http.Error(w, "页面渲染失败", http.StatusInternalServerError)
+		return
+	}
+
+	state := s.noteRenderState(ctx, id, doc.Front.Revision)
 	title := displayTitle(doc.Front.Title)
 	writePage(w, http.StatusOK, "editor", fmt.Sprintf(appCSP, nonce), editorPageData{
 		Title: title + " · 笔记",
 		Nonce: nonce,
 		Note: editorNote{
-			ID:           id,
-			Title:        doc.Front.Title,
-			Body:         doc.Body,
-			Revision:     doc.Front.Revision,
-			RenderStatus: state.Status,
-			RenderLabel:  renderLabel(doc.Front.Revision, state),
-			ArtifactURL:  "/n/" + id + "/",
+			ID:            id,
+			Title:         doc.Front.Title,
+			Body:          doc.Body,
+			Revision:      doc.Front.Revision,
+			RenderStatus:  state.Status,
+			RenderLabel:   renderLabel(doc.Front.Revision, state),
+			ArtifactURL:   "/n/" + id + "/",
+			Tags:          editorTags,
+			SharedTagIDs:  sharedIDs,
+			TagStateJSON:  string(stateJSON),
+			TagBannerText: strings.Join(bannerLabels, "、"),
 		},
 	})
+}
+
+// liveTagIDsFrom keeps only ids that exist in the caller's catalog,
+// deduplicated and sorted, matching the API's liveTagIDs order.
+func liveTagIDsFrom(names map[string]string, ids []string) []string {
+	seen := make(map[string]bool, len(ids))
+	out := make([]string, 0, len(ids))
+	for _, id := range ids {
+		if _, ok := names[id]; !ok || seen[id] {
+			continue
+		}
+		seen[id] = true
+		out = append(out, id)
+	}
+	sort.Strings(out)
+	return out
 }
 
 // readPageNote loads a note from disk for a page render. Ownership and the

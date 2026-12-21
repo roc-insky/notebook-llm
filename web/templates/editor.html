@@ -23,6 +23,34 @@
     </div>
   </div>
 
+  <div class="banner tag-banner" id="tag-banner"{{if not .Note.TagBannerText}} hidden{{end}}>
+    <p><strong>公开中：</strong><span id="tag-banner-detail">{{.Note.TagBannerText}}</span></p>
+    <p class="tag-banner-hint">这些已保存的标签带有有效分享链接，任何拿到链接的人都能查看这篇笔记（含后续编辑）。普通正文保存不会改变公开状态，也不会弹出确认。</p>
+  </div>
+
+  <section class="tag-editor" id="tag-editor" aria-label="这篇笔记的标签">
+    <div class="tag-editor-head">
+      <span class="tag-editor-label">标签</span>
+      <div class="tag-chips" id="tag-chips">
+        {{range .Note.Tags}}
+        <span class="tag-chip" data-tag-chip="{{.ID}}">
+          <span class="tag-chip-name">{{.Name}}</span>
+          <button class="tag-chip-remove" type="button" data-remove-tag="{{.ID}}" aria-label="从这篇笔记移除标签：{{.Name}}">×</button>
+        </span>
+        {{else}}
+        <span class="tag-empty" id="tag-empty">还没有标签</span>
+        {{end}}
+      </div>
+      <form class="tag-add-form" id="tag-add-form" autocomplete="off">
+        <label class="sr-only" for="tag-search">查找或新建标签</label>
+        <input class="input tag-search-input" id="tag-search" type="search" placeholder="查找或新建标签" autocomplete="off" aria-controls="tag-suggestions" aria-expanded="false">
+        <button class="btn-quiet" type="submit" id="tag-add-submit">添加</button>
+      </form>
+    </div>
+    <ul class="tag-suggestions" id="tag-suggestions" hidden></ul>
+    <p class="tag-editor-hint" id="tag-editor-hint">标签修改会单独保存，不触碰正文；若加入的标签正在分享，会先确认公开范围。</p>
+  </section>
+
   <div class="panes" id="panes" data-view="write">
     <div class="pane pane-write">
       <div class="md-toolbar" id="md-toolbar" role="toolbar" aria-label="Markdown 语法"></div>
@@ -32,6 +60,7 @@
   </div>
 </div>
 <textarea id="note-body" hidden>{{.Note.Body}}</textarea>
+<textarea id="tag-state" hidden>{{.Note.TagStateJSON}}</textarea>
 <noscript><p class="preview-note">编辑器需要 JavaScript。</p></noscript>
 <script type="module" src="{{asset "editor.js"}}"></script>
 {{end}}
