@@ -2,10 +2,14 @@ package render_test
 
 import (
 	"bytes"
+	"context"
+	"errors"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 
 	"notebook/internal/note"
@@ -84,6 +88,9 @@ func TestArtifactSource(t *testing.T) {
 		if f != nil {
 			t.Fatalf("OpenCurrentArtifact returned a handle with the error for changed %s", name)
 		}
+		if !errors.Is(err, render.ErrArtifactStale) {
+			t.Fatalf("OpenCurrentArtifact changed %s error = %v, want ErrArtifactStale", name, err)
+		}
 	}
 
 	// An old unmarked artifact from before this marker existed is not valid.
@@ -91,6 +98,8 @@ func TestArtifactSource(t *testing.T) {
 	if f, err := render.OpenCurrentArtifact(path, doc); err == nil {
 		f.Close()
 		t.Fatal("OpenCurrentArtifact accepted an unmarked artifact")
+	} else if !errors.Is(err, render.ErrArtifactStale) {
+		t.Fatalf("OpenCurrentArtifact unmarked error = %v, want ErrArtifactStale", err)
 	}
 
 	// A corrupt marker (here, one hex digit of the digest) is rejected.
@@ -105,6 +114,8 @@ func TestArtifactSource(t *testing.T) {
 	if f, err := render.OpenCurrentArtifact(path, doc); err == nil {
 		f.Close()
 		t.Fatal("OpenCurrentArtifact accepted an artifact with a corrupt marker")
+	} else if !errors.Is(err, render.ErrArtifactStale) {
+		t.Fatalf("OpenCurrentArtifact corrupt marker error = %v, want ErrArtifactStale", err)
 	}
 
 	// The path must be a regular file, not a directory or a symlink to a
@@ -128,7 +139,21 @@ func TestArtifactSource(t *testing.T) {
 		if f, err := render.OpenCurrentArtifact(link, doc); err == nil {
 			f.Close()
 			t.Fatal("OpenCurrentArtifact accepted a symlink")
+		} else if !errors.Is(err, render.ErrArtifactStale) {
+			t.Fatalf("OpenCurrentArtifact symlink error = %v, want ErrArtifactStale", err)
 		}
+	}
+
+	// A missing artifact is stale (callers must not serve anything) while
+	// retaining fs.ErrNotExist so callers can still diagnose the absence.
+	missing := filepath.Join(dir, "missing.html")
+	if f, err := render.OpenCurrentArtifact(missing, doc); err == nil {
+		f.Close()
+		t.Fatal("OpenCurrentArtifact accepted a missing artifact")
+	} else if !errors.Is(err, render.ErrArtifactStale) {
+		t.Fatalf("OpenCurrentArtifact missing error = %v, want ErrArtifactStale", err)
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("OpenCurrentArtifact missing error = %v, want fs.ErrNotExist", err)
 	}
 }
 
@@ -199,5 +224,47 @@ func TestArtifactReferencedAssets(t *testing.T) {
 	}
 	if !bytes.Equal(body, render.MarkArtifact(page, doc)) {
 		t.Fatal("ArtifactAssetNames did not leave the handle at the start of the artifact")
+	}
+}
+
+// TestArtifactMarkdownAssetPaths renders real Markdown through the production
+// pipeline: goldmark escapes spaces but leaves parentheses literal, so the
+// artifact contains assets/pic%20(1).png and assets/doc%20(1).pdf. Extraction
+// must accept those canonical renderer spellings for images and attachments.
+func TestArtifactMarkdownAssetPaths(t *testing.T) {
+	dir := t.TempDir()
+	doc := artifactTestDoc()
+	source := []byte("![pic](<assets/pic (1).png>)\n\n[attachment](<assets/doc (1).pdf>)\n")
+	fragment, _, err := render.MarkdownWithImages(context.Background(), source, render.NewImageFetcher(filepath.Join(dir, "assets")))
+	if err != nil {
+		t.Fatalf("MarkdownWithImages: %v", err)
+	}
+	for _, want := range []string{
+		`src="assets/pic%20(1).png"`,
+		`href="assets/doc%20(1).pdf"`,
+	} {
+		if !strings.Contains(fragment, want) {
+			t.Fatalf("MarkdownWithImages fragment = %q, missing renderer path %q", fragment, want)
+		}
+	}
+
+	path := filepath.Join(dir, "index.html")
+	page := render.Page(fragment, render.CSS(), doc.Front.Title)
+	writeArtifact(t, path, render.MarkArtifact(page, doc))
+	f, err := render.OpenCurrentArtifact(path, doc)
+	if err != nil {
+		t.Fatalf("OpenCurrentArtifact: %v", err)
+	}
+	defer f.Close()
+	names, err := render.ArtifactAssetNames(f)
+	if err != nil {
+		t.Fatalf("ArtifactAssetNames: %v", err)
+	}
+	want := map[string]struct{}{
+		"pic (1).png": {},
+		"doc (1).pdf": {},
+	}
+	if !reflect.DeepEqual(names, want) {
+		t.Fatalf("ArtifactAssetNames = %v, want %v", names, want)
 	}
 }

@@ -19,8 +19,11 @@ import (
 	"notebook/internal/note"
 )
 
-// ErrArtifactStale reports that index.html is not a regular, marked artifact
-// for the current note. Callers must not fall back to serving the file.
+// ErrArtifactStale reports that index.html is absent, not a regular file, or
+// not the marked artifact for the current note. Callers must not fall back to
+// serving the file. A missing path wraps both ErrArtifactStale and
+// fs.ErrNotExist; unexpected filesystem I/O errors are returned without
+// wrapping ErrArtifactStale.
 var ErrArtifactStale = errors.New("render: artifact does not match the current note")
 
 const (
@@ -58,18 +61,20 @@ func MarkArtifact(page []byte, doc note.Doc) []byte {
 // OpenCurrentArtifact opens path and verifies that it is the regular artifact
 // published for doc. On success the returned handle is positioned at offset
 // zero so the same verified inode can be streamed. On any error it is closed
-// and nil is returned.
+// and nil is returned. Missing paths and validation or marker mismatches wrap
+// ErrArtifactStale (missing paths also retain fs.ErrNotExist); unexpected
+// filesystem I/O errors are returned without wrapping ErrArtifactStale.
 func OpenCurrentArtifact(path string, doc note.Doc) (*os.File, error) {
 	linkInfo, err := os.Lstat(path)
 	if err != nil {
-		return nil, err
+		return nil, artifactPathError(path, err)
 	}
 	if !linkInfo.Mode().IsRegular() {
 		return nil, fmt.Errorf("%w: %s is not a regular file", ErrArtifactStale, path)
 	}
 	f, err := os.Open(path)
 	if err != nil {
-		return nil, err
+		return nil, artifactPathError(path, err)
 	}
 	info, err := f.Stat()
 	if err != nil {
@@ -85,6 +90,16 @@ func OpenCurrentArtifact(path string, doc note.Doc) (*os.File, error) {
 		return nil, err
 	}
 	return f, nil
+}
+
+// artifactPathError adds ErrArtifactStale to an absent-path error while
+// preserving the underlying fs.ErrNotExist for errors.Is. Other I/O errors are
+// unexpected and stay distinct so callers can log them as operational faults.
+func artifactPathError(path string, err error) error {
+	if errors.Is(err, fs.ErrNotExist) {
+		return fmt.Errorf("%w: %s: %w", ErrArtifactStale, path, err)
+	}
+	return err
 }
 
 func verifyArtifactMarker(f *os.File, doc note.Doc) error {
@@ -110,9 +125,10 @@ func verifyArtifactMarker(f *os.File, doc note.Doc) error {
 
 // ArtifactAssetNames returns the canonical asset names relative to the note's
 // assets/ directory that the artifact references as images or links. Only
-// normalized relative paths under assets/ in their canonical URL spelling are
-// accepted; external URLs, aliases and non-resource elements are ignored. The
-// handle is left at offset zero.
+// normalized relative paths under assets/ in a canonical URL spelling are
+// accepted: net/url's EscapedPath spelling, and the renderer's spelling that
+// leaves the RFC 3986 sub-delims ! ' ( ) * literal. External URLs, aliases and
+// non-resource elements are ignored. The handle is left at offset zero.
 func ArtifactAssetNames(f *os.File) (map[string]struct{}, error) {
 	if f == nil {
 		return nil, errors.New("render: nil artifact handle")
@@ -167,11 +183,26 @@ func nodeAttr(n *html.Node, key string) string {
 	return ""
 }
 
-// canonicalAssetName accepts only a normalized relative assets/ path in its
+// rendererEscapedPath turns net/url's canonical path spelling into the
+// spelling goldmark emits. goldmark preserves the RFC 3986 sub-delims below
+// literally, while net/url percent-encodes them. Only those specific escapes
+// are undone, so an encoded unreserved character, dot, slash or any other
+// alias still differs from both canonical forms and is rejected.
+var rendererEscapedPath = strings.NewReplacer(
+	"%21", "!",
+	"%27", "'",
+	"%28", "(",
+	"%29", ")",
+	"%2A", "*",
+)
+
+// canonicalAssetName accepts only a normalized relative assets/ path in a
 // canonical URL spelling. Query strings, fragments, backslashes and any
 // alternate spelling (dot segments, doubled slashes, leading slash, or
 // percent-encoded characters that would not be encoded canonically) are
-// rejected rather than folded to the same file.
+// rejected rather than folded to the same file. net/url and goldmark differ on
+// whether the RFC 3986 sub-delims ! ' ( ) * are escaped, so both canonical
+// spellings are accepted while still decoding and validating the same name.
 func canonicalAssetName(raw string) (string, bool) {
 	if !strings.HasPrefix(raw, "assets/") || strings.ContainsAny(raw, "?#\\\x00") {
 		return "", false
@@ -184,7 +215,8 @@ func canonicalAssetName(raw string) (string, bool) {
 	if !strings.HasPrefix(u.Path, "assets/") {
 		return "", false
 	}
-	if raw != (&url.URL{Path: u.Path}).EscapedPath() {
+	canonical := (&url.URL{Path: u.Path}).EscapedPath()
+	if raw != canonical && raw != rendererEscapedPath.Replace(canonical) {
 		return "", false
 	}
 	name := strings.TrimPrefix(u.Path, "assets/")
