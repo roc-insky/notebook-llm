@@ -786,7 +786,9 @@ a:hover { text-decoration: underline; text-underline-offset: 2px; }
   max-width: 280px;
 }
 
-.tag-search-input { width: 100%; font-size: 12px; padding: 3px 2px; }
+.tag-search-input { flex: 1 1 auto; font-size: 12px; padding: 3px 2px; }
+
+.tag-add-form .btn-quiet { flex: 0 0 auto; white-space: nowrap; }
 
 .tag-suggestions {
   position: absolute;
