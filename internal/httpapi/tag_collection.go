@@ -429,11 +429,33 @@ func (w *collectionResponseWriter) Flush() {
 	}
 }
 
+// collectionCleanPath mirrors the path-cleaning ServeMux applies (via net/http
+// cleanPath) before matching, including preserving a trailing slash. It is
+// applied to the escaped path because that is what ServeMux canonicalizes.
+func collectionCleanPath(p string) string {
+	if p == "" {
+		return "/"
+	}
+	if p[0] != '/' {
+		p = "/" + p
+	}
+	np := pathpkg.Clean(p)
+	if p[len(p)-1] == '/' && np != "/" {
+		if len(p) == len(np)+1 && strings.HasPrefix(p, np) {
+			np = p
+		} else {
+			np += "/"
+		}
+	}
+	return np
+}
+
 // withCollectionSecurity applies the capability-link privacy headers to every
-// response in the collection namespace, including errors, explicit redirects,
-// and ServeMux's implicit clean-path redirects. Inner handlers cannot weaken
-// them because cache and referrer headers are rewritten immediately before the
-// status line is committed.
+// response in the collection namespace, including errors and explicit
+// redirects. It also rejects noncanonical paths in that namespace before the
+// mux can issue an implicit clean-path redirect ahead of token authorization.
+// Inner handlers cannot weaken the headers because cache and referrer headers
+// are rewritten immediately before the status line is committed.
 func (s *Server) withCollectionSecurity(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !isCollectionNamespacePath(r.URL.Path) {
@@ -441,6 +463,14 @@ func (s *Server) withCollectionSecurity(next http.Handler) http.Handler {
 			return
 		}
 		cw := &collectionResponseWriter{ResponseWriter: w, head: r.Method == http.MethodHead}
+		// CONNECT requests are not path-cleaned by ServeMux.
+		if r.Method != http.MethodConnect {
+			escapedPath := r.URL.EscapedPath()
+			if collectionCleanPath(escapedPath) != escapedPath {
+				s.handleTagCollectionNotFound(cw, r)
+				return
+			}
+		}
 		next.ServeHTTP(cw, r)
 		if !cw.wroteHeader {
 			cw.WriteHeader(http.StatusOK)

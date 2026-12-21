@@ -165,8 +165,9 @@ func New(cfg config.Config, deps Deps) *Server {
 
 	// Order matters: the origin check runs first so a cross-site write is
 	// rejected before the session lookup touches the database. The collection
-	// security wrapper is outermost so it also covers the mux's implicit
-	// clean-path redirects and every early error/redirect in that namespace.
+	// security wrapper is outermost so it rejects noncanonical collection paths
+	// before the mux can redirect, and covers every early error/redirect in that
+	// namespace.
 	s.handler = s.withCollectionSecurity(s.withOriginCheck(s.withSession(mux)))
 	return s
 }

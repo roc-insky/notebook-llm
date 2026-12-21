@@ -1,6 +1,7 @@
 package httpapi_test
 
 import (
+	"bytes"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -54,8 +55,10 @@ func TestPublicTagCollection(t *testing.T) {
 	otherOnly := e.createNoteWithTags(alice, "Other only", "other body", []string{other.ID})
 	foreign := e.createNoteWithTags(bob, "Bob secret", "bob body", []string{bobTag.ID})
 
-	writeMarkedPage(e, alice, first.ID, `<html><body>one <img src="assets/pic.png"></body></html>`)
+	writeMarkedPage(e, alice, first.ID, `<html><body>one <img src="assets/pic.png"><img src="assets/pic%20space.png"></body></html>`)
 	writeAssetFile(e, alice, first.ID, "pic.png", pngMagic)
+	spaceAsset := append(append([]byte{}, pngMagic...), []byte(" range payload")...)
+	writeAssetFile(e, alice, first.ID, "pic space.png", spaceAsset)
 	writeMarkedPage(e, alice, second.ID, `<html><body>two</body></html>`)
 	writeMarkedPage(e, alice, otherOnly.ID, `<html><body>other</body></html>`)
 	writeMarkedPage(e, bob, foreign.ID, `<html><body>bob-secret-body</body></html>`)
@@ -136,6 +139,21 @@ func TestPublicTagCollection(t *testing.T) {
 	}
 	if got := rec.Header().Get("Content-Disposition"); got != "inline" {
 		t.Fatalf("asset Content-Disposition = %q, want inline", got)
+	}
+	assertSensitiveHeaders(t, rec)
+
+	// A percent-encoded space is an ordinary valid asset path and keeps Range support.
+	spaceReq := newRequest(e, http.MethodGet, collectionAssetPath(token, first.ID, "pic%20space.png"))
+	spaceReq.Header.Set("Range", "bytes=0-9")
+	rec = serve(e, spaceReq)
+	if rec.Code != http.StatusPartialContent {
+		t.Fatalf("encoded asset range: %d %s, want 206", rec.Code, rec.Body.String())
+	}
+	if got, want := rec.Header().Get("Content-Range"), fmt.Sprintf("bytes 0-9/%d", len(spaceAsset)); got != want {
+		t.Fatalf("encoded asset Content-Range = %q, want %q", got, want)
+	}
+	if !bytes.Equal(rec.Body.Bytes(), spaceAsset[:10]) {
+		t.Fatalf("encoded asset range body = %q, want %q", rec.Body.Bytes(), spaceAsset[:10])
 	}
 	assertSensitiveHeaders(t, rec)
 
@@ -324,15 +342,22 @@ func TestPublicTagCollection(t *testing.T) {
 	}
 	assertSensitiveHeaders(t, rec)
 
-	// ServeMux clean-path redirects stay inside the collection security policy.
+	// Noncanonical paths in the collection namespace are rejected before any
+	// implicit ServeMux path-clean redirect or authorization.
 	for _, target := range []string{
 		"/collections//ct_not_a_real_token/",
 		"//collections/ct_not_a_real_token/",
 		"/collections/ct_not_a_real_token/notes/01AAAAAAAAAAAAAAAAAAAAAAAA/assets/../pic.png",
+		"/collections/" + token + "//",
+		"/collections/./" + token + "/",
+		"/collections/" + token + "/notes/" + first.ID + "/assets/./pic.png",
 	} {
 		rec = serve(e, newRequest(e, http.MethodGet, target))
-		if rec.Code != http.StatusMovedPermanently && rec.Code != http.StatusTemporaryRedirect && rec.Code != http.StatusPermanentRedirect {
-			t.Fatalf("clean-path redirect %s: %d, want redirect", target, rec.Code)
+		if rec.Code != http.StatusNotFound {
+			t.Fatalf("noncanonical collection path %s: %d, want 404", target, rec.Code)
+		}
+		if loc := rec.Header().Get("Location"); loc != "" {
+			t.Fatalf("noncanonical collection path %s redirected to %q", target, loc)
 		}
 		assertSensitiveHeaders(t, rec)
 	}

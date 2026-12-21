@@ -200,7 +200,7 @@ func (s *Server) createNote(w http.ResponseWriter, r *http.Request, u auth.User)
 		return
 	}
 	s.indexNote(r.Context(), written)
-	s.writeNoteResponse(w, r, http.StatusCreated, written)
+	s.writeNoteMutationResponse(w, r, http.StatusCreated, written)
 }
 
 func (s *Server) listNotes(w http.ResponseWriter, r *http.Request, u auth.User) {
@@ -373,7 +373,7 @@ func (s *Server) updateNote(w http.ResponseWriter, r *http.Request, u auth.User)
 		return
 	}
 	s.indexNote(r.Context(), written)
-	s.writeNoteResponse(w, r, http.StatusOK, written)
+	s.writeNoteMutationResponse(w, r, http.StatusOK, written)
 }
 
 func (s *Server) deleteNote(w http.ResponseWriter, r *http.Request, u auth.User) {
@@ -622,7 +622,7 @@ func (s *Server) handleRestore(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.indexNote(r.Context(), written)
-	s.writeNoteResponse(w, r, http.StatusCreated, written)
+	s.writeNoteMutationResponse(w, r, http.StatusCreated, written)
 }
 
 // handleFork serves POST /api/notes/{id}/fork. It deliberately takes no revision
@@ -688,7 +688,7 @@ func (s *Server) handleFork(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.indexNote(r.Context(), written)
-	s.writeNoteResponse(w, r, http.StatusCreated, written)
+	s.writeNoteMutationResponse(w, r, http.StatusCreated, written)
 }
 
 // noteLockKey returns the canonical ULID in the request path, if any. The lock
@@ -1035,6 +1035,29 @@ func (s *Server) writeNoteResponse(w http.ResponseWriter, r *http.Request, statu
 		slog.Error("resolve shared note tags", "note", doc.Front.ID, "error", err)
 		writeError(w, http.StatusInternalServerError, "internal_error", "internal error")
 		return
+	}
+	writeNoteJSON(w, status, newNotePayload(doc, tagIDs, sharedTagIDs))
+}
+
+// writeNoteMutationResponse writes the response after a note file has already
+// been committed atomically by create, update, restore, or fork. Tag IDs and
+// shared IDs are informational: a lookup failure must not turn a committed
+// mutation into a misleading 500. The fallback never exposes raw front-matter
+// IDs because a stale ID may no longer exist for this owner.
+func (s *Server) writeNoteMutationResponse(w http.ResponseWriter, r *http.Request, status int, doc note.Doc) {
+	tagIDs := []string{}
+	sharedTagIDs := []string{}
+	resolvedTagIDs, err := s.liveTagIDs(r.Context(), doc.Front.Owner, doc.Front.TagIDs)
+	if err != nil {
+		slog.Error("resolve note tags after write", "note", doc.Front.ID, "error", err)
+	} else {
+		tagIDs = resolvedTagIDs
+		resolvedSharedTagIDs, err := s.sharedTagIDs(r.Context(), doc.Front.Owner, tagIDs, time.Now().UTC())
+		if err != nil {
+			slog.Error("resolve shared note tags after write", "note", doc.Front.ID, "error", err)
+		} else {
+			sharedTagIDs = resolvedSharedTagIDs
+		}
 	}
 	writeNoteJSON(w, status, newNotePayload(doc, tagIDs, sharedTagIDs))
 }
