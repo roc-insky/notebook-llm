@@ -42,9 +42,16 @@ type Server struct {
 	// is about to wait on would reintroduce the race it prevents.
 	noteLocks sync.Map // map[string]*sync.Mutex
 
-	// tagLocks serializes tag deletes against explicit note tag writes for one
-	// account. Note handlers take this lock before noteLocks.
+	// tagLocks serializes tag deletes, collection link changes and explicit
+	// note tag writes for one account. Note handlers take this lock before
+	// noteLocks.
 	tagLocks sync.Map // map[string]*sync.Mutex
+
+	// exposureChallenges holds short-lived, one-shot confirmations for note
+	// writes that newly expose a tag with live collection links. Only the
+	// SHA-256 digest of each confirmation is stored.
+	exposureMu         sync.Mutex
+	exposureChallenges map[string]exposureChallenge
 }
 
 // lockNote takes the per-note write lock and returns its release function.
@@ -101,6 +108,9 @@ func New(cfg config.Config, deps Deps) *Server {
 	mux.Handle("/api/notes", auth.RequireUser(http.HandlerFunc(s.handleNotes)))
 	mux.Handle("/api/tags", auth.RequireUser(http.HandlerFunc(s.handleTags)))
 	mux.Handle("/api/tags/{tagID}", auth.RequireUser(http.HandlerFunc(s.handleTag)))
+	mux.Handle("/api/tags/{tagID}/shares", auth.RequireUser(http.HandlerFunc(s.handleTagShares)))
+	mux.Handle("/api/tags/{tagID}/shares/{shareID}", auth.RequireUser(http.HandlerFunc(s.handleTagShareRevoke)))
+	mux.Handle("/api/tags/{tagID}/shares/{shareID}/replace", auth.RequireUser(http.HandlerFunc(s.handleTagShareReplace)))
 	mux.Handle("/api/notes/{id}", auth.RequireUser(http.HandlerFunc(s.handleNote)))
 	mux.Handle("/api/notes/{id}/assets", auth.RequireUser(http.HandlerFunc(s.handleNoteAssets)))
 	mux.Handle("/api/notes/{id}/fork", auth.RequireUser(http.HandlerFunc(s.handleFork)))

@@ -55,16 +55,17 @@ const (
 // notePayload is the full note representation: create, get, update, restore and
 // fork all return it, so a client never has to guess which fields changed.
 type notePayload struct {
-	ID         string     `json:"id"`
-	Title      string     `json:"title"`
-	Body       string     `json:"body"`
-	Revision   int        `json:"revision"`
-	CreatedAt  time.Time  `json:"createdAt"`
-	UpdatedAt  time.Time  `json:"updatedAt"`
-	DeletedAt  *time.Time `json:"deletedAt"`
-	SizeBytes  int64      `json:"sizeBytes"`
-	HasMermaid bool       `json:"hasMermaid"`
-	TagIDs     []string   `json:"tagIds"`
+	ID           string     `json:"id"`
+	Title        string     `json:"title"`
+	Body         string     `json:"body"`
+	Revision     int        `json:"revision"`
+	CreatedAt    time.Time  `json:"createdAt"`
+	UpdatedAt    time.Time  `json:"updatedAt"`
+	DeletedAt    *time.Time `json:"deletedAt"`
+	SizeBytes    int64      `json:"sizeBytes"`
+	HasMermaid   bool       `json:"hasMermaid"`
+	TagIDs       []string   `json:"tagIds"`
+	SharedTagIDs []string   `json:"sharedTagIds"`
 }
 
 // noteListItem is one row of GET /api/notes. It omits the body on purpose: a
@@ -184,6 +185,12 @@ func (s *Server) createNote(w http.ResponseWriter, r *http.Request, u auth.User)
 			TagIDs:    tagIDs,
 		},
 		Body: body,
+	}
+
+	if req.TagIDs.set {
+		if !s.confirmTagExposure(w, r, u.ID, exposureOperationCreate, "", 0, doc, tagIDs) {
+			return
+		}
 	}
 
 	written, err := note.WriteAtomic(path, doc)
@@ -323,7 +330,31 @@ func (s *Server) updateNote(w http.ResponseWriter, r *http.Request, u auth.User)
 		}
 	}
 
+	existingTagIDs := make(map[string]struct{}, len(doc.Front.TagIDs))
+	for _, tagID := range doc.Front.TagIDs {
+		existingTagIDs[tagID] = struct{}{}
+	}
+	addedTagIDs := make([]string, 0, len(nextTagIDs))
+	for _, tagID := range nextTagIDs {
+		if _, ok := existingTagIDs[tagID]; !ok {
+			addedTagIDs = append(addedTagIDs, tagID)
+		}
+	}
+
 	now := time.Now().UTC()
+	next := doc
+	next.Front.Title = title
+	next.Front.Revision = current + 1
+	next.Front.UpdatedAt = now
+	next.Front.TagIDs = nextTagIDs
+	next.Body = body
+
+	if req.TagIDs.set {
+		if !s.confirmTagExposure(w, r, u.ID, exposureOperationUpdate, doc.Front.ID, current, next, addedTagIDs) {
+			return
+		}
+	}
+
 	if stale {
 		// A forced overwrite replaces a revision the client does not hold.
 		// Keep the version being replaced beside it as note.conflict-<unix>.md
@@ -334,13 +365,6 @@ func (s *Server) updateNote(w http.ResponseWriter, r *http.Request, u auth.User)
 			return
 		}
 	}
-
-	next := doc
-	next.Front.Title = title
-	next.Front.Revision = current + 1
-	next.Front.UpdatedAt = now
-	next.Front.TagIDs = nextTagIDs
-	next.Body = body
 
 	written, err := note.WriteAtomic(path, next)
 	if err != nil {
@@ -416,6 +440,8 @@ func (s *Server) handleRestore(w http.ResponseWriter, r *http.Request) {
 	if !requireMethods(w, r, http.MethodPost) {
 		return
 	}
+	unlockTags := s.lockTagWrites(u.ID)
+	defer unlockTags()
 	unlock, ok := s.lockNoteRequest(w, r)
 	if !ok {
 		return
@@ -466,6 +492,7 @@ func (s *Server) handleRestore(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "internal_error", "internal error")
 		return
 	}
+	orphan := false
 	if liveHas {
 		// A render that raced a delete can leave the live directory behind with
 		// only index.html in it. note.md is the truth, so a directory without it
@@ -495,31 +522,20 @@ func (s *Server) handleRestore(w http.ResponseWriter, r *http.Request) {
 					"note directory exists without note.md; move it aside before restoring")
 				return
 			}
-			slog.Warn("removing orphan render artifact without note.md", "note", id)
-			if err := os.Remove(filepath.Join(liveDir, artifactFileName)); err != nil && !errors.Is(err, fs.ErrNotExist) {
-				slog.Error("remove orphan artifact", "note", id, "error", err)
-				writeError(w, http.StatusInternalServerError, "internal_error", "internal error")
-				return
-			}
-			if err := os.Remove(liveDir); err != nil && !errors.Is(err, fs.ErrNotExist) {
-				slog.Error("remove orphan note directory", "note", id, "error", err)
-				writeError(w, http.StatusInternalServerError, "internal_error", "internal error")
-				return
-			}
-			liveHas = false
+			orphan = true
 		} else if err != nil {
 			slog.Error("stat note.md while restoring", "note", id, "error", err)
 			writeError(w, http.StatusInternalServerError, "internal_error", "internal error")
 			return
 		}
 	}
-	if liveHas && trashHas {
+	if liveHas && !orphan && trashHas {
 		// Never merge or guess: a live directory and a trashed copy of the same
 		// note is a state only a human should resolve.
 		writeError(w, http.StatusConflict, "restore_conflict", "note directory already exists")
 		return
 	}
-	if !liveHas && !trashHas {
+	if (!liveHas && !trashHas) || (orphan && !trashHas) {
 		// The content is gone; clearing the flag would only create a row that
 		// points at a missing file.
 		writeError(w, http.StatusNotFound, "not_found", "note not found")
@@ -527,7 +543,7 @@ func (s *Server) handleRestore(w http.ResponseWriter, r *http.Request) {
 	}
 
 	sourceDir := liveDir
-	if !liveHas {
+	if !liveHas || orphan {
 		sourceDir = trashDir
 	}
 	doc, err := note.Read(filepath.Join(sourceDir, noteFileName))
@@ -562,14 +578,6 @@ func (s *Server) handleRestore(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if sourceDir == trashDir {
-		if err := moveNoteDir(trashDir, liveDir); err != nil {
-			slog.Error("restore move failed; note remains in trash", "note", id, "error", err)
-			writeError(w, http.StatusInternalServerError, "internal_error", "internal error")
-			return
-		}
-	}
-
 	now := time.Now().UTC()
 	// Restore bumps the revision too, so a client that cached the trashed note's
 	// revision cannot keep saving against it after it comes back.
@@ -577,6 +585,35 @@ func (s *Server) handleRestore(w http.ResponseWriter, r *http.Request) {
 	next.Front.Revision = doc.Front.Revision + 1
 	next.Front.UpdatedAt = now
 	next.Front.DeletedAt = nil
+
+	// A restored note with saved tags that have live collection links becomes
+	// publicly readable again. Confirm before moving the trash directory, so a
+	// rejected restore leaves the note in place.
+	if !s.confirmTagExposure(w, r, u.ID, exposureOperationRestore, id, doc.Front.Revision, next, doc.Front.TagIDs) {
+		return
+	}
+
+	if orphan {
+		slog.Warn("removing orphan render artifact without note.md", "note", id)
+		if err := os.Remove(filepath.Join(liveDir, artifactFileName)); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			slog.Error("remove orphan artifact", "note", id, "error", err)
+			writeError(w, http.StatusInternalServerError, "internal_error", "internal error")
+			return
+		}
+		if err := os.Remove(liveDir); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			slog.Error("remove orphan note directory", "note", id, "error", err)
+			writeError(w, http.StatusInternalServerError, "internal_error", "internal error")
+			return
+		}
+	}
+
+	if sourceDir == trashDir {
+		if err := moveNoteDir(trashDir, liveDir); err != nil {
+			slog.Error("restore move failed; note remains in trash", "note", id, "error", err)
+			writeError(w, http.StatusInternalServerError, "internal_error", "internal error")
+			return
+		}
+	}
 
 	written, err := note.WriteAtomic(filepath.Join(liveDir, noteFileName), next)
 	if err != nil {
@@ -962,21 +999,25 @@ func copyNoteAssets(srcDir, dstDir string) error {
 	})
 }
 
-func newNotePayload(doc note.Doc, tagIDs []string) notePayload {
+func newNotePayload(doc note.Doc, tagIDs, sharedTagIDs []string) notePayload {
 	if tagIDs == nil {
 		tagIDs = []string{}
 	}
+	if sharedTagIDs == nil {
+		sharedTagIDs = []string{}
+	}
 	return notePayload{
-		ID:         doc.Front.ID,
-		Title:      doc.Front.Title,
-		Body:       doc.Body,
-		Revision:   doc.Front.Revision,
-		CreatedAt:  doc.Front.CreatedAt,
-		UpdatedAt:  doc.Front.UpdatedAt,
-		DeletedAt:  doc.Front.DeletedAt,
-		SizeBytes:  int64(len(doc.Body)),
-		HasMermaid: mdtext.HasMermaid(doc.Body),
-		TagIDs:     tagIDs,
+		ID:           doc.Front.ID,
+		Title:        doc.Front.Title,
+		Body:         doc.Body,
+		Revision:     doc.Front.Revision,
+		CreatedAt:    doc.Front.CreatedAt,
+		UpdatedAt:    doc.Front.UpdatedAt,
+		DeletedAt:    doc.Front.DeletedAt,
+		SizeBytes:    int64(len(doc.Body)),
+		HasMermaid:   mdtext.HasMermaid(doc.Body),
+		TagIDs:       tagIDs,
+		SharedTagIDs: sharedTagIDs,
 	}
 }
 
@@ -989,7 +1030,33 @@ func (s *Server) writeNoteResponse(w http.ResponseWriter, r *http.Request, statu
 		writeError(w, http.StatusInternalServerError, "internal_error", "internal error")
 		return
 	}
-	writeNoteJSON(w, status, newNotePayload(doc, tagIDs))
+	sharedTagIDs, err := s.sharedTagIDs(r.Context(), doc.Front.Owner, tagIDs, time.Now().UTC())
+	if err != nil {
+		slog.Error("resolve shared note tags", "note", doc.Front.ID, "error", err)
+		writeError(w, http.StatusInternalServerError, "internal_error", "internal error")
+		return
+	}
+	writeNoteJSON(w, status, newNotePayload(doc, tagIDs, sharedTagIDs))
+}
+
+// sharedTagIDs returns the live tags among tagIDs that currently have at least
+// one unrevoked, unexpired collection link. It is used for note detail
+// responses so clients can show which tags are public right now.
+func (s *Server) sharedTagIDs(ctx context.Context, userID string, tagIDs []string, now time.Time) ([]string, error) {
+	shared := make([]string, 0, len(tagIDs))
+	for _, tagID := range tagIDs {
+		shares, err := s.db.ListTagShares(ctx, userID, tagID, now)
+		if errors.Is(err, store.ErrNotFound) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		if len(shares) > 0 {
+			shared = append(shared, tagID)
+		}
+	}
+	return shared, nil
 }
 
 // writeNoteJSON writes a note response. Note payloads are per-user content and

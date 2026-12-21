@@ -30,16 +30,17 @@ const (
 
 // noteJSON mirrors the note payload the API returns.
 type noteJSON struct {
-	ID         string     `json:"id"`
-	Title      string     `json:"title"`
-	Body       string     `json:"body"`
-	Revision   int        `json:"revision"`
-	CreatedAt  time.Time  `json:"createdAt"`
-	UpdatedAt  time.Time  `json:"updatedAt"`
-	DeletedAt  *time.Time `json:"deletedAt"`
-	SizeBytes  int64      `json:"sizeBytes"`
-	HasMermaid bool       `json:"hasMermaid"`
-	TagIDs     []string   `json:"tagIds"`
+	ID           string     `json:"id"`
+	Title        string     `json:"title"`
+	Body         string     `json:"body"`
+	Revision     int        `json:"revision"`
+	CreatedAt    time.Time  `json:"createdAt"`
+	UpdatedAt    time.Time  `json:"updatedAt"`
+	DeletedAt    *time.Time `json:"deletedAt"`
+	SizeBytes    int64      `json:"sizeBytes"`
+	HasMermaid   bool       `json:"hasMermaid"`
+	TagIDs       []string   `json:"tagIds"`
+	SharedTagIDs []string   `json:"sharedTagIds"`
 }
 
 // noteListItem is one entry of GET /api/notes.

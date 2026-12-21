@@ -140,8 +140,8 @@ func TestMigrateAddsAPITokensToV1Database(t *testing.T) {
 	if err := db.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
 		t.Fatal(err)
 	}
-	if version != 5 {
-		t.Fatalf("user_version = %d after migrating a v1 database, want 5", version)
+	if version != 6 {
+		t.Fatalf("user_version = %d after migrating a v1 database, want 6", version)
 	}
 	u := store.User{ID: "u-carol", Username: "carol", Hash: "x", Role: store.RoleUser}
 	if err := db.CreateUser(ctx, u); err != nil {

@@ -173,6 +173,13 @@ func (db *DB) DeleteTag(ctx context.Context, userID, tagID string) error {
 		"DELETE FROM note_tags WHERE tag_id = ? AND user_id = ?", tagID, userID); err != nil {
 		return fmt.Errorf("store: delete tag %q relations: %w", tagID, err)
 	}
+	// Collection links must disappear with the tag; the composite foreign key
+	// also cascades, but deleting explicitly keeps the invariant independent of
+	// foreign-key enforcement settings.
+	if _, err := tx.ExecContext(ctx,
+		"DELETE FROM tag_share_links WHERE tag_id = ? AND user_id = ?", tagID, userID); err != nil {
+		return fmt.Errorf("store: delete tag %q shares: %w", tagID, err)
+	}
 	res, err := tx.ExecContext(ctx,
 		"DELETE FROM tags WHERE id = ? AND user_id = ?", tagID, userID)
 	if err != nil {

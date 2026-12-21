@@ -179,8 +179,8 @@ func TestMigrateIsIdempotentAndVersioned(t *testing.T) {
 	if err := db.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
 		t.Fatal(err)
 	}
-	if version != 5 {
-		t.Fatalf("user_version = %d, want 5", version)
+	if version != 6 {
+		t.Fatalf("user_version = %d, want 6", version)
 	}
 
 	for _, table := range []string{"users", "sessions", "notes", "audit_log", "api_tokens", "share_links", "tags", "note_tags"} {
@@ -347,8 +347,8 @@ func TestMigratePersistsAcrossReopen(t *testing.T) {
 	if err := second.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
 		t.Fatal(err)
 	}
-	if version != 5 {
-		t.Fatalf("user_version after reopen = %d, want 5", version)
+	if version != 6 {
+		t.Fatalf("user_version after reopen = %d, want 6", version)
 	}
 	if _, err := second.UserByName(ctx, "alice"); err != nil {
 		t.Fatalf("row did not survive reopen: %v", err)

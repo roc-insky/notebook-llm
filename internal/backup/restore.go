@@ -140,6 +140,14 @@ func RestoreWithOptions(ctx context.Context, cfg config.Config, snapshotPath str
 		_ = db.Close()
 		return fmt.Errorf("restore: reindex staged notes: %w", err)
 	}
+	// Collection links are capabilities bound to the pre-restore data. Revoke
+	// every one of them in the staged database before the stage is activated;
+	// a failure here leaves the target untouched. Single-note shares keep their
+	// existing behavior.
+	if err := db.RevokeAllTagShares(ctx, time.Now().UTC()); err != nil {
+		_ = db.Close()
+		return fmt.Errorf("restore: revoke staged collection links: %w", err)
+	}
 	if err := db.Close(); err != nil {
 		return fmt.Errorf("restore: close staged database: %w", err)
 	}

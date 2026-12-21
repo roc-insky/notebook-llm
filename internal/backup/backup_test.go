@@ -4,6 +4,9 @@ import (
 	"archive/tar"
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/hex"
 	"errors"
 	"os"
 	"path/filepath"
@@ -36,7 +39,7 @@ func openTestDB(t *testing.T, dir string) *store.DB {
 	return db
 }
 
-func writeTestNote(t *testing.T, dataDir, id string, rev int, deleted *time.Time, body string) string {
+func writeTestNote(t *testing.T, dataDir, id string, rev int, deleted *time.Time, body string, tagIDs ...string) string {
 	t.Helper()
 	var (
 		dir string
@@ -54,7 +57,7 @@ func writeTestNote(t *testing.T, dataDir, id string, rev int, deleted *time.Time
 	doc := note.Doc{Front: note.Front{
 		ID: id, Title: "标题", Owner: testUser,
 		CreatedAt: t0(), UpdatedAt: t0().Add(time.Duration(rev) * time.Minute),
-		Revision: rev, DeletedAt: deleted,
+		Revision: rev, DeletedAt: deleted, TagIDs: tagIDs,
 	}, Body: body}
 	if _, err := note.WriteAtomic(path, doc); err != nil {
 		t.Fatal(err)
@@ -580,4 +583,158 @@ func writeMaliciousArchive(path string) error {
 
 func TestMain(m *testing.M) {
 	os.Exit(m.Run())
+}
+
+func tagShareHash(raw string) string {
+	sum := sha256.Sum256([]byte(raw))
+	return hex.EncodeToString(sum[:])
+}
+
+// TestSnapshotRestoreTagShares proves tags and note relations survive a
+// snapshot restore, every collection link stored in the snapshot is revoked
+// before activation (including long links), single-note shares are untouched,
+// and reindexing never revokes or revives collection links.
+func TestSnapshotRestoreTagShares(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	db := openTestDB(t, dir)
+	if err := db.CreateUser(ctx, store.User{ID: testUser, Username: "testuser", Hash: "x", Role: store.RoleUser}); err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+	work, err := db.CreateTag(ctx, testUser, "Work")
+	if err != nil {
+		t.Fatalf("CreateTag Work: %v", err)
+	}
+	home, err := db.CreateTag(ctx, testUser, "Home")
+	if err != nil {
+		t.Fatalf("CreateTag Home: %v", err)
+	}
+	liveID := note.NewID()
+	writeTestNote(t, dir, liveID, 1, nil, "live", work.ID)
+	otherID := note.NewID()
+	writeTestNote(t, dir, otherID, 1, nil, "other", home.ID)
+	if _, err := reindex.Run(ctx, dir, db); err != nil {
+		t.Fatalf("reindex: %v", err)
+	}
+	row, err := db.NoteByID(ctx, liveID)
+	if err != nil {
+		t.Fatalf("NoteByID live: %v", err)
+	}
+	if len(row.TagIDs) != 1 || row.TagIDs[0] != work.ID {
+		t.Fatalf("live note tags = %v, want [%s]", row.TagIDs, work.ID)
+	}
+
+	now := time.Now().UTC()
+	workHash := tagShareHash("work-collection-token")
+	homeHash := tagShareHash("home-collection-token")
+	if _, err := db.CreateTagShare(ctx, testUser, work.ID, workHash, now, nil); err != nil {
+		t.Fatalf("CreateTagShare work: %v", err)
+	}
+	if _, err := db.CreateTagShare(ctx, testUser, home.ID, homeHash, now, ptrTime(now.Add(30*time.Minute))); err != nil {
+		t.Fatalf("CreateTagShare home: %v", err)
+	}
+	rawSingle, single, err := db.CreateShareLink(ctx, testUser, liveID, store.ShareTTL)
+	if err != nil {
+		t.Fatalf("CreateShareLink: %v", err)
+	}
+
+	// A reindex over the same tree must not revoke collection links.
+	if _, err := reindex.Run(ctx, dir, db); err != nil {
+		t.Fatalf("second reindex: %v", err)
+	}
+	for _, hash := range []string{workHash, homeHash} {
+		if _, err := db.ResolveTagShare(ctx, hash, time.Now().UTC()); err != nil {
+			t.Fatalf("reindex revoked collection link: %v", err)
+		}
+	}
+	row, err = db.NoteByID(ctx, liveID)
+	if err != nil || len(row.TagIDs) != 1 || row.TagIDs[0] != work.ID {
+		t.Fatalf("reindex lost note tags: %+v, %v", row, err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatalf("close source db: %v", err)
+	}
+
+	snap, err := Create(ctx, config.Config{DataDir: dir})
+	if err != nil {
+		t.Fatalf("Create snapshot: %v", err)
+	}
+	target := t.TempDir()
+	if err := Restore(ctx, config.Config{DataDir: target}, snap.Path); err != nil {
+		t.Fatalf("Restore: %v", err)
+	}
+
+	restored := openTestDB(t, target)
+	defer restored.Close()
+
+	// Tag definitions and note relations are preserved.
+	tags, err := restored.ListTags(ctx, testUser, "")
+	if err != nil {
+		t.Fatalf("ListTags after restore: %v", err)
+	}
+	tagNames := map[string]string{}
+	for _, tag := range tags {
+		tagNames[tag.ID] = tag.Name
+	}
+	if len(tags) != 2 || tagNames[work.ID] != "Work" || tagNames[home.ID] != "Home" {
+		t.Fatalf("restored tags = %+v", tags)
+	}
+	row, err = restored.NoteByID(ctx, liveID)
+	if err != nil || len(row.TagIDs) != 1 || row.TagIDs[0] != work.ID {
+		t.Fatalf("restored live note tags = %+v, %v", row, err)
+	}
+	otherRow, err := restored.NoteByID(ctx, otherID)
+	if err != nil || len(otherRow.TagIDs) != 1 || otherRow.TagIDs[0] != home.ID {
+		t.Fatalf("restored other note tags = %+v, %v", otherRow, err)
+	}
+
+	// Every collection link from the snapshot is revoked before activation,
+	// including the long link and the 30m link that has not expired yet.
+	for _, hash := range []string{workHash, homeHash} {
+		if _, err := restored.ResolveTagShare(ctx, hash, time.Now().UTC()); !errors.Is(err, store.ErrNotFound) {
+			t.Fatalf("restored collection link %q still resolves: %v", hash, err)
+		}
+	}
+	var active int
+	if err := restored.QueryRowContext(ctx,
+		"SELECT COUNT(*) FROM tag_share_links WHERE revoked_at IS NULL").Scan(&active); err != nil {
+		t.Fatalf("count active tag shares: %v", err)
+	}
+	if active != 0 {
+		t.Fatalf("active tag shares after restore = %d, want 0", active)
+	}
+
+	// The single-note share record is unchanged and still resolves.
+	var (
+		tokenHash string
+		revoked   sql.NullString
+	)
+	if err := restored.QueryRowContext(ctx,
+		"SELECT token_hash, revoked_at FROM share_links WHERE id = ?", single.ID).Scan(&tokenHash, &revoked); err != nil {
+		t.Fatalf("select single-note share: %v", err)
+	}
+	if tokenHash != tagShareHash(rawSingle) || revoked.Valid {
+		t.Fatalf("single-note share changed: token_hash %q revoked %v", tokenHash, revoked)
+	}
+	resolved, err := restored.ResolveShareLink(ctx, rawSingle)
+	if err != nil {
+		t.Fatalf("single-note share after restore: %v", err)
+	}
+	if resolved.ID != single.ID || resolved.NoteID != liveID {
+		t.Fatalf("resolved single-note share = %+v, want %+v", resolved, single)
+	}
+
+	// Reindex after restore neither revives the revoked links nor touches the
+	// single-note record.
+	if _, err := reindex.Run(ctx, target, restored); err != nil {
+		t.Fatalf("reindex restored tree: %v", err)
+	}
+	for _, hash := range []string{workHash, homeHash} {
+		if _, err := restored.ResolveTagShare(ctx, hash, time.Now().UTC()); !errors.Is(err, store.ErrNotFound) {
+			t.Fatalf("reindex revived collection link %q: %v", hash, err)
+		}
+	}
+	if _, err := restored.ResolveShareLink(ctx, rawSingle); err != nil {
+		t.Fatalf("reindex revoked single-note share: %v", err)
+	}
 }

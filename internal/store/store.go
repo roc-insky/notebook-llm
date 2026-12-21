@@ -31,7 +31,7 @@ var (
 
 // schemaVersion is the PRAGMA user_version this binary expects. Bump it and
 // append a migration step when the schema changes.
-const schemaVersion = 5
+const schemaVersion = 6
 
 // timeLayout is the on-disk timestamp format: RFC3339 in UTC, second
 // precision. Fixed-width text timestamps sort lexicographically exactly like
@@ -168,6 +168,23 @@ var migrations = [][]string{
 			render_error = NULL
 		WHERE deleted_at IS NULL
 		  AND (rendered_revision IS NOT NULL OR render_status = 'ready')`,
+	},
+	// v6 — tag collection links. Only the token hash is stored; expires_at is
+	// NULL for a long-lived link. The account and tag composite foreign key
+	// cascades, so deleting either a tag or an account takes its links with it.
+	{
+		`CREATE TABLE IF NOT EXISTS tag_share_links (
+			id         TEXT PRIMARY KEY,
+			user_id    TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+			tag_id     TEXT NOT NULL,
+			token_hash TEXT NOT NULL UNIQUE,
+			created_at TEXT NOT NULL,
+			expires_at TEXT,
+			revoked_at TEXT,
+			FOREIGN KEY (tag_id, user_id) REFERENCES tags(id, user_id) ON DELETE CASCADE
+		)`,
+		`CREATE INDEX IF NOT EXISTS idx_tag_share_links_tag ON tag_share_links(user_id, tag_id)`,
+		`CREATE INDEX IF NOT EXISTS idx_tag_share_links_expires ON tag_share_links(expires_at)`,
 	},
 }
 
