@@ -550,11 +550,17 @@ async function replaceTagShare(
       return;
     }
     if (res.status === 409) {
-      showError("替换失败：这条链接已失效或不是长期链接。刷新页面查看当前状态。旧链接是否仍有效以列表为准。");
+      showError("替换失败：这条链接已失效、已撤销，或不是可替换的长期链接。刷新页面查看当前链接状态。");
+      return;
+    }
+    if (res.status === 404) {
+      showError("替换失败：没有找到这条链接。它可能已被撤销或替换；刷新页面查看当前链接状态。");
       return;
     }
     if (!res.ok) {
-      showError(`替换失败：服务返回 ${res.status}。旧链接仍然有效，稍后重试。`);
+      showError(
+        `替换失败：服务返回 ${res.status}。无法确认旧链接是否仍然有效；刷新页面查看当前链接状态，再决定是否重试。`,
+      );
       return;
     }
     const body = (await res.json().catch(() => null)) as { url?: unknown } | null;
@@ -569,7 +575,7 @@ async function replaceTagShare(
       url,
     );
   } catch {
-    showError("替换失败：连不上服务。检查服务是否在运行，然后重试。");
+    showError("替换失败：连不上服务。无法确认旧链接是否仍然有效；检查连接后刷新页面查看当前链接状态。");
   } finally {
     if (button) button.disabled = false;
   }

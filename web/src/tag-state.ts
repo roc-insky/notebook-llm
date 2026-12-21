@@ -76,8 +76,12 @@ export function parseExposureChallenge(body: unknown): ExposureChallenge | null 
 // confirmExposure asks the user to approve the exact tags and link types the
 // server reported. It resolves true only on an explicit confirm; Escape or
 // cancel resolves false and the caller must not retry on its own.
+let exposureDialogCount = 0;
+
 export function confirmExposure(tags: ReadonlyArray<ExposureTag>): Promise<boolean> {
 	return new Promise((resolve) => {
+		const titleId = `exposure-title-${++exposureDialogCount}`;
+		const previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
 		const overlay = document.createElement("div");
 		overlay.className = "exposure-overlay";
 
@@ -85,10 +89,10 @@ export function confirmExposure(tags: ReadonlyArray<ExposureTag>): Promise<boole
 		dialog.className = "exposure-dialog";
 		dialog.setAttribute("role", "dialog");
 		dialog.setAttribute("aria-modal", "true");
-		dialog.setAttribute("aria-labelledby", "exposure-title");
+		dialog.setAttribute("aria-labelledby", titleId);
 
 		const heading = document.createElement("h2");
-		heading.id = "exposure-title";
+		heading.id = titleId;
 		heading.className = "exposure-title";
 		heading.textContent = "确认公开这篇笔记？";
 
@@ -130,13 +134,20 @@ export function confirmExposure(tags: ReadonlyArray<ExposureTag>): Promise<boole
 		const close = (ok: boolean) => {
 			document.removeEventListener("keydown", onKeyDown, true);
 			overlay.remove();
-			if (ok) confirm.blur();
+			if (previousFocus && previousFocus.isConnected) previousFocus.focus();
+			else if (ok) confirm.blur();
 			resolve(ok);
 		};
 		const onKeyDown = (event: KeyboardEvent) => {
 			if (event.key === "Escape") {
 				event.preventDefault();
 				close(false);
+				return;
+			}
+			if (event.key === "Tab") {
+				// The dialog has two focusable controls; keep Tab inside it.
+				event.preventDefault();
+				(document.activeElement === cancel ? confirm : cancel).focus();
 			}
 		};
 		cancel.addEventListener("click", () => close(false));

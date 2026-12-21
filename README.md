@@ -121,7 +121,7 @@ curl -sS -b /tmp/nb.cookies -X DELETE https://notebook.example/api/tags/<tagID>
 合集链接（标签的动态公开合集）：
 
 ```sh
-# 生成，lifetime 省略时默认 30m；可选 long
+# 生成，lifetime 必填：30m 或 long（管理页面默认选 30m）
 curl -sS -b /tmp/nb.cookies -H 'Content-Type: application/json' \
   -d '{"lifetime":"long"}' https://notebook.example/api/tags/<tagID>/shares
 # → {"id":"ts_...","url":"https://notebook.example/collections/<token>/",
@@ -138,12 +138,12 @@ curl -sS -b /tmp/nb.cookies -X POST \
 
 - 公开地址是 `/collections/<token>/`，单篇是 `/collections/<token>/notes/<id>/`，资源在 `/collections/<token>/notes/<id>/assets/<name>`；不需要账号。
 - **动态公开**：合集列出该标签下当前所有未删除的笔记（按时间倒序分页）。链接发出后，把新笔记加入这个标签、或把笔记从标签移除，都会立刻反映在公开页面上，不需要重新生成链接；编辑标题或正文也会立即生效。
-- 完整的 `url`/`path`（含 `token`）只在生成或替换的响应里出现一次，之后列表里只有 id、类型、创建时间和到期时间；库里只存 token 的 SHA-256。链接一旦关闭页面就无法再查看，只能重新生成或替换；服务端无法找回旧链接。页面上「替换旧链接」会原子地撤销指定的一条长期链接并生成新链接（失败时旧链接仍有效）；替换后旧地址立即失效，需要把新地址重新发给收件人。
+- 完整的 `url`/`path`（含 `token`）只在生成或替换的响应里出现一次，之后列表里只有 id、类型、创建时间和到期时间；库里只存 token 的 SHA-256。链接一旦关闭页面就无法再查看，只能重新生成或替换；服务端无法找回旧链接。页面上「替换旧链接」会原子地撤销指定的一条长期链接并生成新链接；替换成功会返回完整新链接，失败时以刷新后的链接列表为准（例如旧链接已失效、已撤销或不是长期链接时返回 409/404），不要假设旧地址仍然可用。替换成功后旧地址立即失效，需要把新地址重新发给收件人。
 - 30m 链接在到期时间后失效；long 链接不自动到期。到期、单独撤销、删除标签、删除/移走笔记都会让对应地址返回 404。仅把笔记从标签移除即可让它从合集消失（连同单篇地址和资源）。
 - 合集响应带 `Cache-Control: no-store` 和 `Referrer-Policy: no-referrer`，页面里也有 `no-referrer` 的 referrer meta。应用自身不记录请求行，也不把完整 token 写进日志或页面；但**入口层代理的访问日志会记录原始 URL**，生产部署必须按 deploy/README.md 的清单关闭或脱敏 `/collections/` 与 `/s/` 路径的访问日志。
 - **备份恢复会使全部合集链接失效**：`notebook restore` 激活恢复后的数据库前会撤销其中所有合集链接（单篇分享链接保持原有行为），恢复后旧合集地址一律 404，需要重新生成。恢复前的旧进程/旧链接不会因为备份里还有记录而继续可用。
 
-写入接口与限制：`POST /api/notes`（创建，返回 `id` 与 `revision`）、`PUT /api/notes/{id}`（带当前 `revision` 更新，过期返回 409）、`DELETE /api/notes/{id}`（软删除进回收站）、`POST /api/notes/{id}/assets`（multipart 字段 `file`，≤10 MB）。正文 ≤2 MiB；标题是纯文本，日期放进标题即可，系统没有单独的「日记」类型。token 与密码相互独立：改密码不会撤销 token，需要单独撤销。
+写入接口与限制：`POST /api/notes`（创建，返回 `id` 与 `revision`）、`PUT /api/notes/{id}`（带当前 `revision` 更新，过期返回 412）、`DELETE /api/notes/{id}`（软删除进回收站）、`POST /api/notes/{id}/assets`（multipart 字段 `file`，≤10 MB）。正文 ≤2 MiB；标题是纯文本，日期放进标题即可，系统没有单独的「日记」类型。token 与密码相互独立：改密码不会撤销 token，需要单独撤销。
 
 ## 测试
 
@@ -155,7 +155,7 @@ go test -tags chromium ./internal/render   # 真 Chrome 渲染 Mermaid（需要�
 前端（编辑器）的纯逻辑测试用 `node --test`（需要 Node >= 22.18），打包用 esbuild、产物已提交：
 
 ```sh
-cd web && npm test       # image-paste、markdown-toolbar、标签状态等纯逻辑
+cd web && npm test       # image-paste、markdown-toolbar、标签状态、编辑器保存/草稿队列等纯逻辑
 cd web && node build.mjs
 ```
 

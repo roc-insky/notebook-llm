@@ -18,12 +18,13 @@ import {
   type UploadResult,
 } from "./image-paste.ts";
 import { ACTIONS, applyAction, type ActionId } from "./markdown-toolbar.ts";
+import { confirmExposure, sameTagSet, sharedLabels } from "./tag-state.ts";
 import {
-  confirmExposure,
-  parseExposureChallenge,
-  sameTagSet,
-  sharedLabels,
-} from "./tag-state.ts";
+  createSaveController,
+  readStoredDraft,
+  storedDraftTagIds,
+  type SaveController,
+} from "./editor-sync.ts";
 
 const SAVE_DELAY = 800;
 const PREVIEW_DELAY = 350;
@@ -49,7 +50,7 @@ if (root) start(root);
 function start(root: HTMLElement) {
   const noteId = root.dataset.noteId ?? "";
   const nonce = root.dataset.nonce ?? "";
-  let revision = Number(root.dataset.revision ?? "0") || 0;
+  const initialRevision = Number(root.dataset.revision ?? "0") || 0;
 
   const titleInput = document.getElementById("note-title") as HTMLInputElement;
   const stateEl = document.getElementById("save-state") as HTMLElement;
@@ -90,18 +91,18 @@ function start(root: HTMLElement) {
   // 已保存的标签关联和公开状态来自服务端（隐藏的 tag-state JSON）。
   // 待保存的标签单独放在 pendingTagIds 里；只有正文保存之外的标签写请求
   // 才会发送它，普通/强制/卸载正文保存一律不带 tagIds。
-  let savedTagIds: string[] = [];
-  let sharedTagIds: string[] = [];
+  let initialSavedTagIds: string[] = [];
+  let initialSharedTagIds: string[] = [];
   if (tagStateField) {
     try {
       const parsed = JSON.parse(tagStateField.value) as { tagIds?: unknown; sharedTagIds?: unknown };
-      savedTagIds = stringArray(parsed.tagIds);
-      sharedTagIds = stringArray(parsed.sharedTagIds);
+      initialSavedTagIds = stringArray(parsed.tagIds);
+      initialSharedTagIds = stringArray(parsed.sharedTagIds);
     } catch {
       // 服务端渲染的 JSON 异常时退回空状态，不阻断正文编辑。
     }
   }
-  let pendingTagIds = [...savedTagIds];
+  let initialPendingTagIds = [...initialSavedTagIds];
   const tagNames = new Map<string, string>();
   for (const chip of Array.from(document.querySelectorAll<HTMLElement>("#tag-chips [data-tag-chip]"))) {
     const id = chip.dataset.tagChip ?? "";
@@ -111,42 +112,15 @@ function start(root: HTMLElement) {
 
   const draftKey = `note-draft-${noteId}`;
 
-  type Draft = {
-    title: string;
-    body: string;
-    baseRevision: number;
-    savedAt: number;
-    tagIds?: string[];
-  };
-
-  const readDraft = (): Draft | null => {
-    try {
-      const raw = localStorage.getItem(draftKey);
-      if (!raw) return null;
-      const parsed = JSON.parse(raw) as Partial<Draft>;
-      if (typeof parsed.body !== "string") return null;
-      const tagIds = Array.isArray(parsed.tagIds) ? stringArray(parsed.tagIds) : undefined;
-      return {
-        title: typeof parsed.title === "string" ? parsed.title : "",
-        body: parsed.body,
-        baseRevision: typeof parsed.baseRevision === "number" ? parsed.baseRevision : 0,
-        savedAt: typeof parsed.savedAt === "number" ? parsed.savedAt : 0,
-        ...(tagIds !== undefined ? { tagIds } : {}),
-      };
-    } catch {
-      return null;
-    }
-  };
-
-  const draft = readDraft();
-  const draftTagIds = draft && draft.tagIds !== undefined ? draft.tagIds : savedTagIds;
+  const draft = readStoredDraft(localStorage, draftKey);
+  const draftTagIds = storedDraftTagIds(draft, initialSavedTagIds);
   const bodyDraftDiffers = draft !== null && (draft.body !== serverBody || draft.title !== titleInput.value);
-  const tagDraftDiffers = draft !== null && !sameTagSet(draftTagIds, savedTagIds);
+  const tagDraftDiffers = draft !== null && !sameTagSet(draftTagIds, initialSavedTagIds);
   const draftDiffers = bodyDraftDiffers || tagDraftDiffers;
 
   if (draftDiffers && draft) {
     titleInput.value = draft.title;
-    pendingTagIds = [...draftTagIds];
+    initialPendingTagIds = [...draftTagIds];
   }
   const initialBody = draftDiffers && draft ? draft.body : serverBody;
 
@@ -225,50 +199,20 @@ function start(root: HTMLElement) {
 
   const pendingAnchors: Anchor[] = [];
 
-  let saving = false;
-  let queued = false;
-  let queuedForce = false;
-  let queuedRetryTags = false;
   let saveTimer: number | undefined;
   let previewTimer: number | undefined;
   let idleTimer: number | undefined;
-  let conflict = false;
-  let dirty = bodyDraftDiffers;
-  // 取消公开确认不是保存：待保存的标签保留，但自动保存正文时不再反复弹确认，
-  // 直到用户再次修改标签或明确点保存。
-  let tagSaveDeferred = false;
-  let tagVersion = 0;
-  let refreshSeq = 0;
   let catalogSeq = 0;
   let suggestionSeq = 0;
   let tagBusy = false;
   // 另存为副本之后，本地这段文字已经写进副本；离开页面时不要再把它存回原笔记的草稿。
   let forkedAway = false;
+  // 保存/草稿队列由 editor-sync 拥有；这里只负责 DOM、目录和预览的接线。
+  let sync!: SaveController;
 
-  const writeDraft = () => {
-    try {
-      localStorage.setItem(
-        draftKey,
-        JSON.stringify({
-          title: titleInput.value,
-          body: view.state.doc.toString(),
-          baseRevision: revision,
-          savedAt: Date.now(),
-          tagIds: pendingTagIds,
-        }),
-      );
-    } catch {
-      // 配额满或隐私模式：草稿写不进去时正文仍在编辑器里，不阻断保存。
-    }
-  };
-
-  const clearDraft = () => {
-    try {
-      localStorage.removeItem(draftKey);
-    } catch {
-      // 同上，清不掉也不影响正文。
-    }
-  };
+  const writeDraft = () => sync.writeDraft();
+  const clearDraft = () => sync.clearDraft();
+  const runSave = (force: boolean, retryTags = false): Promise<void> => sync.runSave(force, retryTags);
 
   const clock = () => {
     const now = new Date();
@@ -434,7 +378,7 @@ function start(root: HTMLElement) {
     stopRenderPoll();
     statusAttempts = 0;
     const tick = async () => {
-      if (dirty || conflict) return;
+      if (sync.isBodyDirty() || sync.isConflict()) return;
       statusAttempts += 1;
       try {
         const res = await fetch(`/api/notes/${encodeURIComponent(noteId)}/render`, {
@@ -447,7 +391,7 @@ function start(root: HTMLElement) {
             error?: unknown;
           };
           const status = typeof data.status === "string" ? data.status : "queued";
-          const sameRevision = typeof data.revision === "number" ? data.revision === revision : true;
+          const sameRevision = typeof data.revision === "number" ? data.revision === sync.revision : true;
           if (status === "ready" && sameRevision) {
             setBadge("ready");
             stopRenderPoll();
@@ -488,7 +432,6 @@ function start(root: HTMLElement) {
   };
 
   const showConflict = (data: unknown) => {
-    conflict = true;
     const current =
       data && typeof data === "object" && typeof (data as { currentRevision?: unknown }).currentRevision === "number"
         ? (data as { currentRevision: number }).currentRevision
@@ -505,17 +448,17 @@ function start(root: HTMLElement) {
   };
 
   const hideConflict = () => {
-    conflict = false;
     banner.hidden = true;
     bannerDetail.textContent = "";
   };
 
   // ---------- 标签 ----------
 
-  const tagsDiffer = () => !sameTagSet(pendingTagIds, savedTagIds);
+  const tagsDiffer = () => sync.tagsDiffer();
 
   const renderTagChips = () => {
     if (!tagChipsEl) return;
+    const pendingTagIds = sync.pendingTagIds;
     tagChipsEl.textContent = "";
     if (pendingTagIds.length === 0) {
       const empty = document.createElement("span");
@@ -548,15 +491,9 @@ function start(root: HTMLElement) {
   const renderTagBanner = () => {
     if (!tagBanner || !tagBannerDetail) return;
     const tags = Array.from(tagNames, ([id, name]) => ({ id, name }));
-    const labels = sharedLabels(tags, savedTagIds, sharedTagIds);
+    const labels = sharedLabels(tags, sync.savedTagIds, sync.sharedTagIds);
     tagBannerDetail.textContent = labels.join("、");
     tagBanner.hidden = labels.length === 0;
-  };
-
-  const adoptTagState = (data: { tagIds?: unknown; sharedTagIds?: unknown }) => {
-    if (Array.isArray(data.tagIds)) savedTagIds = stringArray(data.tagIds);
-    if (Array.isArray(data.sharedTagIds)) sharedTagIds = stringArray(data.sharedTagIds);
-    renderTagBanner();
   };
 
   type TagItem = { id: string; name: string };
@@ -600,37 +537,9 @@ function start(root: HTMLElement) {
     }
   };
 
-  // 保存后或窗口重新聚焦时重读服务端的已保存关联/公开状态。这里从不改
-  // revision（否则会掩盖冲突），也不覆盖用户的正文草稿或待保存标签；
-  // 旧请求若在更新的本地状态或保存之后返回，直接丢弃。
-  const refreshFromServer = async (): Promise<void> => {
-    const seq = ++refreshSeq;
-    const version = tagVersion;
-    try {
-      const res = await fetch(`/api/notes/${encodeURIComponent(noteId)}`, {
-        credentials: "same-origin",
-      });
-      if (!res.ok) return;
-      const data = (await res.json().catch(() => null)) as
-        | { tagIds?: unknown; sharedTagIds?: unknown }
-        | null;
-      if (!data) return;
-      if (seq !== refreshSeq || version !== tagVersion || saving) return;
-      const nextSaved = Array.isArray(data.tagIds) ? stringArray(data.tagIds) : savedTagIds;
-      const nextShared = Array.isArray(data.sharedTagIds) ? stringArray(data.sharedTagIds) : sharedTagIds;
-      const noPending = sameTagSet(pendingTagIds, savedTagIds);
-      savedTagIds = nextSaved;
-      sharedTagIds = nextShared;
-      if (noPending) pendingTagIds = [...savedTagIds];
-      tagVersion += 1;
-      renderTagChips();
-      renderTagBanner();
-      if (dirty || tagsDiffer()) writeDraft();
-      else if (!conflict) clearDraft();
-    } catch {
-      // 后台刷新失败时保留当前显示，下一次聚焦或保存再试。
-    }
-  };
+  // 保存后或窗口重新聚焦时重读服务端的已保存关联/公开状态。这里的丢弃规则、
+  // 冲突检测和待保存标签保护由 editor-sync 统一维护。
+  const refreshFromServer = (): Promise<void> => sync.refreshFromServer();
 
   const loadTagSuggestions = async (value: string): Promise<void> => {
     const query = value.trim();
@@ -655,7 +564,7 @@ function start(root: HTMLElement) {
       for (const item of items) tagNames.set(item.id, item.name);
       const lower = query.toLowerCase();
       const exact = items.some((item) => item.name.trim().toLowerCase() === lower);
-      const available = items.filter((item) => !pendingTagIds.includes(item.id));
+      const available = items.filter((item) => !sync.pendingTagIds.includes(item.id));
       tagSuggestions.textContent = "";
       for (const item of available) {
         const li = document.createElement("li");
@@ -692,203 +601,6 @@ function start(root: HTMLElement) {
     }
   };
 
-  // 标签写请求只带 revision 和 tagIds，不带正文；遇到服务端 409 公开确认
-  // 时只使用服务端返回的 challenge（token、标签和链接类型），确认后原样
-  // 回传 header 重试，范围变了服务端会再次 409，再次询问。
-  const saveTags = async (): Promise<"ok" | "stop"> => {
-    let confirmation = "";
-    for (;;) {
-      const sentTagIds = [...pendingTagIds];
-      const res = await fetch(`/api/notes/${encodeURIComponent(noteId)}`, {
-        method: "PUT",
-        credentials: "same-origin",
-        headers: {
-          "Content-Type": "application/json",
-          "X-Requested-With": "fetch",
-          ...(confirmation === "" ? {} : { "X-Tag-Exposure-Confirmation": confirmation }),
-        },
-        body: JSON.stringify({ revision, tagIds: sentTagIds }),
-      });
-      if (res.status === 401) {
-        writeDraft();
-        location.href = "/login?next=" + encodeURIComponent(location.pathname + location.search);
-        return "stop";
-      }
-      if (res.status === 412) {
-        showConflict(await res.json().catch(() => null));
-        setState("error", "保存失败", "这一版在别处改过");
-        writeDraft();
-        return "stop";
-      }
-      if (res.status === 409) {
-        const challenge = parseExposureChallenge(await res.json().catch(() => null));
-        if (!challenge) {
-          setState("error", "保存失败", `服务返回 ${res.status}`);
-          writeDraft();
-          return "stop";
-        }
-        if (!(await confirmExposure(challenge.tags))) {
-          // 取消不是保存：待保存标签和草稿都留着，但不在自动保存正文时重试。
-          tagSaveDeferred = true;
-          if (tagEditorHint) tagEditorHint.textContent = "已取消公开确认，标签改动尚未保存；正文仍可单独保存。";
-          setState("dirty", "标签未保存", "已取消公开确认");
-          writeDraft();
-          return "stop";
-        }
-        confirmation = challenge.confirmation;
-        continue;
-      }
-      if (!res.ok) {
-        setState("error", "保存失败", `服务返回 ${res.status}`);
-        writeDraft();
-        return "stop";
-      }
-      const data = (await res.json().catch(() => null)) as
-        | { revision?: unknown; tagIds?: unknown; sharedTagIds?: unknown }
-        | null;
-      if (data && typeof data.revision === "number") {
-        revision = data.revision;
-        root.dataset.revision = String(revision);
-      }
-      if (data) adoptTagState(data);
-      // 请求在途时用户又改了标签：保留更新的 pendingTagIds，不用响应覆盖它。
-      if (sameTagSet(pendingTagIds, sentTagIds)) pendingTagIds = [...savedTagIds];
-      renderTagChips();
-      renderTagBanner();
-      if (!tagsDiffer() && tagEditorHint) tagEditorHint.textContent = DEFAULT_TAG_HINT;
-      return "ok";
-    }
-  };
-
-  const runSave = async (force: boolean, retryTags = false): Promise<void> => {
-    if (saving) {
-      queued = true;
-      queuedForce = queuedForce || force;
-      queuedRetryTags = queuedRetryTags || retryTags;
-      return;
-    }
-    if (saveTimer !== undefined) {
-      clearTimeout(saveTimer);
-      saveTimer = undefined;
-    }
-    if (retryTags) tagSaveDeferred = false;
-    const bodyDirty = dirty;
-    const tagDirty = tagsDiffer() && !tagSaveDeferred;
-    if (!bodyDirty && !tagDirty && !force) return;
-    if (conflict && !force) {
-      writeDraft();
-      return;
-    }
-
-    saving = true;
-    tagVersion += 1;
-    let didSave = false;
-    let stopped = false;
-
-    try {
-      if (bodyDirty || force) {
-        setState("saving", "保存中");
-        const body = view.state.doc.toString();
-        const title = titleInput.value;
-        const hadPendingTags = !sameTagSet(pendingTagIds, savedTagIds);
-        const url = `/api/notes/${encodeURIComponent(noteId)}${force ? "?force=1" : ""}`;
-        const res = await fetch(url, {
-          method: "PUT",
-          credentials: "same-origin",
-          headers: { "Content-Type": "application/json", "X-Requested-With": "fetch" },
-          // 正文保存（普通、强制、卸载）一律不带 tagIds。
-          body: JSON.stringify(force ? { title, body } : { revision, title, body }),
-        });
-
-        if (res.status === 401) {
-          writeDraft();
-          location.href = "/login?next=" + encodeURIComponent(location.pathname + location.search);
-          return;
-        }
-        if (res.status === 412) {
-          showConflict(await res.json().catch(() => null));
-          setState("error", "保存失败", "这一版在别处改过");
-          writeDraft();
-          stopped = true;
-          return;
-        }
-        if (!res.ok) {
-          setState("error", "保存失败", `服务返回 ${res.status}`);
-          writeDraft();
-          stopped = true;
-          return;
-        }
-
-        const data = (await res.json().catch(() => null)) as
-          | { revision?: unknown; tagIds?: unknown; sharedTagIds?: unknown }
-          | null;
-        if (data && typeof data.revision === "number") {
-          revision = data.revision;
-          root.dataset.revision = String(revision);
-        }
-        if (data) adoptTagState(data);
-        // 若没有待保存的标签改动，采用服务端返回的已保存关联；有改动时保留 pending。
-        if (!hadPendingTags) {
-          pendingTagIds = [...savedTagIds];
-          renderTagChips();
-        }
-        dirty = view.state.doc.toString() !== body || titleInput.value !== title;
-        hideConflict();
-        setBadge("queued");
-        pollRenderStatus();
-        void refreshPreview(true);
-        didSave = true;
-        tagVersion += 1;
-      }
-
-      // 正文写完之后再写标签（同一队列里串行），保证两边都用最新 revision。
-      if (!stopped && !conflict && !tagSaveDeferred && tagsDiffer()) {
-        setState("saving", "保存中");
-        const outcome = await saveTags();
-        if (outcome === "ok") {
-          didSave = true;
-          tagVersion += 1;
-        } else {
-          stopped = true;
-        }
-      }
-
-      if (!stopped && !conflict) {
-        if (!dirty && !tagsDiffer()) {
-          clearDraft();
-          setState("saved", `已保存 ${clock()}`);
-        } else {
-          writeDraft();
-          if (dirty) {
-            setState("dirty", "未保存");
-            scheduleSave();
-          } else if (tagsDiffer()) {
-            setState("dirty", "标签未保存", tagSaveDeferred ? "已取消公开确认" : "标签改动尚未保存");
-            if (!tagSaveDeferred) scheduleSave();
-          }
-        }
-      }
-    } catch {
-      setState("error", "保存失败", "连不上服务");
-      writeDraft();
-      stopped = true;
-    } finally {
-      saving = false;
-      if (didSave || conflict) {
-        void refreshFromServer();
-        if (didSave) void refreshCatalog();
-      }
-      if (queued) {
-        const nextForce = queuedForce;
-        const nextRetryTags = queuedRetryTags;
-        queued = false;
-        queuedForce = false;
-        queuedRetryTags = false;
-        void runSave(nextForce, nextRetryTags);
-      }
-    }
-  };
-
   const scheduleSave = () => {
     if (saveTimer !== undefined) clearTimeout(saveTimer);
     saveTimer = window.setTimeout(() => {
@@ -904,10 +616,10 @@ function start(root: HTMLElement) {
 
   const onEdit = () => {
     updateWordCount();
-    dirty = true;
-    if (conflict) {
+    sync.markBodyEdited();
+    if (sync.isConflict()) {
       setState("dirty", "未保存", "这一版在别处改过");
-      writeDraft();
+      sync.writeDraft();
       return;
     }
     setState("dirty", "未保存");
@@ -916,16 +628,14 @@ function start(root: HTMLElement) {
   };
 
   const onTagEdit = () => {
-    tagVersion += 1;
-    tagSaveDeferred = false;
     if (tagEditorHint) tagEditorHint.textContent = DEFAULT_TAG_HINT;
-    if (conflict) {
+    if (sync.isConflict()) {
       setState("dirty", "未保存", "这一版在别处改过");
-      writeDraft();
+      sync.writeDraft();
       return;
     }
     setState("dirty", "未保存", "标签未保存");
-    writeDraft();
+    sync.writeDraft();
     scheduleSave();
   };
 
@@ -933,11 +643,11 @@ function start(root: HTMLElement) {
     if (name !== "") tagNames.set(id, name);
     if (tagSearch) tagSearch.value = "";
     hideTagSuggestions();
-    if (pendingTagIds.includes(id)) {
+    if (sync.pendingTagIds.includes(id)) {
       if (tagEditorHint) tagEditorHint.textContent = "这个标签已经在笔记里了。";
       return;
     }
-    pendingTagIds = [...pendingTagIds, id];
+    sync.setPendingTagIds([...sync.pendingTagIds, id]);
     renderTagChips();
     onTagEdit();
   };
@@ -1000,7 +710,7 @@ function start(root: HTMLElement) {
       const exact = items.find((item) => item.name.trim().toLowerCase() === lower);
       for (const item of items) tagNames.set(item.id, item.name);
       if (exact) {
-        if (pendingTagIds.includes(exact.id)) {
+        if (sync.pendingTagIds.includes(exact.id)) {
           if (tagEditorHint) tagEditorHint.textContent = "这个标签已经在笔记里了。";
           if (tagSearch) tagSearch.value = "";
           hideTagSuggestions();
@@ -1115,6 +825,53 @@ function start(root: HTMLElement) {
     else void refreshPreview(true);
   });
 
+  // ---------- 保存队列 ----------
+
+  sync = createSaveController({
+    noteId,
+    revision: initialRevision,
+    savedTagIds: initialSavedTagIds,
+    sharedTagIds: initialSharedTagIds,
+    pendingTagIds: initialPendingTagIds,
+    bodyDirty: bodyDraftDiffers,
+    draftKey,
+    storage: localStorage,
+    fetch: (url, init) => fetch(url, init),
+    confirm: confirmExposure,
+    getTitle: () => titleInput.value,
+    getBody: () => view.state.doc.toString(),
+    now: () => Date.now(),
+    clock,
+    hintDefault: DEFAULT_TAG_HINT,
+    onRevision: (value) => {
+      root.dataset.revision = String(value);
+    },
+    onState: (state, text, title) => setState(state, text, title),
+    onConflict: (data) => showConflict(data),
+    onHideConflict: () => hideConflict(),
+    onTagsChanged: () => {
+      renderTagChips();
+      renderTagBanner();
+    },
+    onHint: (text) => {
+      if (tagEditorHint) tagEditorHint.textContent = text;
+    },
+    onSaved: () => {
+      setBadge("queued");
+      pollRenderStatus();
+      void refreshPreview(true);
+    },
+    onAfterSave: () => {
+      void refreshCatalog();
+    },
+    onNeedsSave: () => {
+      scheduleSave();
+    },
+    onLogin: () => {
+      location.href = "/login?next=" + encodeURIComponent(location.pathname + location.search);
+    },
+  });
+
   // ---------- 事件 ----------
 
   titleInput.addEventListener("input", () => {
@@ -1224,9 +981,9 @@ function start(root: HTMLElement) {
     const button = (event.target as HTMLElement | null)?.closest<HTMLElement>("[data-remove-tag]");
     if (!button) return;
     const id = button.dataset.removeTag ?? "";
-    if (id === "" || !pendingTagIds.includes(id)) return;
+    if (id === "" || !sync.pendingTagIds.includes(id)) return;
     // 单个 × 只解除这篇笔记与这个标签的关联，不删除标签，也不影响其他笔记。
-    pendingTagIds = pendingTagIds.filter((item) => item !== id);
+    sync.setPendingTagIds(sync.pendingTagIds.filter((item) => item !== id));
     renderTagChips();
     onTagEdit();
   });
@@ -1286,18 +1043,7 @@ function start(root: HTMLElement) {
 
   window.addEventListener("pagehide", () => {
     if (forkedAway) return;
-    if (!dirty && !tagsDiffer()) return;
-    writeDraft();
-    if (!dirty) return;
-    const body = view.state.doc.toString();
-    if (body.length > 48000) return;
-    void fetch(`/api/notes/${encodeURIComponent(noteId)}`, {
-      method: "PUT",
-      credentials: "same-origin",
-      keepalive: true,
-      headers: { "Content-Type": "application/json", "X-Requested-With": "fetch" },
-      body: JSON.stringify({ revision, title: titleInput.value, body }),
-    }).catch(() => undefined);
+    void sync.flushOnHide();
   });
 
   // ---------- 初始状态 ----------
@@ -1306,9 +1052,9 @@ function start(root: HTMLElement) {
   updateWordCount();
   renderTagChips();
   renderTagBanner();
-  if (dirty) {
+  if (sync.isBodyDirty()) {
     setState("dirty", "未保存");
-  } else if (tagsDiffer()) {
+  } else if (sync.tagsDiffer()) {
     setState("dirty", "标签未保存");
   } else {
     stateEl.dataset.state = "saved";
