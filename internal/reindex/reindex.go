@@ -10,6 +10,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
+	"sort"
 	"time"
 
 	"notebook/internal/mdtext"
@@ -134,6 +136,22 @@ func scanRoot(ctx context.Context, db *store.DB, st *Stats, root string, trash b
 		if err != nil {
 			return fmt.Errorf("reindex: read %s: %w", userDir, err)
 		}
+		// The file owns tag IDs, but only the durable catalog owns which IDs
+		// exist for this owner. Read it once per user and never write it: a
+		// tag deleted from the catalog stays deleted even if a note.md still
+		// mentions it. A nil database (dry-run only) has no catalog to consult,
+		// so no file tag can be indexed.
+		var validTagIDs map[string]struct{}
+		if db != nil {
+			tags, err := db.ListTags(ctx, userEntry.Name(), "")
+			if err != nil {
+				return fmt.Errorf("reindex: list tags for %s: %w", userEntry.Name(), err)
+			}
+			validTagIDs = make(map[string]struct{}, len(tags))
+			for _, tag := range tags {
+				validTagIDs[tag.ID] = struct{}{}
+			}
+		}
 		for _, noteEntry := range notes {
 			if !noteEntry.IsDir() {
 				continue
@@ -210,6 +228,7 @@ func scanRoot(ctx context.Context, db *store.DB, st *Stats, root string, trash b
 				DeletedAt:  truncateDeleted(doc.Front.DeletedAt),
 				SizeBytes:  int64(len(doc.Body)),
 				HasMermaid: mdtext.HasMermaid(doc.Body),
+				TagIDs:     effectiveTagIDs(doc.Front.TagIDs, validTagIDs),
 			}
 
 			old, ok := byID[id]
@@ -245,11 +264,37 @@ func truncateDeleted(t *time.Time) *time.Time {
 	return &v
 }
 
-// noteDiffers compares every derived column the file owns. Render columns are
-// absent on purpose: they are not derived from note.md.
+// effectiveTagIDs returns the sorted, unique tag IDs from the file that exist
+// in the owner's catalog. Dangling IDs, duplicate IDs and IDs from another
+// account are dropped; dropping them is what makes reindex idempotent when a
+// note.md still mentions a deleted tag.
+func effectiveTagIDs(fileIDs []string, valid map[string]struct{}) []string {
+	var out []string
+	seen := make(map[string]struct{}, len(fileIDs))
+	for _, id := range fileIDs {
+		if id == "" {
+			continue
+		}
+		if _, ok := valid[id]; !ok {
+			continue
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		out = append(out, id)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// noteDiffers compares every derived column the file owns, including the
+// effective tag links. Render columns are absent on purpose: they are not
+// derived from note.md.
 func noteDiffers(old, n store.Note) bool {
 	if old.UserID != n.UserID || old.Title != n.Title || old.Revision != n.Revision ||
-		old.BodyText != n.BodyText || old.SizeBytes != n.SizeBytes || old.HasMermaid != n.HasMermaid {
+		old.BodyText != n.BodyText || old.SizeBytes != n.SizeBytes || old.HasMermaid != n.HasMermaid ||
+		!slices.Equal(old.TagIDs, n.TagIDs) {
 		return true
 	}
 	if !old.CreatedAt.Equal(n.CreatedAt) || !old.UpdatedAt.Equal(n.UpdatedAt) {

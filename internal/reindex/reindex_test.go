@@ -6,6 +6,8 @@ import (
 	"database/sql"
 	"os"
 	"path/filepath"
+	"slices"
+	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -403,4 +405,230 @@ func runWorkerUntil(t *testing.T, w *render.Worker, db *store.DB, id string, rev
 		time.Sleep(5 * time.Millisecond)
 	}
 	t.Fatalf("worker never reached ready at revision %d", rev)
+}
+
+func writeTaggedNote(t *testing.T, dataDir, userID, id string, rev int, tagIDs []string, body string) string {
+	t.Helper()
+	dir, err := note.NoteDir(dataDir, userID, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "note.md")
+	now := fixedTime()
+	doc := note.Doc{Front: note.Front{
+		ID: id, Title: "标题", Owner: userID,
+		CreatedAt: now, UpdatedAt: now.Add(time.Duration(rev) * time.Minute),
+		Revision: rev, TagIDs: tagIDs,
+	}, Body: body}
+	if _, err := note.WriteAtomic(path, doc); err != nil {
+		t.Fatalf("write note: %v", err)
+	}
+	return path
+}
+
+func sameTagSet(got, want []string) bool {
+	a := append([]string(nil), got...)
+	b := append([]string(nil), want...)
+	sort.Strings(a)
+	sort.Strings(b)
+	return slices.Equal(a, b)
+}
+
+func TestReindexTags(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	db := openDB(t, dir)
+	for _, u := range []store.User{
+		{ID: "u-alice", Username: "alice", Hash: "hash", Role: store.RoleUser},
+		{ID: "u-bob", Username: "bob", Hash: "hash", Role: store.RoleUser},
+	} {
+		if err := db.CreateUser(ctx, u); err != nil {
+			t.Fatalf("CreateUser %s: %v", u.ID, err)
+		}
+	}
+	aliceWork, err := db.CreateTag(ctx, "u-alice", "Work")
+	if err != nil {
+		t.Fatal(err)
+	}
+	aliceHome, err := db.CreateTag(ctx, "u-alice", "Home")
+	if err != nil {
+		t.Fatal(err)
+	}
+	aliceUnused, err := db.CreateTag(ctx, "u-alice", "Unused")
+	if err != nil {
+		t.Fatal(err)
+	}
+	bobWork, err := db.CreateTag(ctx, "u-bob", "Work")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	n1 := note.NewID()
+	n2 := note.NewID()
+	n3 := note.NewID()
+	b1 := note.NewID()
+	// n1 has a dangling ID and bob's tag ID: both must be ignored, while the
+	// owner's tag is indexed. b1 carries alice's tag ID, which bob cannot index.
+	writeTaggedNote(t, dir, "u-alice", n1, 1, []string{aliceWork.ID, "01JUNK", bobWork.ID}, "alpha body")
+	writeTaggedNote(t, dir, "u-alice", n2, 1, []string{aliceHome.ID}, "beta body")
+	writeTaggedNote(t, dir, "u-bob", b1, 1, []string{bobWork.ID, aliceWork.ID}, "bob body")
+
+	st, err := reindex.Run(ctx, dir, db)
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if st.Scanned != 3 || st.Inserted != 3 || st.Updated != 0 || st.Deleted != 0 {
+		t.Fatalf("first stats = %+v", st)
+	}
+
+	rowsByID := func() map[string]store.IndexRow {
+		t.Helper()
+		rows, err := db.AllNotes(ctx)
+		if err != nil {
+			t.Fatalf("AllNotes: %v", err)
+		}
+		out := make(map[string]store.IndexRow, len(rows))
+		for _, r := range rows {
+			out[r.ID] = r
+		}
+		return out
+	}
+	rows := rowsByID()
+	if len(rows) != 3 {
+		t.Fatalf("rows = %d, want 3", len(rows))
+	}
+	if !sameTagSet(rows[n1].TagIDs, []string{aliceWork.ID}) {
+		t.Fatalf("n1 TagIDs = %v, want only aliceWork", rows[n1].TagIDs)
+	}
+	if !sameTagSet(rows[n2].TagIDs, []string{aliceHome.ID}) {
+		t.Fatalf("n2 TagIDs = %v, want aliceHome", rows[n2].TagIDs)
+	}
+	if !sameTagSet(rows[b1].TagIDs, []string{bobWork.ID}) {
+		t.Fatalf("b1 TagIDs = %v, want only bobWork (alice's tag must not index)", rows[b1].TagIDs)
+	}
+
+	// Reindex never touches the durable tag catalog: unused tags stay, names
+	// stay, and IDs stay.
+	aliceTags, err := db.ListTags(ctx, "u-alice", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(aliceTags) != 3 {
+		t.Fatalf("alice catalog = %+v, want 3 tags", aliceTags)
+	}
+	if got, err := db.GetTag(ctx, "u-alice", aliceUnused.ID); err != nil || got.Name != "Unused" {
+		t.Fatalf("unused tag after reindex = %+v, %v", got, err)
+	}
+	bobTags, err := db.ListTags(ctx, "u-bob", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(bobTags) != 1 || bobTags[0].ID != bobWork.ID {
+		t.Fatalf("bob catalog = %+v", bobTags)
+	}
+
+	// A second pass sees the same effective links despite the junk IDs in the
+	// file, so it is idempotent.
+	st, err = reindex.Run(ctx, dir, db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Scanned != 3 || st.Inserted != 0 || st.Updated != 0 || st.Deleted != 0 {
+		t.Fatalf("second stats = %+v", st)
+	}
+
+	// Same revision, wrong derived relation: reindex repairs it.
+	if _, err := db.Exec(ctx, "DELETE FROM note_tags WHERE note_id = ?", n1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(ctx, "INSERT INTO note_tags (user_id, note_id, tag_id) VALUES (?, ?, ?)",
+		"u-alice", n1, aliceHome.ID); err != nil {
+		t.Fatal(err)
+	}
+	st, err = reindex.Run(ctx, dir, db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Updated != 1 {
+		t.Fatalf("wrong relation stats = %+v, want Updated 1", st)
+	}
+	if got := rowsByID()[n1].TagIDs; !sameTagSet(got, []string{aliceWork.ID}) {
+		t.Fatalf("n1 TagIDs after repairing wrong relation = %v", got)
+	}
+
+	// Same revision, relation missing entirely: still reported and repaired.
+	if _, err := db.Exec(ctx, "DELETE FROM note_tags WHERE note_id = ?", n1); err != nil {
+		t.Fatal(err)
+	}
+	st, err = reindex.Run(ctx, dir, db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Updated != 1 {
+		t.Fatalf("missing relation stats = %+v, want Updated 1", st)
+	}
+	if got := rowsByID()[n1].TagIDs; !sameTagSet(got, []string{aliceWork.ID}) {
+		t.Fatalf("n1 TagIDs after repairing missing relation = %v", got)
+	}
+
+	// A tag-only edit at the same revision: n1 now points at aliceHome, and a
+	// new note n3 points at aliceWork. Dry-run reports both but writes nothing.
+	writeTaggedNote(t, dir, "u-alice", n1, 1, []string{aliceHome.ID}, "alpha body")
+	writeTaggedNote(t, dir, "u-alice", n3, 1, []string{aliceWork.ID}, "gamma body")
+	st, err = reindex.RunWithOptions(ctx, dir, db, reindex.Options{DryRun: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Scanned != 4 || st.Updated != 1 || st.Inserted != 1 {
+		t.Fatalf("dry-run stats = %+v, want Updated 1 Inserted 1", st)
+	}
+	rows = rowsByID()
+	if !sameTagSet(rows[n1].TagIDs, []string{aliceWork.ID}) {
+		t.Fatalf("dry run changed n1 TagIDs = %v", rows[n1].TagIDs)
+	}
+	if _, ok := rows[n3]; ok {
+		t.Fatal("dry run inserted n3")
+	}
+	if got, err := db.GetTag(ctx, "u-alice", aliceUnused.ID); err != nil || got.Name != "Unused" {
+		t.Fatalf("dry run changed catalog: %+v, %v", got, err)
+	}
+
+	// Real run applies the tag-only update and the insert, still preserving
+	// the catalog.
+	st, err = reindex.Run(ctx, dir, db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Scanned != 4 || st.Updated != 1 || st.Inserted != 1 || st.Deleted != 0 {
+		t.Fatalf("real run stats = %+v, want Updated 1 Inserted 1", st)
+	}
+	rows = rowsByID()
+	if !sameTagSet(rows[n1].TagIDs, []string{aliceHome.ID}) {
+		t.Fatalf("n1 TagIDs after tag-only edit = %v, want aliceHome", rows[n1].TagIDs)
+	}
+	if !sameTagSet(rows[n3].TagIDs, []string{aliceWork.ID}) {
+		t.Fatalf("n3 TagIDs = %v, want aliceWork", rows[n3].TagIDs)
+	}
+	aliceTags, err = db.ListTags(ctx, "u-alice", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(aliceTags) != 3 {
+		t.Fatalf("alice catalog after real run = %+v, want 3 tags", aliceTags)
+	}
+	for _, want := range []store.Tag{aliceWork, aliceHome, aliceUnused} {
+		got, err := db.GetTag(ctx, "u-alice", want.ID)
+		if err != nil || got.Name != want.Name {
+			t.Fatalf("catalog tag %s after reindex = %+v, %v", want.ID, got, err)
+		}
+	}
+
+	// The third pass is idempotent again.
+	st, err = reindex.Run(ctx, dir, db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Scanned != 4 || st.Inserted != 0 || st.Updated != 0 || st.Deleted != 0 {
+		t.Fatalf("post-edit idempotent stats = %+v", st)
+	}
 }

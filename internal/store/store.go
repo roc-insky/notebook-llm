@@ -31,7 +31,7 @@ var (
 
 // schemaVersion is the PRAGMA user_version this binary expects. Bump it and
 // append a migration step when the schema changes.
-const schemaVersion = 3
+const schemaVersion = 4
 
 // timeLayout is the on-disk timestamp format: RFC3339 in UTC, second
 // precision. Fixed-width text timestamps sort lexicographically exactly like
@@ -132,6 +132,28 @@ var migrations = [][]string{
 		)`,
 		`CREATE INDEX IF NOT EXISTS idx_share_links_note ON share_links(user_id, note_id)`,
 		`CREATE INDEX IF NOT EXISTS idx_share_links_expires ON share_links(expires_at)`,
+	},
+	// v4 — per-account tag catalog and the derived note-tag index. tags is
+	// durable account data; note_tags is rebuilt from note.md like notes. The
+	// composite foreign key keeps a relation's owner in step with its tag and
+	// cascades when either the tag or the indexed note disappears.
+	{
+		`CREATE TABLE IF NOT EXISTS tags (
+			id       TEXT PRIMARY KEY,
+			user_id  TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+			name     TEXT NOT NULL,
+			name_key TEXT NOT NULL,
+			UNIQUE (user_id, name_key),
+			UNIQUE (id, user_id)
+		)`,
+		`CREATE TABLE IF NOT EXISTS note_tags (
+			user_id TEXT NOT NULL,
+			note_id TEXT NOT NULL REFERENCES notes(id) ON DELETE CASCADE,
+			tag_id  TEXT NOT NULL,
+			PRIMARY KEY (user_id, tag_id, note_id),
+			FOREIGN KEY (tag_id, user_id) REFERENCES tags(id, user_id) ON DELETE CASCADE
+		)`,
+		`CREATE INDEX IF NOT EXISTS idx_note_tags_note ON note_tags(note_id)`,
 	},
 }
 

@@ -28,6 +28,9 @@ type Note struct {
 	DeletedAt  *time.Time
 	SizeBytes  int64
 	HasMermaid bool
+	// TagIDs are the derived note-tag relations, sorted by tag ID. They are
+	// read from note_tags and written by UpsertNote/UpsertNoteFromFile.
+	TagIDs []string
 }
 
 // noteColumns lists every column NoteByID scans, in scan order.
@@ -57,7 +60,13 @@ func (db *DB) UpsertNote(ctx context.Context, n Note) error {
 		return fmt.Errorf("store: upsert note %q: revision %d must be at least 1", n.ID, n.Revision)
 	}
 
-	res, err := db.Exec(ctx,
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("store: upsert note %q: %w", n.ID, err)
+	}
+	defer tx.Rollback()
+
+	res, err := tx.ExecContext(ctx,
 		"INSERT INTO notes (id, user_id, title, created_at, updated_at, revision, body_text, deleted_at, size_bytes, has_mermaid) "+
 			"VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "+
 			"ON CONFLICT(id) DO UPDATE SET "+
@@ -92,6 +101,15 @@ func (db *DB) UpsertNote(ctx context.Context, n Note) error {
 	if affected == 0 {
 		return fmt.Errorf("%w: note %q revision %d", ErrStaleIndex, n.ID, n.Revision)
 	}
+	// The note row and its derived tag relations are one transaction: a stale
+	// upsert must not clear relations, and a failed relation write must not
+	// leave a half-saved note.
+	if err := replaceNoteTags(ctx, tx, n.ID, n.UserID, n.TagIDs); err != nil {
+		return fmt.Errorf("store: upsert note %q tags: %w", n.ID, err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("store: upsert note %q: %w", n.ID, err)
+	}
 	return nil
 }
 
@@ -108,6 +126,11 @@ func (db *DB) NoteByID(ctx context.Context, id string) (Note, error) {
 	if err != nil {
 		return Note{}, fmt.Errorf("store: note %q: %w", id, err)
 	}
+	byNote, err := loadNoteTagIDs(ctx, db, []string{n.ID})
+	if err != nil {
+		return Note{}, fmt.Errorf("store: note %q tags: %w", id, err)
+	}
+	n.TagIDs = byNote[n.ID]
 	return n, nil
 }
 
@@ -177,6 +200,14 @@ func (db *DB) ListNotesPage(ctx context.Context, userID, q string, limit, offset
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("store: list notes for %q: %w", userID, err)
 	}
+	// Close before the second query: the pool has one connection, so reading
+	// tags while these rows are still open would block forever.
+	if err := rows.Close(); err != nil {
+		return nil, fmt.Errorf("store: list notes for %q: %w", userID, err)
+	}
+	if err := populateNoteTags(ctx, db, notes); err != nil {
+		return nil, fmt.Errorf("store: list notes for %q tags: %w", userID, err)
+	}
 	return notes, nil
 }
 
@@ -210,6 +241,12 @@ func (db *DB) ListDeletedNotes(ctx context.Context, userID string) ([]Note, erro
 	}
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("store: list deleted notes for %q: %w", userID, err)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, fmt.Errorf("store: list deleted notes for %q: %w", userID, err)
+	}
+	if err := populateNoteTags(ctx, db, notes); err != nil {
+		return nil, fmt.Errorf("store: list deleted notes for %q tags: %w", userID, err)
 	}
 	return notes, nil
 }

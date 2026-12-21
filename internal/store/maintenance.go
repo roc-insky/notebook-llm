@@ -57,7 +57,31 @@ func (db *DB) AllNotes(ctx context.Context) ([]IndexRow, error) {
 		}
 		out = append(out, r)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	// Close before the second query: the pool has one connection.
+	if err := rows.Close(); err != nil {
+		return nil, fmt.Errorf("list notes: %w", err)
+	}
+	if len(out) > 0 {
+		ids := make([]string, len(out))
+		pos := make(map[string]int, len(out))
+		for i := range out {
+			ids[i] = out[i].ID
+			pos[out[i].ID] = i
+		}
+		byNote, err := loadNoteTagIDs(ctx, db, ids)
+		if err != nil {
+			return nil, err
+		}
+		for id, tags := range byNote {
+			if i, ok := pos[id]; ok {
+				out[i].TagIDs = tags
+			}
+		}
+	}
+	return out, nil
 }
 
 // UpsertNoteFromFile writes a row rebuilt from note.md. Unlike UpsertNote it
@@ -71,7 +95,13 @@ func (db *DB) UpsertNoteFromFile(ctx context.Context, n Note) error {
 	if n.Revision < 1 {
 		return errors.New("store: note revision must be positive")
 	}
-	_, err := db.ExecContext(ctx, `
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("upsert note %s from file: %w", n.ID, err)
+	}
+	defer tx.Rollback()
+
+	_, err = tx.ExecContext(ctx, `
 		INSERT INTO notes (id, user_id, title, created_at, updated_at, revision,
 		                   body_text, deleted_at, size_bytes, has_mermaid)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -107,6 +137,12 @@ func (db *DB) UpsertNoteFromFile(ctx context.Context, n Note) error {
 	if err != nil {
 		return fmt.Errorf("upsert note %s from file: %w", n.ID, err)
 	}
+	if err := replaceNoteTags(ctx, tx, n.ID, n.UserID, n.TagIDs); err != nil {
+		return fmt.Errorf("upsert note %s from file tags: %w", n.ID, err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("upsert note %s from file: %w", n.ID, err)
+	}
 	return nil
 }
 
@@ -120,13 +156,27 @@ func boolInt(v bool) int {
 // DeleteNoteRow removes one derived row. Reindex calls it once the directory is
 // gone; missing rows are not an error so a retried pass stays idempotent.
 func (db *DB) DeleteNoteRow(ctx context.Context, id string) (bool, error) {
-	res, err := db.ExecContext(ctx, `DELETE FROM notes WHERE id = ?`, id)
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, fmt.Errorf("delete note row %s: %w", id, err)
+	}
+	defer tx.Rollback()
+
+	res, err := tx.ExecContext(ctx, `DELETE FROM notes WHERE id = ?`, id)
 	if err != nil {
 		return false, fmt.Errorf("delete note row %s: %w", id, err)
 	}
 	n, err := res.RowsAffected()
 	if err != nil {
 		return false, err
+	}
+	// The foreign key cascades when notes is deleted; delete explicitly too so
+	// the derived relations are cleared regardless of the pragma state.
+	if _, err := tx.ExecContext(ctx, `DELETE FROM note_tags WHERE note_id = ?`, id); err != nil {
+		return false, fmt.Errorf("delete note row %s relations: %w", id, err)
+	}
+	if err := tx.Commit(); err != nil {
+		return false, fmt.Errorf("delete note row %s: %w", id, err)
 	}
 	return n > 0, nil
 }
@@ -140,13 +190,29 @@ func (db *DB) DeleteNoteRow(ctx context.Context, id string) (bool, error) {
 // The boolean reports whether the row was removed; false means the CAS lost,
 // which callers treat as "skip, someone else owns this note now".
 func (db *DB) DeleteNoteRowIfDeleted(ctx context.Context, id string, deletedAt time.Time) (bool, error) {
-	res, err := db.ExecContext(ctx, `DELETE FROM notes WHERE id = ? AND deleted_at = ?`, id, formatTime(deletedAt))
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, fmt.Errorf("delete note row %s: %w", id, err)
+	}
+	defer tx.Rollback()
+
+	res, err := tx.ExecContext(ctx, `DELETE FROM notes WHERE id = ? AND deleted_at = ?`, id, formatTime(deletedAt))
 	if err != nil {
 		return false, fmt.Errorf("delete note row %s: %w", id, err)
 	}
 	n, err := res.RowsAffected()
 	if err != nil {
 		return false, err
+	}
+	// Only clear relations when the CAS actually removed the row. A restored
+	// note must keep its tags.
+	if n > 0 {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM note_tags WHERE note_id = ?`, id); err != nil {
+			return false, fmt.Errorf("delete note row %s relations: %w", id, err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return false, fmt.Errorf("delete note row %s: %w", id, err)
 	}
 	return n > 0, nil
 }
