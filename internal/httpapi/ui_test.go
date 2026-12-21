@@ -450,11 +450,12 @@ func TestTagsPages(t *testing.T) {
 		t.Fatalf("tag first note: status = %d, body %q", rec.Code, rec.Body.String())
 	}
 
-	// The list page shows clickable tags and escapes the hostile name. The
-	// first (oldest) note is on page two of the unfiltered list.
-	rec = serveAs(e, u, http.MethodGet, "/?page=2")
+	// The list page shows clickable tags and escapes the hostile name.
+	// Filter to the note under test: its tag update can move it to page one
+	// when fixture creation and update span different timestamp seconds.
+	rec = serveAs(e, u, http.MethodGet, "/?tag="+hostile)
 	if rec.Code != http.StatusOK {
-		t.Fatalf("GET /?page=2: status = %d", rec.Code)
+		t.Fatalf("GET list filtered by hostile tag: status = %d", rec.Code)
 	}
 	listBody = rec.Body.String()
 	if !strings.Contains(listBody, `class="tag-link" href="/?tag=`+work+`"`) {
