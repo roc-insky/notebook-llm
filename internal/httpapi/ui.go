@@ -96,6 +96,13 @@ var pages = sync.OnceValues(func() (map[string]*template.Template, error) {
 		return nil, fmt.Errorf("parse preview-frame: %w", err)
 	}
 	out["preview-frame"] = frame
+	// The tag collection is also a document of its own: it is served through
+	// a capability URL, has no app shell, and must not load app assets.
+	collection, err := template.New("tag-collection").Funcs(pageFuncs).ParseFS(web.FS, "templates/tag-collection.html")
+	if err != nil {
+		return nil, fmt.Errorf("parse tag-collection: %w", err)
+	}
+	out["tag-collection"] = collection
 	return out, nil
 })
 
@@ -161,6 +168,32 @@ func writePage(w http.ResponseWriter, status int, name, csp string, data any) {
 	// same-origin still keeps the path out of cross-site requests.
 	w.Header().Set("Referrer-Policy", "same-origin")
 	w.Header().Set("Content-Security-Policy", csp)
+	w.WriteHeader(status)
+	_, _ = buf.WriteTo(w)
+}
+
+// writeTagCollectionPage renders the standalone tag collection page. It is a
+// capability document, so it uses no-referrer and never caches.
+func writeTagCollectionPage(w http.ResponseWriter, status int, data any) {
+	all, err := pages()
+	if err != nil {
+		log.Printf("httpapi: load page templates: %v", err)
+		http.Error(w, "页面模板加载失败", http.StatusInternalServerError)
+		return
+	}
+	t, ok := all["tag-collection"]
+	if !ok {
+		log.Printf("httpapi: unknown page template %q", "tag-collection")
+		http.Error(w, "页面模板加载失败", http.StatusInternalServerError)
+		return
+	}
+	var buf bytes.Buffer
+	if err := t.ExecuteTemplate(&buf, "tag-collection.html", data); err != nil {
+		log.Printf("httpapi: render page tag-collection: %v", err)
+		http.Error(w, "页面渲染失败", http.StatusInternalServerError)
+		return
+	}
+	setTagCollectionPageHeaders(w.Header())
 	w.WriteHeader(status)
 	_, _ = buf.WriteTo(w)
 }

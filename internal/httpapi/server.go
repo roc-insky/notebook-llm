@@ -132,6 +132,16 @@ func New(cfg config.Config, deps Deps) *Server {
 	mux.Handle("/s/{token}", http.HandlerFunc(s.handleShareRedirect))
 	mux.Handle("/s/{token}/", http.HandlerFunc(s.handleSharePage))
 	mux.Handle("/s/{token}/assets/{name...}", http.HandlerFunc(s.handleShareAsset))
+	// Tag collection links are capability URLs too. The exact subpaths cover
+	// this namespace; the fallback keeps unknown collection paths out of the
+	// login redirect that owns the generic "/" handler.
+	mux.HandleFunc("/collections", s.handleTagCollectionNotFound)
+	mux.HandleFunc("/collections/", s.handleTagCollectionNotFound)
+	mux.HandleFunc("/collections/{token}", s.handleTagCollectionRedirect)
+	mux.HandleFunc("/collections/{token}/{$}", s.handleTagCollectionPage)
+	mux.HandleFunc("/collections/{token}/notes/{id}", s.handleTagCollectionNoteRedirect)
+	mux.HandleFunc("/collections/{token}/notes/{id}/{$}", s.handleTagCollectionNotePage)
+	mux.HandleFunc("/collections/{token}/notes/{id}/assets/{name...}", s.handleTagCollectionAsset)
 	// HTML surface. The list page owns "/"; everything unmatched renders the
 	// same not-found page instead of leaking the mux's plain-text 404.
 	mux.HandleFunc("GET /login", s.handleLoginPage)
@@ -153,8 +163,10 @@ func New(cfg config.Config, deps Deps) *Server {
 	mux.HandleFunc("/", s.handlePageNotFound)
 
 	// Order matters: the origin check runs first so a cross-site write is
-	// rejected before the session lookup touches the database.
-	s.handler = s.withOriginCheck(s.withSession(mux))
+	// rejected before the session lookup touches the database. The collection
+	// security wrapper is outermost so it also covers the mux's implicit
+	// clean-path redirects and every early error/redirect in that namespace.
+	s.handler = s.withCollectionSecurity(s.withOriginCheck(s.withSession(mux)))
 	return s
 }
 

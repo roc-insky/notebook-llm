@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<meta name="color-scheme" content="light dark">
+<title>{{.TagName}}</title>
+<style>
+:root { color-scheme: light dark; }
+body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; line-height: 1.6; }
+main { max-width: 42rem; margin: 0 auto; padding: 2rem 1.25rem; }
+h1 { font-size: 1.5rem; margin: 0 0 1.5rem; }
+ul.notes { list-style: none; margin: 0; padding: 0; }
+ul.notes li { padding: 0.55rem 0; border-bottom: 1px solid rgba(128, 128, 128, 0.25); }
+a { color: inherit; text-decoration-thickness: 1px; text-underline-offset: 0.15em; }
+nav { margin-top: 1.5rem; }
+</style>
+</head>
+<body>
+<main>
+<h1>{{.TagName}}</h1>
+{{if .Notes}}
+<ul class="notes">
+{{- range .Notes}}
+<li><a href="notes/{{.ID}}/">{{.Title}}</a></li>
+{{- end}}
+</ul>
+{{else}}
+<p>暂无笔记</p>
+{{end}}
+{{if .NextURL}}
+<nav aria-label="分页"><a href="{{.NextURL}}" rel="next">下一页</a></nav>
+{{end}}
+</main>
+</body>
+</html>
