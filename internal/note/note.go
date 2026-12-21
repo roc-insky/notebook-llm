@@ -84,7 +84,7 @@ func (ids *tagIDList) UnmarshalYAML(node *yaml.Node) error {
 	case yaml.SequenceNode:
 		out := make(tagIDList, 0, len(node.Content))
 		for _, item := range node.Content {
-			if item.Kind != yaml.ScalarNode || item.Tag == "!!null" {
+			if item.Kind != yaml.ScalarNode || item.Tag != "!!str" {
 				return fmt.Errorf("%w: tagIds entries must be strings", ErrInvalidFrontMatter)
 			}
 			out = append(out, item.Value)

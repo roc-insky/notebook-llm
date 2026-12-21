@@ -41,6 +41,10 @@ type Server struct {
 	// place. Entries are never evicted: deleting a lock that another goroutine
 	// is about to wait on would reintroduce the race it prevents.
 	noteLocks sync.Map // map[string]*sync.Mutex
+
+	// tagLocks serializes tag deletes against explicit note tag writes for one
+	// account. Note handlers take this lock before noteLocks.
+	tagLocks sync.Map // map[string]*sync.Mutex
 }
 
 // lockNote takes the per-note write lock and returns its release function.
@@ -95,6 +99,8 @@ func New(cfg config.Config, deps Deps) *Server {
 	mux.Handle("/api/audit", auth.RequireAdmin(http.HandlerFunc(s.handleAudit)))
 	mux.Handle("/api/trash", auth.RequireUser(http.HandlerFunc(s.handleTrash)))
 	mux.Handle("/api/notes", auth.RequireUser(http.HandlerFunc(s.handleNotes)))
+	mux.Handle("/api/tags", auth.RequireUser(http.HandlerFunc(s.handleTags)))
+	mux.Handle("/api/tags/{tagID}", auth.RequireUser(http.HandlerFunc(s.handleTag)))
 	mux.Handle("/api/notes/{id}", auth.RequireUser(http.HandlerFunc(s.handleNote)))
 	mux.Handle("/api/notes/{id}/assets", auth.RequireUser(http.HandlerFunc(s.handleNoteAssets)))
 	mux.Handle("/api/notes/{id}/fork", auth.RequireUser(http.HandlerFunc(s.handleFork)))

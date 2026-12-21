@@ -64,6 +64,7 @@ type notePayload struct {
 	DeletedAt  *time.Time `json:"deletedAt"`
 	SizeBytes  int64      `json:"sizeBytes"`
 	HasMermaid bool       `json:"hasMermaid"`
+	TagIDs     []string   `json:"tagIds"`
 }
 
 // noteListItem is one row of GET /api/notes. It omits the body on purpose: a
@@ -75,6 +76,7 @@ type noteListItem struct {
 	Revision   int       `json:"revision"`
 	SizeBytes  int64     `json:"sizeBytes"`
 	HasMermaid bool      `json:"hasMermaid"`
+	TagIDs     []string  `json:"tagIds"`
 }
 
 type noteListResponse struct {
@@ -84,16 +86,18 @@ type noteListResponse struct {
 // createNoteRequest uses pointers so an omitted title is distinguishable from
 // an explicitly empty one: omitted means "give me the default", empty is a 400.
 type createNoteRequest struct {
-	Title *string `json:"title"`
-	Body  *string `json:"body"`
+	Title  *string     `json:"title"`
+	Body   *string     `json:"body"`
+	TagIDs tagIDsField `json:"tagIds"`
 }
 
 // updateNoteRequest mirrors createNoteRequest and adds the revision the client
 // believes it is editing.
 type updateNoteRequest struct {
-	Revision *int    `json:"revision"`
-	Title    *string `json:"title"`
-	Body     *string `json:"body"`
+	Revision *int        `json:"revision"`
+	Title    *string     `json:"title"`
+	Body     *string     `json:"body"`
+	TagIDs   tagIDsField `json:"tagIds"`
 }
 
 // handleNotes serves /api/notes.
@@ -151,6 +155,18 @@ func (s *Server) createNote(w http.ResponseWriter, r *http.Request, u auth.User)
 		return
 	}
 
+	var tagIDs []string
+	if req.TagIDs.set {
+		unlockTags := s.lockTagWrites(u.ID)
+		defer unlockTags()
+		var err error
+		tagIDs, err = s.validateTagIDs(r.Context(), u.ID, req.TagIDs.ids)
+		if err != nil {
+			writeTagIDsError(w, err)
+			return
+		}
+	}
+
 	now := time.Now().UTC()
 	id := note.NewID()
 	path, ok := s.notePath(w, u.ID, id)
@@ -165,6 +181,7 @@ func (s *Server) createNote(w http.ResponseWriter, r *http.Request, u auth.User)
 			CreatedAt: now,
 			UpdatedAt: now,
 			Revision:  1,
+			TagIDs:    tagIDs,
 		},
 		Body: body,
 	}
@@ -176,7 +193,7 @@ func (s *Server) createNote(w http.ResponseWriter, r *http.Request, u auth.User)
 		return
 	}
 	s.indexNote(r.Context(), written)
-	writeNoteJSON(w, http.StatusCreated, newNotePayload(written))
+	s.writeNoteResponse(w, r, http.StatusCreated, written)
 }
 
 func (s *Server) listNotes(w http.ResponseWriter, r *http.Request, u auth.User) {
@@ -185,8 +202,21 @@ func (s *Server) listNotes(w http.ResponseWriter, r *http.Request, u auth.User) 
 		return
 	}
 	query := r.URL.Query().Get("q")
+	tagID := r.URL.Query().Get("tag")
 
-	rows, err := s.db.ListNotes(r.Context(), u.ID, query, limit)
+	var (
+		rows []store.Note
+		err  error
+	)
+	if tagID != "" {
+		rows, err = s.db.ListTaggedNotesPage(r.Context(), u.ID, query, tagID, limit, 0)
+		if errors.Is(err, store.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "not_found", "tag not found")
+			return
+		}
+	} else {
+		rows, err = s.db.ListNotes(r.Context(), u.ID, query, limit)
+	}
 	if err != nil {
 		slog.Error("list notes", "user", u.ID, "error", err)
 		writeError(w, http.StatusInternalServerError, "internal_error", "internal error")
@@ -194,6 +224,10 @@ func (s *Server) listNotes(w http.ResponseWriter, r *http.Request, u auth.User) 
 	}
 	items := make([]noteListItem, 0, len(rows))
 	for _, n := range rows {
+		tagIDs := n.TagIDs
+		if tagIDs == nil {
+			tagIDs = []string{}
+		}
 		items = append(items, noteListItem{
 			ID:         n.ID,
 			Title:      n.Title,
@@ -201,6 +235,7 @@ func (s *Server) listNotes(w http.ResponseWriter, r *http.Request, u auth.User) 
 			Revision:   n.Revision,
 			SizeBytes:  n.SizeBytes,
 			HasMermaid: n.HasMermaid,
+			TagIDs:     tagIDs,
 		})
 	}
 	writeNoteJSON(w, http.StatusOK, noteListResponse{Items: items})
@@ -217,7 +252,7 @@ func (s *Server) getNote(w http.ResponseWriter, r *http.Request, u auth.User) {
 		writeError(w, http.StatusNotFound, "not_found", "note not found")
 		return
 	}
-	writeNoteJSON(w, http.StatusOK, newNotePayload(doc))
+	s.writeNoteResponse(w, r, http.StatusOK, doc)
 }
 
 func (s *Server) updateNote(w http.ResponseWriter, r *http.Request, u auth.User) {
@@ -226,6 +261,10 @@ func (s *Server) updateNote(w http.ResponseWriter, r *http.Request, u auth.User)
 	var req updateNoteRequest
 	if !decodeNoteRequest(w, r, &req) {
 		return
+	}
+	if req.TagIDs.set {
+		unlockTags := s.lockTagWrites(u.ID)
+		defer unlockTags()
 	}
 	unlock, ok := s.lockNoteRequest(w, r)
 	if !ok {
@@ -268,6 +307,22 @@ func (s *Server) updateNote(w http.ResponseWriter, r *http.Request, u auth.User)
 		return
 	}
 
+	nextTagIDs := doc.Front.TagIDs
+	if req.TagIDs.set {
+		nextTagIDs, err = s.validateTagIDs(r.Context(), u.ID, req.TagIDs.ids)
+		if err != nil {
+			writeTagIDsError(w, err)
+			return
+		}
+	} else {
+		nextTagIDs, err = s.liveTagIDs(r.Context(), u.ID, doc.Front.TagIDs)
+		if err != nil {
+			slog.Error("resolve existing note tags", "note", doc.Front.ID, "error", err)
+			writeError(w, http.StatusInternalServerError, "internal_error", "internal error")
+			return
+		}
+	}
+
 	now := time.Now().UTC()
 	if stale {
 		// A forced overwrite replaces a revision the client does not hold.
@@ -284,6 +339,7 @@ func (s *Server) updateNote(w http.ResponseWriter, r *http.Request, u auth.User)
 	next.Front.Title = title
 	next.Front.Revision = current + 1
 	next.Front.UpdatedAt = now
+	next.Front.TagIDs = nextTagIDs
 	next.Body = body
 
 	written, err := note.WriteAtomic(path, next)
@@ -293,7 +349,7 @@ func (s *Server) updateNote(w http.ResponseWriter, r *http.Request, u auth.User)
 		return
 	}
 	s.indexNote(r.Context(), written)
-	writeNoteJSON(w, http.StatusOK, newNotePayload(written))
+	s.writeNoteResponse(w, r, http.StatusOK, written)
 }
 
 func (s *Server) deleteNote(w http.ResponseWriter, r *http.Request, u auth.User) {
@@ -529,7 +585,7 @@ func (s *Server) handleRestore(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.indexNote(r.Context(), written)
-	writeNoteJSON(w, http.StatusCreated, newNotePayload(written))
+	s.writeNoteResponse(w, r, http.StatusCreated, written)
 }
 
 // handleFork serves POST /api/notes/{id}/fork. It deliberately takes no revision
@@ -595,7 +651,7 @@ func (s *Server) handleFork(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.indexNote(r.Context(), written)
-	writeNoteJSON(w, http.StatusCreated, newNotePayload(written))
+	s.writeNoteResponse(w, r, http.StatusCreated, written)
 }
 
 // noteLockKey returns the canonical ULID in the request path, if any. The lock
@@ -727,6 +783,7 @@ func (s *Server) indexNote(ctx context.Context, doc note.Doc) {
 		DeletedAt:  doc.Front.DeletedAt,
 		SizeBytes:  int64(len(doc.Body)),
 		HasMermaid: mdtext.HasMermaid(doc.Body),
+		TagIDs:     doc.Front.TagIDs,
 	})
 	if err != nil {
 		slog.Error("note index update failed; reindex rebuilds it",
@@ -749,6 +806,10 @@ func decodeNoteRequest(w http.ResponseWriter, r *http.Request, dst any) bool {
 		var tooLarge *http.MaxBytesError
 		if errors.As(err, &tooLarge) {
 			writeError(w, http.StatusRequestEntityTooLarge, "body_too_large", "note body exceeds 2 MiB")
+			return false
+		}
+		if errors.Is(err, errInvalidTagIDs) {
+			writeError(w, http.StatusBadRequest, "invalid_tag_ids", err.Error())
 			return false
 		}
 		writeError(w, http.StatusBadRequest, "invalid_json", "request body must be a JSON object")
@@ -901,7 +962,10 @@ func copyNoteAssets(srcDir, dstDir string) error {
 	})
 }
 
-func newNotePayload(doc note.Doc) notePayload {
+func newNotePayload(doc note.Doc, tagIDs []string) notePayload {
+	if tagIDs == nil {
+		tagIDs = []string{}
+	}
 	return notePayload{
 		ID:         doc.Front.ID,
 		Title:      doc.Front.Title,
@@ -912,7 +976,20 @@ func newNotePayload(doc note.Doc) notePayload {
 		DeletedAt:  doc.Front.DeletedAt,
 		SizeBytes:  int64(len(doc.Body)),
 		HasMermaid: mdtext.HasMermaid(doc.Body),
+		TagIDs:     tagIDs,
 	}
+}
+
+// writeNoteResponse resolves the note's live tag IDs before writing its JSON
+// payload, so stale IDs left in old files are never returned.
+func (s *Server) writeNoteResponse(w http.ResponseWriter, r *http.Request, status int, doc note.Doc) {
+	tagIDs, err := s.liveTagIDs(r.Context(), doc.Front.Owner, doc.Front.TagIDs)
+	if err != nil {
+		slog.Error("resolve note tags", "note", doc.Front.ID, "error", err)
+		writeError(w, http.StatusInternalServerError, "internal_error", "internal error")
+		return
+	}
+	writeNoteJSON(w, status, newNotePayload(doc, tagIDs))
 }
 
 // writeNoteJSON writes a note response. Note payloads are per-user content and

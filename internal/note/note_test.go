@@ -234,6 +234,9 @@ func TestTagFrontMatter(t *testing.T) {
 	for _, raw := range []string{
 		"---\nid: x\nowner: u1\ntagIds: 01J\n---\n",
 		"---\nid: x\nowner: u1\ntagIds:\n  - id: 01J\n---\n",
+		"---\nid: x\nowner: u1\ntagIds:\n  - 123\n---\n",
+		"---\nid: x\nowner: u1\ntagIds:\n  - true\n---\n",
+		"---\nid: x\nowner: u1\ntagIds:\n  - null\n---\n",
 	} {
 		if _, err := note.Parse([]byte(raw)); !errors.Is(err, note.ErrInvalidFrontMatter) {
 			t.Fatalf("malformed tagIds %q: err = %v, want ErrInvalidFrontMatter", raw, err)

@@ -39,6 +39,7 @@ type noteJSON struct {
 	DeletedAt  *time.Time `json:"deletedAt"`
 	SizeBytes  int64      `json:"sizeBytes"`
 	HasMermaid bool       `json:"hasMermaid"`
+	TagIDs     []string   `json:"tagIds"`
 }
 
 // noteListItem is one entry of GET /api/notes.
@@ -49,6 +50,7 @@ type noteListItem struct {
 	Revision   int       `json:"revision"`
 	SizeBytes  int64     `json:"sizeBytes"`
 	HasMermaid bool      `json:"hasMermaid"`
+	TagIDs     []string  `json:"tagIds"`
 }
 
 type noteListJSON struct {
