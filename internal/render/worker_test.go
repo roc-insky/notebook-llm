@@ -1,10 +1,12 @@
 package render
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -987,5 +989,49 @@ func TestRunClosesNoReadyChannel(t *testing.T) {
 	case <-done:
 	case <-time.After(5 * time.Second):
 		t.Fatal("Run did not stop")
+	}
+}
+
+// TestWorkerMarksArtifact: the worker's atomically published page carries the
+// current-note marker and can be verified through the same handle that will be
+// streamed for collections.
+func TestWorkerMarksArtifact(t *testing.T) {
+	f := newWorkerEnv(t)
+	f.save(workerTestNote, 1, "hello **artifact**")
+	found, err := f.w.processNext(context.Background())
+	if err != nil || !found {
+		t.Fatalf("processNext = %v, %v; want one rendered job", found, err)
+	}
+
+	doc, err := note.Read(f.notePath(workerTestNote))
+	if err != nil {
+		t.Fatalf("read note.md: %v", err)
+	}
+	handle, err := OpenCurrentArtifact(f.indexPath(workerTestNote), doc)
+	if err != nil {
+		t.Fatalf("worker artifact is not verifiable: %v", err)
+	}
+	body, err := io.ReadAll(handle)
+	handle.Close()
+	if err != nil {
+		t.Fatalf("read worker artifact: %v", err)
+	}
+	raw, err := f.index(workerTestNote)
+	if err != nil {
+		t.Fatalf("read index.html: %v", err)
+	}
+	if !bytes.Equal(body, raw) {
+		t.Fatal("verified handle content differs from the atomically published index.html")
+	}
+	if !bytes.Contains(body, []byte("<strong>artifact</strong>")) {
+		t.Fatalf("rendered artifact does not contain the note body:\n%s", body)
+	}
+
+	// A title change must reject the artifact the worker just wrote.
+	stale := doc
+	stale.Front.Title += " changed"
+	if h, err := OpenCurrentArtifact(f.indexPath(workerTestNote), stale); err == nil {
+		h.Close()
+		t.Fatal("worker artifact verified for a different title")
 	}
 }

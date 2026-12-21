@@ -97,5 +97,5 @@ func (s *Server) handleShareAsset(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	s.serveNoteAsset(w, r, doc, notePath, prefix, r.PathValue("name"))
+	s.serveNoteAsset(w, r, doc, notePath, prefix, r.PathValue("name"), "no-cache")
 }

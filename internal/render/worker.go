@@ -283,7 +283,7 @@ func (w *Worker) render(ctx context.Context, job store.RenderJob) error {
 		return w.fail(ctx, job, err)
 	}
 
-	page := Page(injectMermaid(body, mermaidSrcs, svgs), CSS(), doc.Front.Title)
+	page := MarkArtifact(Page(injectMermaid(body, mermaidSrcs, svgs), CSS(), doc.Front.Title), doc)
 
 	// CAS before writing: if note.md changed while rendering, the page is for
 	// content that no longer exists, so do not touch the artifact at all.

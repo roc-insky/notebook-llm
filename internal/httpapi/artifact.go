@@ -133,20 +133,40 @@ func (s *Server) serveArtifactPage(w http.ResponseWriter, r *http.Request, doc n
 			"note", doc.Front.ID, "mode", info.Mode())
 	}
 
-	h := w.Header()
-	h.Set("Content-Type", "text/html; charset=utf-8")
-	h.Set("X-Content-Type-Options", "nosniff")
 	// index.html is rewritten in place on every render, so a cached copy is
 	// stale as soon as the note is saved.
-	h.Set("Cache-Control", "no-cache")
-	h.Set("Content-Security-Policy", artifactCSP)
+	setArtifactPageHeaders(w.Header(), "no-cache")
 
 	if havePage {
-		// ServeFile handles HEAD, Range and conditional requests; the headers set
-		// above win over its content-type guess because it only fills that in
-		// when it is still empty.
-		http.ServeFile(w, r, indexPath)
-		return
+		// Keep the legacy owner/share behavior: any regular page is served, even
+		// an unmarked one written before the current-note marker existed. Once
+		// opened, stream this same handle so a concurrent atomic publish cannot
+		// swap the bytes under the response.
+		f, openErr := os.Open(indexPath)
+		if openErr != nil {
+			if errors.Is(openErr, fs.ErrNotExist) {
+				havePage = false
+			} else {
+				slog.Error("open artifact", "note", doc.Front.ID, "error", openErr)
+				writeError(w, http.StatusInternalServerError, "internal_error", "internal error")
+				return
+			}
+		} else {
+			defer f.Close()
+			info, statErr := f.Stat()
+			if statErr != nil {
+				slog.Error("stat opened artifact", "note", doc.Front.ID, "error", statErr)
+				writeError(w, http.StatusInternalServerError, "internal_error", "internal error")
+				return
+			}
+			if info.Mode().IsRegular() {
+				s.serveArtifactFile(w, r, f, info, "no-cache")
+				return
+			}
+			slog.Warn("artifact changed to a non-regular file, serving the placeholder",
+				"note", doc.Front.ID, "mode", info.Mode())
+			havePage = false
+		}
 	}
 	// A failed render never produces a page, and the placeholder's automatic
 	// refresh would promise one forever. Say so instead, once: the reader (and
@@ -173,6 +193,23 @@ func (s *Server) serveArtifactPage(w http.ResponseWriter, r *http.Request, doc n
 		bytes.NewReader(render.Placeholder(doc.Front.Title)))
 }
 
+// setArtifactPageHeaders applies the page response policy shared by the
+// legacy routes and the verified collection route.
+func setArtifactPageHeaders(h http.Header, cacheControl string) {
+	h.Set("Content-Type", "text/html; charset=utf-8")
+	h.Set("X-Content-Type-Options", "nosniff")
+	h.Set("Cache-Control", cacheControl)
+	h.Set("Content-Security-Policy", artifactCSP)
+}
+
+// serveArtifactFile streams an already-open artifact handle. It never reopens
+// the path, so the bytes sent are the inode the caller verified. ServeContent
+// handles HEAD, Range and conditional requests.
+func (s *Server) serveArtifactFile(w http.ResponseWriter, r *http.Request, f *os.File, info os.FileInfo, cacheControl string) {
+	setArtifactPageHeaders(w.Header(), cacheControl)
+	http.ServeContent(w, r, artifactFileName, info.ModTime(), f)
+}
+
 // handleAsset serves /n/{id}/assets/{name...}.
 func (s *Server) handleAsset(w http.ResponseWriter, r *http.Request) {
 	u, ok := auth.UserFrom(r.Context())
@@ -196,14 +233,14 @@ func (s *Server) handleAsset(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	s.serveNoteAsset(w, r, doc, notePath, prefix, r.PathValue("name"))
+	s.serveNoteAsset(w, r, doc, notePath, prefix, r.PathValue("name"), "no-cache")
 }
 
 // serveNoteAsset serves one file from a note's assets directory. prefix is the
 // URL prefix before "assets/" that the FileServer strips; name is the {name...}
 // path value. /n/ and /s/ differ only in that prefix, so the file-serving rules
 // (preflight, symlink refusal, disposition, index.html) live here once.
-func (s *Server) serveNoteAsset(w http.ResponseWriter, r *http.Request, doc note.Doc, notePath, prefix, name string) {
+func (s *Server) serveNoteAsset(w http.ResponseWriter, r *http.Request, doc note.Doc, notePath, prefix, name, cacheControl string) {
 	fsys, err := newAssetFS(filepath.Join(filepath.Dir(notePath), noteAssetsDir))
 	switch {
 	case errors.Is(err, fs.ErrNotExist):
@@ -240,9 +277,7 @@ func (s *Server) serveNoteAsset(w http.ResponseWriter, r *http.Request, doc note
 
 	h := w.Header()
 	h.Set("X-Content-Type-Options", "nosniff")
-	// Uploads replace files in place under the same name, so the browser must
-	// revalidate instead of keeping a stale copy of an asset that has changed.
-	h.Set("Cache-Control", "no-cache")
+	h.Set("Cache-Control", cacheControl)
 	if inlineAssetExts[strings.ToLower(path.Ext(name))] {
 		h.Set("Content-Disposition", "inline")
 	} else {

@@ -31,7 +31,7 @@ var (
 
 // schemaVersion is the PRAGMA user_version this binary expects. Bump it and
 // append a migration step when the schema changes.
-const schemaVersion = 4
+const schemaVersion = 5
 
 // timeLayout is the on-disk timestamp format: RFC3339 in UTC, second
 // precision. Fixed-width text timestamps sort lexicographically exactly like
@@ -154,6 +154,20 @@ var migrations = [][]string{
 			FOREIGN KEY (tag_id, user_id) REFERENCES tags(id, user_id) ON DELETE CASCADE
 		)`,
 		`CREATE INDEX IF NOT EXISTS idx_note_tags_note ON note_tags(note_id)`,
+	},
+	// v5 — artifacts published before the current-note marker must be
+	// republished. Queue every live note that may already have an artifact
+	// (including a failed render that left an older page on disk); deleted
+	// notes and failures that never produced a page stay as they are. The
+	// WHERE clause is a no-op after the first run, so rerunning is safe.
+	{
+		`UPDATE notes
+		SET render_status = 'queued',
+			rendered_revision = NULL,
+			render_started_at = NULL,
+			render_error = NULL
+		WHERE deleted_at IS NULL
+		  AND (rendered_revision IS NOT NULL OR render_status = 'ready')`,
 	},
 }
 
