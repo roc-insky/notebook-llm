@@ -178,3 +178,7 @@ cd web && node build.mjs
 - 搜索是标题或正文的 `LIKE %q%` 子串匹配（转义 `%`/`_`），不分词、不排序打分。
 - 成品页刻意零 JavaScript：没有复制按钮、没有页内导航；「看/改」入口在列表页与编辑器里。
 - 备份与数据在同一块盘上；`-offsite DIR` 只是把这个快照再复制到一个本地目录（可以是另一块盘或挂载点），不会自己传远端。
+
+## 图片示例
+<img width="1474" height="1386" alt="image" src="https://github.com/user-attachments/assets/d850ad6a-f47b-4d3b-8527-5daed8cc620b" />
+
