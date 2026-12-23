@@ -180,5 +180,6 @@ cd web && node build.mjs
 - 备份与数据在同一块盘上；`-offsite DIR` 只是把这个快照再复制到一个本地目录（可以是另一块盘或挂载点），不会自己传远端。
 
 ## 图片示例
+<img width="2138" height="1252" alt="image" src="https://github.com/user-attachments/assets/11a0ae11-896d-4bc1-87be-8724378c20c9" />
 <img width="1474" height="1386" alt="image" src="https://github.com/user-attachments/assets/d850ad6a-f47b-4d3b-8527-5daed8cc620b" />
 
