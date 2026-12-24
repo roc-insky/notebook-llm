@@ -31,7 +31,7 @@ var (
 
 // schemaVersion is the PRAGMA user_version this binary expects. Bump it and
 // append a migration step when the schema changes.
-const schemaVersion = 6
+const schemaVersion = 7
 
 // timeLayout is the on-disk timestamp format: RFC3339 in UTC, second
 // precision. Fixed-width text timestamps sort lexicographically exactly like
@@ -185,6 +185,14 @@ var migrations = [][]string{
 		)`,
 		`CREATE INDEX IF NOT EXISTS idx_tag_share_links_tag ON tag_share_links(user_id, tag_id)`,
 		`CREATE INDEX IF NOT EXISTS idx_tag_share_links_expires ON tag_share_links(expires_at)`,
+	},
+	// v7 — service settings. The upload policy lives under the key "upload";
+	// the JSON shape is owned by internal/upload.
+	{
+		`CREATE TABLE IF NOT EXISTS settings (
+			key   TEXT PRIMARY KEY,
+			value TEXT NOT NULL
+		)`,
 	},
 }
 

@@ -27,6 +27,7 @@ const (
 	AuditResetPassword = "reset_password"
 	AuditDisableUser   = "disable_user"
 	AuditEnableUser    = "enable_user"
+	AuditUploadPolicy  = "upload_policy"
 )
 
 // ErrLastAdmin reports a disable that would leave the service with no enabled
