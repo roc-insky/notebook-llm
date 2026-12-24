@@ -95,6 +95,8 @@ export type SaveController = {
   isConflict(): boolean;
   isBodyDirty(): boolean;
   isSaving(): boolean;
+  /** Resolves once no save is running and no queued save is waiting to start. */
+  waitForIdle(): Promise<void>;
   isTagSaveDeferred(): boolean;
   markBodyEdited(): void;
   setPendingTagIds(ids: readonly string[]): void;
@@ -375,6 +377,11 @@ export function createSaveController(options: SaveControllerOptions): SaveContro
   let queued = false;
   let queuedForce = false;
   let queuedRetryTags = false;
+  // Counts every in-progress save call, including the outer save while it is
+  // refreshing or recursively running the queued save. Unlike `saving`, this
+  // stays above zero across the gaps where a queued save has not started yet.
+  let saveRuns = 0;
+  let idleWaiters: Array<() => void> = [];
   let tagSaveDeferred = false;
   let tagVersion = 0;
   let refreshSeq = 0;
@@ -592,6 +599,7 @@ export function createSaveController(options: SaveControllerOptions): SaveContro
     }
 
     saving = true;
+    saveRuns += 1;
     tagVersion += 1;
     let didSave = false;
     let stopped = false;
@@ -756,10 +764,26 @@ export function createSaveController(options: SaveControllerOptions): SaveContro
       // An explicit conflict resolution already fetched the newest note and
       // wrote the merged tag set; re-reading a possibly stale list right away
       // would undo it. Ordinary saves and unresolved conflicts still refresh.
-      if (conflict || (didSave && !force)) await refreshFromServer();
-      if (didSave) options.onAfterSave?.();
-      if (nextQueued) await runSave(nextForce, nextRetryTags);
+      try {
+        if (conflict || (didSave && !force)) await refreshFromServer();
+        if (didSave) options.onAfterSave?.();
+        if (nextQueued) await runSave(nextForce, nextRetryTags);
+      } finally {
+        saveRuns -= 1;
+        if (saveRuns === 0) {
+          const waiters = idleWaiters;
+          idleWaiters = [];
+          for (const wake of waiters) wake();
+        }
+      }
     }
+  };
+
+  const waitForIdle = (): Promise<void> => {
+    if (saveRuns === 0 && !queued) return Promise.resolve();
+    return new Promise((resolve) => {
+      idleWaiters.push(resolve);
+    });
   };
 
   const flushOnHide = async (): Promise<void> => {
@@ -802,6 +826,7 @@ export function createSaveController(options: SaveControllerOptions): SaveContro
     isConflict: () => conflict,
     isBodyDirty: () => bodyDirty,
     isSaving: () => saving,
+    waitForIdle,
     isTagSaveDeferred: () => tagSaveDeferred,
     markBodyEdited() {
       bodyDirty = true;

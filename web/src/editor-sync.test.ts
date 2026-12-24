@@ -967,3 +967,56 @@ test("tag-only conflict resolution advances the body baseline when the editor te
 	assert.equal(h.controller.isConflict(), false);
 	assert.equal(h.controller.revision, 4);
 });
+
+test("waitForIdle waits for a queued save that starts after the active save", async () => {
+	const firstGate = deferred<JsonResponse>();
+	const secondGate = deferred<JsonResponse>();
+	let puts = 0;
+	const h = harness({
+		bodyDirty: true,
+		title: "标题",
+		body: "第一版",
+		handler: (call) => {
+			if (call.init?.method === "PUT") {
+				puts += 1;
+				if (puts === 1) return firstGate.promise;
+				if (puts === 2) return secondGate.promise;
+			}
+			if (call.url === "/api/notes/n1") {
+				return json(200, { tagIds: ["a"], sharedTagIds: [] });
+			}
+			throw new Error(`unexpected request ${call.url}`);
+		},
+	});
+
+	const firstSave = h.controller.runSave(false);
+	await settle();
+	assert.equal(puts, 1);
+
+	h.doc.body = "第二版";
+	h.controller.markBodyEdited();
+	let queuedReturned = false;
+	const queuedSave = h.controller.runSave(false).then(() => {
+		queuedReturned = true;
+	});
+	await settle();
+	assert.equal(queuedReturned, true, "a queued runSave still returns immediately");
+	assert.equal(puts, 1);
+
+	let idle = false;
+	const idlePromise = h.controller.waitForIdle().then(() => {
+		idle = true;
+	});
+	firstGate.resolve(json(200, { revision: 2, tagIds: ["a"], sharedTagIds: [] }));
+	await settle();
+	await settle();
+
+	assert.equal(puts, 2);
+	assert.equal(idle, false, "waitForIdle must not resolve while the queued save is running");
+
+	secondGate.resolve(json(200, { revision: 3, tagIds: ["a"], sharedTagIds: [] }));
+	await Promise.all([firstSave, queuedSave, idlePromise]);
+	assert.equal(idle, true);
+	assert.equal(puts, 2);
+	assert.equal(h.controller.isBodyDirty(), false);
+});
