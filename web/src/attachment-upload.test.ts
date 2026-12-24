@@ -32,15 +32,15 @@ test("fileExtension 取最后一个后缀并转小写", () => {
 });
 
 test("classifyAttachments 按空文件/超限/扩展名分类并保序", () => {
-  const policy = { extensions: ["pdf", "zip"], maxBytes: 100 };
+  const policy = { extensions: ["pdf", "zip"], maxBytes: 100 * 1024 * 1024 };
   const batch = classifyAttachments(
     [
       { name: "ok.pdf", type: "", size: 10 },
-      { name: "big.pdf", type: "", size: 101 },
+      { name: "big.pdf", type: "", size: 100 * 1024 * 1024 + 1 },
       { name: "none.exe", type: "", size: 1 },
       { name: "empty.pdf", type: "", size: 0 },
       { name: "noext", type: "", size: 5 },
-      { name: "ok.ZIP", type: "", size: 100 },
+      { name: "ok.ZIP", type: "", size: 100 * 1024 * 1024 },
     ],
     policy,
   );
@@ -52,7 +52,7 @@ test("classifyAttachments 按空文件/超限/扩展名分类并保序", () => {
 });
 
 test("classifyAttachments 空列表拒绝所有附件", () => {
-  const policy = { extensions: [], maxBytes: 100 };
+  const policy = { extensions: [], maxBytes: 100 * 1024 * 1024 };
   const batch = classifyAttachments([{ name: "a.pdf", type: "", size: 1 }], policy);
   assert.equal(batch.accepted.length, 0);
   assert.equal(batch.unsupported, 1);
