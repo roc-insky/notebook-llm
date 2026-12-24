@@ -507,6 +507,11 @@ a:hover { text-decoration: underline; text-underline-offset: 2px; }
 .md-btn:hover { background: var(--hover); color: var(--ink); }
 .md-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 .md-btn svg { display: block; width: 16px; height: 16px; }
+.md-upload {
+  width: auto;
+  padding: 0 8px;
+  font-size: 12px;
+}
 
 .panes {
   flex: 1 1 auto;
@@ -1085,6 +1090,7 @@ a:hover { text-decoration: underline; text-underline-offset: 2px; }
   .viewtoggle button { min-width: 44px; padding: 0 6px; }
   .note-title-input { font-size: 16px; }
   .md-btn { width: 34px; height: 34px; }
+  .md-upload { width: auto; }
 }
 
 /* Four nav links plus the admin link do not fit a 390px appbar with the

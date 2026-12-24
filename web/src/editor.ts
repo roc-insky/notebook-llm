@@ -8,15 +8,22 @@ import { markdown } from "@codemirror/lang-markdown";
 import { HighlightStyle, syntaxHighlighting } from "@codemirror/language";
 import { tags } from "@lezer/highlight";
 import {
-  IMAGE_BATCH_REJECTED_TEXT,
   classifyImages,
   hasImageCandidate,
+  imageBatchRejectedText,
   imageInsertText,
   mapAnchor,
+  uploadAsset,
   uploadImage,
   type Anchor,
   type UploadResult,
 } from "./image-paste.ts";
+import {
+  attachmentFailureText,
+  attachmentRejectionText,
+  classifyAttachments,
+  parseUploadPolicy,
+} from "./attachment-upload.ts";
 import { ACTIONS, applyAction, type ActionId } from "./markdown-toolbar.ts";
 import { confirmExposure, sharedLabels } from "./tag-state.ts";
 import {
@@ -189,12 +196,27 @@ function start(root: HTMLElement) {
     view.focus();
   };
 
+  const policy = parseUploadPolicy(root.dataset.uploadExts, root.dataset.uploadMaxMb);
+  const uploadButton = document.getElementById("upload-file") as HTMLButtonElement | null;
+  const uploadInput = document.getElementById("upload-input") as HTMLInputElement | null;
+  if (uploadInput) uploadInput.accept = policy.extensions.map((extension) => `.${extension}`).join(",");
+
   const toolbar = document.getElementById("md-toolbar");
   if (toolbar) {
-    toolbar.innerHTML = ACTIONS.map(
-      (a) =>
-        `<button type="button" class="md-btn" data-md="${a.id}" title="${a.title}" aria-label="${a.label}"><span aria-hidden="true">${a.icon}</span></button>`,
-    ).join("");
+    // 服务端先渲染了上传按钮和文件输入框；这里只往后追加 markdown 按钮，不能整个重写 innerHTML。
+    for (const action of ACTIONS) {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "md-btn";
+      button.dataset.md = action.id;
+      button.title = action.title;
+      button.setAttribute("aria-label", action.label);
+      const icon = document.createElement("span");
+      icon.setAttribute("aria-hidden", "true");
+      icon.innerHTML = action.icon;
+      button.append(icon);
+      toolbar.append(button);
+    }
     // 点按钮不能让编辑器失焦：sel 和光标都要留着。
     toolbar.addEventListener("mousedown", (event) => event.preventDefault());
     toolbar.addEventListener("click", (event) => {
@@ -207,6 +229,7 @@ function start(root: HTMLElement) {
   }
 
   const pendingAnchors: Anchor[] = [];
+  let uploading = false;
 
   let saveTimer: number | undefined;
   let previewTimer: number | undefined;
@@ -242,10 +265,15 @@ function start(root: HTMLElement) {
     }
   };
 
-  const uploadFailureText = (result: Extract<UploadResult, { ok: false }>): string => {
+  const redirectToLogin = () => {
+    writeDraft();
+    location.href = "/login?next=" + encodeURIComponent(location.pathname + location.search);
+  };
+
+  const uploadFailureText = (result: Extract<UploadResult, { ok: false }>, maxBytes: number): string => {
     switch (result.reason) {
       case "too_large":
-        return "图片太大，上限 10 MB";
+        return `图片太大，上限 ${maxBytes >> 20} MB`;
       case "unsupported":
         return "这种图片传不了";
       case "conflict":
@@ -257,7 +285,9 @@ function start(root: HTMLElement) {
     }
   };
 
-  const insertImages = async (files: File[], pos: number) => {
+  type UploadOutcome = { auth: boolean; messages: string[] };
+
+  const insertImages = async (files: File[], pos: number, maxBytes: number): Promise<UploadOutcome> => {
     const anchor: Anchor = { pos };
     pendingAnchors.push(anchor);
     setState("saving", files.length > 1 ? `图片上传中（${files.length} 张）` : "图片上传中…");
@@ -267,12 +297,10 @@ function start(root: HTMLElement) {
     const failure = results.find((result): result is Extract<UploadResult, { ok: false }> => !result.ok);
     if (failure) {
       if (failure.reason === "auth") {
-        writeDraft();
-        location.href = "/login?next=" + encodeURIComponent(location.pathname + location.search);
-        return;
+        redirectToLogin();
+        return { auth: true, messages: [] };
       }
-      setState("error", uploadFailureText(failure), failure.status ? `HTTP ${failure.status}` : failure.reason);
-      return;
+      return { auth: false, messages: [uploadFailureText(failure, maxBytes)] };
     }
     const text = imageInsertText(
       results.filter((result): result is Extract<UploadResult, { ok: true }> => result.ok).map((result) => result.markdown),
@@ -286,43 +314,148 @@ function start(root: HTMLElement) {
       ...(keepCaret ? { selection: { anchor: anchor.pos + text.length }, scrollIntoView: true } : {}),
     });
     if (hadFocus) view.focus();
+    return { auth: false, messages: [] };
   };
+
+  const insertAttachments = async (files: File[], pos: number, rejectedText: string): Promise<UploadOutcome> => {
+    const messages: string[] = rejectedText ? [rejectedText] : [];
+    const anchor: Anchor = { pos };
+    pendingAnchors.push(anchor);
+    const hadFocus = view.hasFocus;
+    let inserted = 0;
+    try {
+      for (let i = 0; i < files.length; i += 1) {
+        setState("saving", `上传中 ${i + 1}/${files.length}…`);
+        const result = await uploadAsset(fetch, noteId, files[i]);
+        if (!result.ok) {
+          if (result.reason === "auth") {
+            redirectToLogin();
+            return { auth: true, messages };
+          }
+          messages.push(`${files[i].name}：${attachmentFailureText(result, policy)}`);
+          continue;
+        }
+        // 每批插入只用 \n 连接，不在批次前后加空行。
+        const insertPos = anchor.pos;
+        const text = (inserted > 0 ? "\n" : "") + result.linkMarkdown;
+        const sel = view.state.selection.main;
+        const keepCaret = sel.empty && sel.head === insertPos;
+        view.dispatch({
+          changes: { from: insertPos, insert: text },
+          ...(keepCaret ? { selection: { anchor: insertPos + text.length, scrollIntoView: true } } : {}),
+        });
+        // updateListener 用 assoc=-1 映射锚点，不会跟着这次插入前进，要手动推进。
+        anchor.pos = insertPos + text.length;
+        inserted += 1;
+        if (hadFocus) view.focus();
+      }
+    } finally {
+      const index = pendingAnchors.indexOf(anchor);
+      if (index >= 0) pendingAnchors.splice(index, 1);
+    }
+    return { auth: false, messages };
+  };
+
+  const insertFiles = async (files: File[], pos: number): Promise<void> => {
+    if (files.length === 0) return;
+    if (uploading) {
+      setState("saving", "正在上传，请稍候");
+      return;
+    }
+    uploading = true;
+    try {
+      const imageFiles: File[] = [];
+      const otherFiles: File[] = [];
+      for (const file of files) {
+        if (file.type.startsWith("image/")) imageFiles.push(file);
+        else otherFiles.push(file);
+      }
+      const messages: string[] = [];
+
+      // 图片先处理，且不受附件扩展名白名单限制。
+      if (imageFiles.length > 0) {
+        const batch = classifyImages(imageFiles, policy.maxBytes);
+        if (batch.rejected > 0) {
+          messages.push(imageBatchRejectedText(policy.maxBytes));
+        } else {
+          const outcome = await insertImages(batch.images, pos, policy.maxBytes);
+          if (outcome.auth) return;
+          messages.push(...outcome.messages);
+        }
+      }
+
+      if (otherFiles.length > 0) {
+        const batch = classifyAttachments(otherFiles, policy);
+        const rejectedText = attachmentRejectionText(batch, policy);
+        if (batch.accepted.length === 0) {
+          if (rejectedText) messages.push(rejectedText);
+        } else {
+          const outcome = await insertAttachments(batch.accepted, pos, rejectedText);
+          if (outcome.auth) return;
+          messages.push(...outcome.messages);
+        }
+      }
+
+      if (messages.length === 0) return;
+      // 有失败或预检拒绝时，先让已插入的内容保存完，再显示错误状态；
+      // 若当时已有保存正在进行，runSave 会排队并立即返回，这里等它真正结束。
+      const text = messages.join("；");
+      await runSave(false);
+      while (sync.isSaving()) {
+        await new Promise<void>((resolve) => window.setTimeout(resolve, 50));
+      }
+      setState("error", text);
+    } finally {
+      uploading = false;
+    }
+  };
+
+  if (uploadButton) {
+    uploadButton.addEventListener("click", () => {
+      if (uploadButton.disabled) return;
+      if (uploading) {
+        setState("saving", "正在上传，请稍候");
+        return;
+      }
+      uploadInput?.click();
+    });
+  }
+  if (uploadInput) {
+    uploadInput.addEventListener("change", () => {
+      const files = Array.from(uploadInput.files ?? []);
+      uploadInput.value = "";
+      if (files.length > 0) void insertFiles(files, view.state.selection.main.from);
+    });
+  }
 
   // 剪贴板里只要还有可粘的文字，就按文字走（网页里复制的图文段落）。
   const handlePaste = (event: ClipboardEvent): boolean => {
     const data = event.clipboardData;
     if (!data) return false;
     if ((data.getData("text/plain") ?? "").length > 0) return false;
-    const batch = classifyImages(data.files ?? []);
-    // 根本不是图片（PDF、普通文件）就交回编辑器；只要是图片，哪怕一张都不合格也由我们来解释。
-    if (!batch.imageAttempt) return false;
+    const files = Array.from(data.files ?? []);
+    if (files.length === 0) return false;
     event.preventDefault();
-    if (batch.rejected > 0) {
-      setState("error", IMAGE_BATCH_REJECTED_TEXT);
-      return true;
-    }
-    void insertImages(batch.images, view.state.selection.main.from);
+    void insertFiles(files, view.state.selection.main.from);
     return true;
   };
 
   const handleDragOver = (event: DragEvent): boolean => {
-    // 只有图片才拦下默认行为：否则浏览器会把它当导航打开；别的文件/文字照旧。
-    if (!hasImageCandidate(event.dataTransfer?.files ?? [])) return false;
+    // 拖进来的是文件就拦下默认行为（否则浏览器会导航打开）；文字照旧。
+    const files = Array.from(event.dataTransfer?.files ?? []);
+    const types = event.dataTransfer ? Array.from(event.dataTransfer.types) : [];
+    if (!types.includes("Files") && !hasImageCandidate(files)) return false;
     event.preventDefault();
     if (event.dataTransfer) event.dataTransfer.dropEffect = "copy";
     return true;
   };
 
   const handleDrop = (event: DragEvent): boolean => {
-    const batch = classifyImages(event.dataTransfer?.files ?? []);
-    if (!batch.imageAttempt) return false;
+    const files = Array.from(event.dataTransfer?.files ?? []);
+    if (files.length === 0) return false;
     event.preventDefault();
-    if (batch.rejected > 0) {
-      setState("error", IMAGE_BATCH_REJECTED_TEXT);
-      return true;
-    }
     const pos = view.posAtCoords({ x: event.clientX, y: event.clientY }) ?? view.state.selection.main.head;
-    void insertImages(batch.images, pos);
+    void insertFiles(files, pos);
     return true;
   };
 
