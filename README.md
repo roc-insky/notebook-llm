@@ -143,7 +143,7 @@ curl -sS -b /tmp/nb.cookies -X POST \
 - 合集响应带 `Cache-Control: no-store` 和 `Referrer-Policy: no-referrer`，页面里也有 `no-referrer` 的 referrer meta。应用自身不记录请求行，也不把完整 token 写进日志或页面；但**入口层代理的访问日志会记录原始 URL**，生产部署必须按 deploy/README.md 的清单关闭或脱敏 `/collections/` 与 `/s/` 路径的访问日志。
 - **备份恢复会使全部合集链接失效**：`notebook restore` 激活恢复后的数据库前会撤销其中所有合集链接（单篇分享链接保持原有行为），恢复后旧合集地址一律 404，需要重新生成。恢复前的旧进程/旧链接不会因为备份里还有记录而继续可用。
 
-写入接口与限制：`POST /api/notes`（创建，返回 `id` 与 `revision`）、`PUT /api/notes/{id}`（带当前 `revision` 更新，过期返回 412）、`DELETE /api/notes/{id}`（软删除进回收站）、`POST /api/notes/{id}/assets`（multipart 字段 `file`，≤10 MB）。正文 ≤2 MiB；标题是纯文本，日期放进标题即可，系统没有单独的「日记」类型。token 与密码相互独立：改密码不会撤销 token，需要单独撤销。
+写入接口与限制：`POST /api/notes`（创建，返回 `id` 与 `revision`）、`PUT /api/notes/{id}`（带当前 `revision` 更新，过期返回 412）、`DELETE /api/notes/{id}`（软删除进回收站）、`POST /api/notes/{id}/assets`（multipart 字段 `file`；图片始终可用，其他扩展名与 1–100 MB 上限由管理页 /admin/uploads 配置）。正文 ≤2 MiB；标题是纯文本，日期放进标题即可，系统没有单独的「日记」类型。token 与密码相互独立：改密码不会撤销 token，需要单独撤销。
 
 ## 测试
 

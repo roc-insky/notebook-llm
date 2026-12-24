@@ -31,16 +31,13 @@ import (
 
 	"notebook/internal/auth"
 	"notebook/internal/note"
+	"notebook/internal/upload"
 )
 
 const (
-	// maxAssetBytes is the hard cap on one uploaded file.
-	maxAssetBytes = 10 << 20
 	// assetRequestSlack is how much multipart framing may surround the file.
-	// The file itself is still capped at exactly maxAssetBytes.
+	// The file itself is still capped at exactly the policy's limit.
 	assetRequestSlack = 1 << 20
-	// assetUploadLimit bounds the whole request body before it is parsed.
-	assetUploadLimit = maxAssetBytes + assetRequestSlack
 	// assetMemoryLimit is how much of the form ParseMultipartForm keeps in
 	// memory; the rest spills to its own temp files, which RemoveAll deletes.
 	assetMemoryLimit = 1 << 20
@@ -57,8 +54,11 @@ const (
 	assetDirMode = 0o700
 )
 
-// assetExts is the upload allowlist: MP4/PDF/HTML/SVG are not on it. SVG is a
-// script container, and any type not listed here is refused with 415.
+// assetExts maps the four sniffed image types to the extension they are stored
+// under. These types are always accepted, independent of the configured
+// extension list. Every other upload is admitted by its extension against the
+// policy; the sniffed type only labels the response and never decides access
+// for non-images.
 var assetExts = map[string]string{
 	"image/png":  ".png",
 	"image/jpeg": ".jpg",
@@ -66,14 +66,17 @@ var assetExts = map[string]string{
 	"image/gif":  ".gif",
 }
 
-// assetPayload is the upload response. markdown is ready to paste into a note;
-// url is where the rendered page will find it.
+// assetPayload is the upload response. markdown is ready to paste into a note
+// (an image embed for images, the attachment link otherwise); linkMarkdown is
+// always the attachment link; url is where the rendered page will find it.
 type assetPayload struct {
-	Name      string `json:"name"`
-	Markdown  string `json:"markdown"`
-	URL       string `json:"url"`
-	SizeBytes int64  `json:"sizeBytes"`
-	Type      string `json:"type"`
+	Name         string `json:"name"`
+	Filename     string `json:"filename"`
+	Markdown     string `json:"markdown"`
+	LinkMarkdown string `json:"linkMarkdown"`
+	URL          string `json:"url"`
+	SizeBytes    int64  `json:"sizeBytes"`
+	Type         string `json:"type"`
 }
 
 // trashItem is one row of GET /api/trash.
@@ -103,17 +106,20 @@ func (s *Server) handleNoteAssets(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// Refuse a note the caller cannot write before reading the body, so a
-	// non-owner cannot make the server buffer 10 MiB. The check runs again
-	// under the lock below, where it is authoritative.
+	// non-owner cannot make the server buffer a large upload. The check runs
+	// again under the lock below, where it is authoritative.
 	if _, _, ok := s.resolveNote(w, r, u); !ok {
 		return
 	}
 
-	received, cleanup, ok := s.receiveAsset(w, r)
+	policy := s.uploadPolicy(r.Context())
+	received, cleanup, ok := s.receiveAsset(w, r, policy)
+	// cleanup is meaningful even on failure: a rejected upload can already
+	// have spilled multipart temp files, and RemoveAll must delete them.
+	defer cleanup()
 	if !ok {
 		return
 	}
-	defer cleanup()
 
 	// Streaming is done; only now take the note lock. An upload therefore
 	// serializes against delete/restore but never pins the note while a slow
@@ -143,17 +149,25 @@ type receivedAsset struct {
 	filename  string
 	ext       string
 	mediaType string
+	isImage   bool
+}
+
+// tooLargeBody is the user-facing size message. Sizes are always stated in MB
+// (1 MB = 1 MiB).
+func tooLargeBody(policy upload.Policy) string {
+	return fmt.Sprintf("asset exceeds %d MB", policy.MaxMB())
 }
 
 // receiveAsset parses the multipart request, sniffs the file and copies it to a
-// temp file outside the note tree. The returned cleanup always runs.
-func (s *Server) receiveAsset(w http.ResponseWriter, r *http.Request) (receivedAsset, func(), bool) {
+// temp file outside the note tree. The returned cleanup always runs, including
+// after a rejection, so multipart temp files never linger.
+func (s *Server) receiveAsset(w http.ResponseWriter, r *http.Request, policy upload.Policy) (receivedAsset, func(), bool) {
 	noop := func() {}
-	r.Body = http.MaxBytesReader(w, r.Body, assetUploadLimit)
+	r.Body = http.MaxBytesReader(w, r.Body, policy.MaxBytes+assetRequestSlack)
 	if err := r.ParseMultipartForm(assetMemoryLimit); err != nil {
 		var tooLarge *http.MaxBytesError
 		if errors.As(err, &tooLarge) {
-			writeError(w, http.StatusRequestEntityTooLarge, "asset_too_large", "asset exceeds 10 MiB")
+			writeError(w, http.StatusRequestEntityTooLarge, "asset_too_large", tooLargeBody(policy))
 			return receivedAsset{}, noop, false
 		}
 		writeError(w, http.StatusBadRequest, "invalid_multipart", "request must be multipart/form-data with one file")
@@ -169,8 +183,8 @@ func (s *Server) receiveAsset(w http.ResponseWriter, r *http.Request) (receivedA
 		return receivedAsset{}, cleanupForm, false
 	}
 	fh := files[0]
-	if fh.Size > maxAssetBytes {
-		writeError(w, http.StatusRequestEntityTooLarge, "asset_too_large", "asset exceeds 10 MiB")
+	if fh.Size > policy.MaxBytes {
+		writeError(w, http.StatusRequestEntityTooLarge, "asset_too_large", tooLargeBody(policy))
 		return receivedAsset{}, cleanupForm, false
 	}
 
@@ -190,14 +204,23 @@ func (s *Server) receiveAsset(w http.ResponseWriter, r *http.Request) (receivedA
 		return receivedAsset{}, cleanupForm, false
 	}
 	head = head[:n]
-	mediaType := http.DetectContentType(head)
-	ext, allowed := assetExts[mediaType]
-	if !allowed {
-		// The sniffed bytes are the only authority: a .png name carrying HTML,
-		// or an SVG, is refused even when the client says image/png.
-		writeError(w, http.StatusUnsupportedMediaType, "unsupported_media_type",
-			"only PNG, JPEG, WebP and GIF images are accepted")
+	if n == 0 {
+		writeError(w, http.StatusBadRequest, "empty_file", "file is empty")
 		return receivedAsset{}, cleanupForm, false
+	}
+	mediaType := http.DetectContentType(head)
+	ext, isImage := assetExts[mediaType]
+	if !isImage {
+		// Images are admitted by their sniffed bytes; everything else is
+		// admitted by its extension against the live policy, never by the
+		// client's Content-Type. The sniffed type is still what the response
+		// reports.
+		extName := upload.FileExt(fh.Filename)
+		if extName == "" || !policy.Allows(extName) {
+			writeError(w, http.StatusUnsupportedMediaType, "unsupported_file_type", "file type is not allowed")
+			return receivedAsset{}, cleanupForm, false
+		}
+		ext = "." + extName
 	}
 	if _, err := f.Seek(0, io.SeekStart); err != nil {
 		slog.Error("rewind uploaded file", "filename", fh.Filename, "error", err)
@@ -216,7 +239,7 @@ func (s *Server) receiveAsset(w http.ResponseWriter, r *http.Request) (receivedA
 
 	// LimitReader is the real cap: the multipart framing (and FileHeader.Size,
 	// which the parser owns) must not decide how much a client can store.
-	written, copyErr := io.Copy(tmp, io.LimitReader(f, maxAssetBytes+1))
+	written, copyErr := io.Copy(tmp, io.LimitReader(f, policy.MaxBytes+1))
 	if closeErr := tmp.Close(); copyErr == nil {
 		copyErr = closeErr
 	}
@@ -226,9 +249,9 @@ func (s *Server) receiveAsset(w http.ResponseWriter, r *http.Request) (receivedA
 		writeError(w, http.StatusInternalServerError, "internal_error", "internal error")
 		return receivedAsset{}, cleanupForm, false
 	}
-	if written > maxAssetBytes {
+	if written > policy.MaxBytes {
 		removeTemp()
-		writeError(w, http.StatusRequestEntityTooLarge, "asset_too_large", "asset exceeds 10 MiB")
+		writeError(w, http.StatusRequestEntityTooLarge, "asset_too_large", tooLargeBody(policy))
 		return receivedAsset{}, cleanupForm, false
 	}
 
@@ -238,9 +261,10 @@ func (s *Server) receiveAsset(w http.ResponseWriter, r *http.Request) (receivedA
 	}
 	return receivedAsset{
 		tmpPath:   tmpPath,
-		filename:  fh.Filename,
+		filename:  upload.BaseName(fh.Filename),
 		ext:       ext,
 		mediaType: mediaType,
+		isImage:   isImage,
 	}, cleanup, true
 }
 
@@ -295,12 +319,19 @@ func (s *Server) storeAsset(w http.ResponseWriter, doc note.Doc, notePath string
 		return
 	}
 
+	link := upload.LinkMarkdown(up.filename, name)
+	markdown := link
+	if up.isImage {
+		markdown = "![](assets/" + name + ")"
+	}
 	writeNoteJSON(w, http.StatusOK, assetPayload{
-		Name:      name,
-		Markdown:  "![](assets/" + name + ")",
-		URL:       "/n/" + doc.Front.ID + "/assets/" + name,
-		SizeBytes: int64(len(data)),
-		Type:      up.mediaType,
+		Name:         name,
+		Filename:     up.filename,
+		Markdown:     markdown,
+		LinkMarkdown: link,
+		URL:          "/n/" + doc.Front.ID + "/assets/" + name,
+		SizeBytes:    int64(len(data)),
+		Type:         up.mediaType,
 	})
 }
 

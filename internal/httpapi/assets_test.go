@@ -26,8 +26,6 @@ import (
 	"notebook/internal/store"
 )
 
-const testMaxAssetBytes = 10 << 20
-
 // uploadPart is one file part of a multipart upload. An empty contentType uses
 // multipart.Writer.CreateFormFile (application/octet-stream), which is what a
 // browser sends when it has no opinion.
@@ -89,11 +87,13 @@ func uploadAs(e *testEnv, u store.User, noteID string, parts ...uploadPart) *htt
 
 // uploadJSON is the asset response.
 type uploadJSON struct {
-	Name      string `json:"name"`
-	Markdown  string `json:"markdown"`
-	URL       string `json:"url"`
-	SizeBytes int64  `json:"sizeBytes"`
-	Type      string `json:"type"`
+	Name         string `json:"name"`
+	Filename     string `json:"filename"`
+	Markdown     string `json:"markdown"`
+	LinkMarkdown string `json:"linkMarkdown"`
+	URL          string `json:"url"`
+	SizeBytes    int64  `json:"sizeBytes"`
+	Type         string `json:"type"`
 }
 
 // assetHashPrefix is the content address the stored name starts with.
@@ -151,6 +151,12 @@ func TestUploadSniffsTypeAndRejectsSvg(t *testing.T) {
 	if got.Markdown != "![](assets/"+wantName+")" {
 		t.Fatalf("markdown = %q", got.Markdown)
 	}
+	if got.Filename != "evil.png" {
+		t.Fatalf("filename = %q, want evil.png", got.Filename)
+	}
+	if want := "[evil.png](assets/" + wantName + ")"; got.LinkMarkdown != want {
+		t.Fatalf("linkMarkdown = %q, want %q", got.LinkMarkdown, want)
+	}
 	if got.URL != "/n/"+n.ID+"/assets/"+wantName {
 		t.Fatalf("url = %q", got.URL)
 	}
@@ -174,25 +180,30 @@ func TestUploadSniffsTypeAndRejectsSvg(t *testing.T) {
 
 func TestUploadRejectsOversizedFile(t *testing.T) {
 	e := newTestServer(t)
+	admin := e.newUser("admin", "admin-password-1", store.RoleAdmin)
 	alice := e.newUser("alice", "pw", "")
 	n := e.createNote(alice, "assets", "body")
+	configureUploads(t, e, admin, "png pdf", "1")
 
-	oversized := make([]byte, testMaxAssetBytes+1)
+	oversized := make([]byte, 1<<20+1)
 	copy(oversized, pngMagic)
 	rec := uploadAs(e, alice, n.ID, uploadPart{filename: "big.png", data: oversized})
 	if rec.Code != http.StatusRequestEntityTooLarge {
 		t.Fatalf("oversized upload = %d %s, want 413", rec.Code, rec.Body.String())
 	}
+	if !strings.Contains(rec.Body.String(), "asset_too_large") || !strings.Contains(rec.Body.String(), "1 MB") {
+		t.Fatalf("oversized upload body = %s, want asset_too_large and 1 MB", rec.Body.String())
+	}
 	if names := readDirNames(t, filepath.Join(noteDirOf(e, alice, n.ID), assetsName)); len(names) != 0 {
 		t.Fatalf("oversized upload left files behind: %v", names)
 	}
 
-	// Exactly 10 MB is allowed: the cap is on the file, not on the multipart
-	// framing around it.
-	limit := make([]byte, testMaxAssetBytes)
+	// Exactly the configured limit is allowed: the cap is on the file, not on
+	// the multipart framing around it.
+	limit := make([]byte, 1<<20)
 	copy(limit, pngMagic)
 	if rec := uploadAs(e, alice, n.ID, uploadPart{filename: "limit.png", data: limit}); rec.Code != http.StatusOK {
-		t.Fatalf("10 MiB upload = %d %s, want 200", rec.Code, rec.Body.String())
+		t.Fatalf("1 MB upload = %d %s, want 200", rec.Code, rec.Body.String())
 	}
 }
 
@@ -225,6 +236,15 @@ func TestUploadRejectsClientContentTypeLies(t *testing.T) {
 	if want := assetHashPrefix(gif) + "-photo.gif"; got.Name != want {
 		t.Fatalf("sniffed name = %q, want %q", got.Name, want)
 	}
+	if got.Filename != "photo.png" {
+		t.Fatalf("filename = %q, want photo.png", got.Filename)
+	}
+	if want := "[photo.png](assets/" + got.Name + ")"; got.LinkMarkdown != want {
+		t.Fatalf("linkMarkdown = %q, want %q", got.LinkMarkdown, want)
+	}
+	if want := "![](assets/" + got.Name + ")"; got.Markdown != want {
+		t.Fatalf("markdown = %q, want %q", got.Markdown, want)
+	}
 	if got.Type != "image/gif" {
 		t.Fatalf("type = %q, want image/gif", got.Type)
 	}
@@ -244,6 +264,12 @@ func TestUploadIsContentAddressed(t *testing.T) {
 	b := decodeJSON[uploadJSON](t, second)
 	if a.Name != b.Name {
 		t.Fatalf("same content produced %q then %q", a.Name, b.Name)
+	}
+	if a.Filename != "pic.png" || a.LinkMarkdown != "[pic.png](assets/"+a.Name+")" {
+		t.Fatalf("payload = %+v", a)
+	}
+	if b.Filename != "pic.png" || b.LinkMarkdown != "[pic.png](assets/"+b.Name+")" {
+		t.Fatalf("payload = %+v", b)
 	}
 	if names := readDirNames(t, filepath.Join(noteDirOf(e, alice, n.ID), assetsName)); len(names) != 1 {
 		t.Fatalf("assets dir = %v, want exactly one file", names)
