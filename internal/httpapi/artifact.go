@@ -48,9 +48,10 @@ const (
 // inlineAssetExts is the allowlist of extensions served with
 // Content-Disposition: inline. Everything else downloads: an uploaded .html
 // must never get to run in the note page's origin, and .svg is a document with
-// the same problem, so neither is on the list.
+// the same problem, so neither is on the list. Only the four sniffed image
+// types (PNG, JPEG, WebP, GIF) and PDF are inline; .avif is deliberately not
+// here even though it is an image type, so it always downloads.
 var inlineAssetExts = map[string]bool{
-	".avif": true,
 	".gif":  true,
 	".jpeg": true,
 	".jpg":  true,

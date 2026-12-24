@@ -187,6 +187,40 @@ func TestUploadAttachmentServedAsDownload(t *testing.T) {
 	}
 }
 
+// TestUploadAvifAttachmentServedAsDownload pins R11: only the four sniffed
+// image types and PDF are served inline. AVIF is not one of the sniffed image
+// types, so even when the admin whitelists "avif" the upload must download.
+func TestUploadAvifAttachmentServedAsDownload(t *testing.T) {
+	e := newTestServer(t)
+	admin := e.newUser("admin", "admin-password-1", store.RoleAdmin)
+	alice := e.newUser("alice", "pw", "")
+	configureUploads(t, e, admin, "avif", "10")
+	n := e.createNote(alice, "assets", "body")
+
+	data := []byte("avif placeholder bytes")
+	rec := uploadAs(e, alice, n.ID, uploadPart{filename: "image.avif", data: data})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("avif upload = %d %s", rec.Code, rec.Body.String())
+	}
+	got := decodeJSON[uploadJSON](t, rec)
+	if !strings.HasSuffix(got.Name, "-image.avif") {
+		t.Fatalf("stored avif name = %q", got.Name)
+	}
+	if got.Type == "image/avif" || got.Markdown != "[image.avif](assets/"+got.Name+")" {
+		t.Fatalf("avif payload = %+v, want a non-image attachment", got)
+	}
+	served := serveAs(e, alice, http.MethodGet, got.URL)
+	if served.Code != http.StatusOK {
+		t.Fatalf("GET avif = %d", served.Code)
+	}
+	if cd := served.Header().Get("Content-Disposition"); !strings.HasPrefix(cd, "attachment") {
+		t.Fatalf("avif Content-Disposition = %q, want attachment", cd)
+	}
+	if served.Header().Get("X-Content-Type-Options") != "nosniff" {
+		t.Fatalf("missing nosniff: %v", served.Header())
+	}
+}
+
 func TestUploadRejectsEmptyFile(t *testing.T) {
 	e := newTestServer(t)
 	alice := e.newUser("alice", "pw", "")
