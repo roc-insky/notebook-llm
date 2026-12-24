@@ -106,22 +106,42 @@ func TestAdminUploadsSavesEmptyList(t *testing.T) {
 func TestAdminUploadsRejectsInvalidInput(t *testing.T) {
 	e := newTestServer(t)
 	admin := e.newUser("admin", "admin-password-1", store.RoleAdmin)
+
+	// First rejection with no stored policy: invalid input must not write one.
 	rec := postPageForm(e, &admin, "/admin/uploads", url.Values{"extensions": {"pdf, exe/"}, "maxMB": {"10"}})
 	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "扩展名") {
 		t.Fatalf("bad extension = %d %s", rec.Code, rec.Body.String())
 	}
-	if !strings.Contains(rec.Body.String(), "pdf, exe/") {
-		t.Fatalf("submitted extensions not preserved: %s", rec.Body.String())
+	if !strings.Contains(rec.Body.String(), "pdf, exe/") || !strings.Contains(rec.Body.String(), `value="10"`) {
+		t.Fatalf("submitted text not preserved on bad extension: %s", rec.Body.String())
+	}
+	if _, ok, _ := e.DB.Setting(context.Background(), upload.SettingKey); ok {
+		t.Fatalf("invalid input wrote the setting")
+	}
+
+	// A stored policy makes the fallback visible: the 400 page must echo the
+	// submitted fields, not the stored policy, and must leave the stored row
+	// untouched.
+	if err := e.DB.SetSetting(context.Background(), upload.SettingKey, `{"extensions":["zip"],"maxBytes":2097152}`); err != nil {
+		t.Fatalf("SetSetting: %v", err)
+	}
+	rec = postPageForm(e, &admin, "/admin/uploads", url.Values{"extensions": {"pdf, exe/"}, "maxMB": {"10"}})
+	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "扩展名") {
+		t.Fatalf("bad extension with stored policy = %d %s", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), "pdf, exe/") || !strings.Contains(rec.Body.String(), `value="10"`) {
+		t.Fatalf("stored policy replaced the submitted text: %s", rec.Body.String())
 	}
 	rec = postPageForm(e, &admin, "/admin/uploads", url.Values{"extensions": {"pdf"}, "maxMB": {"101"}})
 	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "1–100") {
 		t.Fatalf("bad max = %d %s", rec.Code, rec.Body.String())
 	}
-	if !strings.Contains(rec.Body.String(), `value="101"`) {
-		t.Fatalf("submitted maxMB not preserved: %s", rec.Body.String())
+	if !strings.Contains(rec.Body.String(), `value="101"`) || !strings.Contains(rec.Body.String(), ">pdf</textarea>") {
+		t.Fatalf("submitted text not preserved on bad max: %s", rec.Body.String())
 	}
-	if _, ok, _ := e.DB.Setting(context.Background(), upload.SettingKey); ok {
-		t.Fatalf("invalid input wrote the setting")
+	raw, ok, err := e.DB.Setting(context.Background(), upload.SettingKey)
+	if err != nil || !ok || raw != `{"extensions":["zip"],"maxBytes":2097152}` {
+		t.Fatalf("stored policy changed by invalid input: %q, %v, %v", raw, ok, err)
 	}
 }
 

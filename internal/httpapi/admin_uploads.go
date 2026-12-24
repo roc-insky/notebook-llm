@@ -59,6 +59,8 @@ func (s *Server) handleAdminSaveUploadsPage(w http.ResponseWriter, r *http.Reque
 	maxText := r.PostFormValue("maxMB")
 	p, err := upload.ParseForm(extText, maxText)
 	if err != nil {
+		// Validation failed: re-render with the admin's own submitted text,
+		// not the stored policy, so the bad field can be corrected in place.
 		switch {
 		case errors.Is(err, upload.ErrExtensions):
 			s.renderAdminUploads(w, r, u, http.StatusBadRequest, extText, maxText,
