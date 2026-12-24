@@ -331,13 +331,14 @@ function start(root: HTMLElement) {
       // Only the four content-sniffed image types are always allowed. Other
       // image/* files (svg, bmp, heic, ...) follow the attachment allowlist.
       const imageBatch = classifyImages(imageFiles, policy.maxBytes);
+      const pickedImages = new Set(imageBatch.images);
       const imageBatchRejected = imageBatch.rejected > 0;
       // A rejected image means the whole image batch is skipped, as before.
       const acceptedImages = new Set<File>(imageBatchRejected ? [] : imageBatch.images);
       if (imageBatchRejected) {
         messages.push(imageBatchRejectedText(policy.maxBytes));
         for (const file of imageFiles) {
-          if (!acceptedImages.has(file)) {
+          if (!pickedImages.has(file)) {
             messages.push(`${file.name}：${imagePrecheckReason(file, policy.maxBytes)}`);
           }
         }
@@ -361,17 +362,16 @@ function start(root: HTMLElement) {
       if (accepted.length > 0) {
         const anchor: Anchor = { pos };
         pendingAnchors.push(anchor);
-        const allImages = accepted.every((item) => item.kind === "image");
-        if (allImages) {
-          setState("saving", accepted.length > 1 ? `图片上传中（${accepted.length} 张）` : "图片上传中…");
-        } else {
-          setState("saving", `上传中 ${accepted.length} 个文件…`);
-        }
         try {
-          const results = await Promise.all(accepted.map((item) => uploadAsset(fetch, noteId, item.file)));
-          if (results.some((result) => !result.ok && result.reason === "auth")) {
-            redirectToLogin();
-            return;
+          const results: UploadResult[] = [];
+          for (let i = 0; i < accepted.length; i += 1) {
+            setState("saving", `上传中 ${i + 1}/${accepted.length}…`);
+            const result = await uploadAsset(fetch, noteId, accepted[i].file);
+            if (!result.ok && result.reason === "auth") {
+              redirectToLogin();
+              return;
+            }
+            results.push(result);
           }
           const inserted: string[] = [];
           for (let i = 0; i < accepted.length; i += 1) {
