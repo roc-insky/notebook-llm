@@ -83,7 +83,7 @@ var pageFuncs = template.FuncMap{
 // process; a template error is a build error, not a runtime condition, but it
 // is reported as a 500 rather than crashing a running server.
 var pages = sync.OnceValues(func() (map[string]*template.Template, error) {
-	names := []string{"login", "list", "tags", "trash", "admin", "editor", "account", "notfound"}
+	names := []string{"login", "list", "tags", "trash", "admin", "admin_uploads", "editor", "account", "notfound"}
 	out := make(map[string]*template.Template, len(names)+1)
 	for _, name := range names {
 		t, err := template.New(name).Funcs(pageFuncs).ParseFS(web.FS, "templates/base.html", "templates/"+name+".html")
