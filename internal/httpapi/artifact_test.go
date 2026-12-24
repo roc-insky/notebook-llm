@@ -296,14 +296,22 @@ func TestArtifactAssets(t *testing.T) {
 	alice := e.newUser("alice", "pw", "")
 	n := e.createNote(alice, "assets", "body")
 	writeAssetFile(e, alice, n.ID, "pic.png", pngMagic)
+	writeAssetFile(e, alice, n.ID, "pic.jpg", []byte("jpeg bytes"))
+	writeAssetFile(e, alice, n.ID, "pic.jpeg", []byte("jpeg bytes"))
+	writeAssetFile(e, alice, n.ID, "pic.webp", []byte("webp bytes"))
+	writeAssetFile(e, alice, n.ID, "pic.avif", []byte("avif bytes"))
 	writeAssetFile(e, alice, n.ID, "doc.pdf", []byte("%PDF-1.4\n"))
 	writeAssetFile(e, alice, n.ID, "notes.txt", []byte("plain text"))
 	writeAssetFile(e, alice, n.ID, "nested/deep.gif", []byte("GIF89a...."))
 
 	for _, tc := range []struct{ name, disposition string }{
 		{"pic.png", "inline"},
+		{"pic.jpg", "inline"},
+		{"pic.jpeg", "inline"},
+		{"pic.webp", "inline"},
 		{"doc.pdf", "inline"},
 		{"nested/deep.gif", "inline"},
+		{"pic.avif", "attachment"},
 		{"notes.txt", "attachment"},
 	} {
 		rec := serveAs(e, alice, http.MethodGet, artifactPath(n.ID)+"assets/"+tc.name)
