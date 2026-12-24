@@ -1,5 +1,5 @@
 {{define "content"}}
-<div class="editor" id="editor-root" data-note-id="{{.Note.ID}}" data-revision="{{.Note.Revision}}" data-nonce="{{.Nonce}}" data-render-status="{{.Note.RenderStatus}}">
+<div class="editor" id="editor-root" data-note-id="{{.Note.ID}}" data-revision="{{.Note.Revision}}" data-nonce="{{.Nonce}}" data-render-status="{{.Note.RenderStatus}}" data-upload-exts="{{.UploadExts}}" data-upload-max-mb="{{.UploadMaxMB}}">
   <div class="editorbar">
     <a class="back" href="/" aria-label="返回全部笔记">←</a>
     <input class="note-title-input" id="note-title" type="text" value="{{.Note.Title}}" aria-label="标题" maxlength="200" placeholder="未命名">
@@ -53,7 +53,10 @@
 
   <div class="panes" id="panes" data-view="write">
     <div class="pane pane-write">
-      <div class="md-toolbar" id="md-toolbar" role="toolbar" aria-label="Markdown 语法"></div>
+      <div class="md-toolbar" id="md-toolbar" role="toolbar" aria-label="Markdown 语法">
+        <button class="md-btn md-upload" type="button" id="upload-file" title="{{.UploadTitle}}" aria-label="上传文件"{{if .UploadDisabled}} disabled{{end}}>上传文件</button>
+        <input type="file" id="upload-input" accept="{{.UploadAccept}}" multiple hidden>
+      </div>
       <div class="cm-host" id="cm"></div>
     </div>
     <div class="pane pane-read"><iframe id="preview" title="预览" src="/preview-frame?note={{.Note.ID}}"></iframe></div>
