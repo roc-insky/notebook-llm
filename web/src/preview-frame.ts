@@ -1,6 +1,8 @@
 // 预览 iframe 里的脚本。父页面（编辑器）把服务端渲染好的 HTML 交过来，
-// 这里只做三件事：放进自己的文档、把相对图片地址补成资产地址、按需渲染 mermaid。
-// 父文档永远不碰 innerHTML —— 渲染结果只活在这个框里。
+// 这里只做三件事：放进自己的文档、把相对图片地址与资产链接补成资产地址、
+// 按需渲染 mermaid。父文档永远不碰 innerHTML —— 渲染结果只活在这个框里。
+
+import { resolveImageSrc, resolveAssetHref } from "./preview-links.ts";
 
 type RenderMessage = {
   type: "render";
@@ -82,13 +84,18 @@ if (article) {
   // "assets/x.png"，以及旧笔记或手写的不带前缀的 "x.png"。assetsBase 已经指向
   // /n/{id}/assets/，若对 "assets/x.png" 再补一次前缀就会变成
   // /n/{id}/assets/assets/x.png（404）。所以带前缀的按 note 根目录解析。
-  const noteBase = assetsBase.replace(/assets\/$/, "");
+  // 上传附件的相对 "assets/..." 链接同样补齐前缀；点击这类链接时新标签打开。
   const rewriteAssets = () => {
     for (const img of Array.from(article.querySelectorAll("img"))) {
       const src = img.getAttribute("src") ?? "";
-      if (src === "" || /^(?:[a-z][a-z0-9+.-]*:|\/)/i.test(src)) continue;
-      const clean = src.replace(/^\.\//, "");
-      img.src = clean.startsWith("assets/") ? noteBase + clean : assetsBase + clean;
+      if (src === "") continue;
+      const next = resolveImageSrc(src, assetsBase);
+      if (next !== src) img.setAttribute("src", next);
+    }
+    for (const a of Array.from(article.querySelectorAll("a"))) {
+      const href = a.getAttribute("href") ?? "";
+      const next = resolveAssetHref(href, assetsBase);
+      if (next !== href) a.setAttribute("href", next);
     }
   };
 
@@ -108,7 +115,8 @@ if (article) {
     article.replaceChildren(note);
   };
 
-  // 成品里的链接在框里点会顶掉预览，改成新标签页打开。
+  // 成品里的链接在框里点会顶掉预览，改成新标签页打开；上传的附件链接
+  // 改写后指向 assetsBase 下，同样新标签打开。
   article.addEventListener("click", (event) => {
     const target = event.target as Element | null;
     const anchor = target?.closest("a");
@@ -116,7 +124,9 @@ if (article) {
     const href = anchor.getAttribute("href") ?? "";
     if (href === "" || href.startsWith("#")) return;
     event.preventDefault();
-    if (/^https?:/i.test(href)) window.open(href, "_blank", "noopener,noreferrer");
+    if (/^https?:/i.test(href) || (assetsBase !== "" && href.startsWith(assetsBase))) {
+      window.open(href, "_blank", "noopener,noreferrer");
+    }
   });
 
   window.addEventListener("message", (event) => {
