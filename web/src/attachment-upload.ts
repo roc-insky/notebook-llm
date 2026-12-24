@@ -52,21 +52,13 @@ export function classifyAttachments<T extends { name: string; type: string; size
   return batch;
 }
 
-/**
- * The policy limit in MB. Real policies are whole megabytes (maxBytes >> 20);
- * a sub-MB budget is shown as its raw number rather than collapsing to "0 MB".
- */
-function limitMB(policy: UploadPolicy): number {
-  return policy.maxBytes >= 1024 * 1024 ? policy.maxBytes >> 20 : policy.maxBytes;
-}
-
 /** One sentence explaining why a batch was not inserted; "" when nothing was rejected. */
 export function attachmentRejectionText(
   batch: { tooLarge: number; unsupported: number; empty: number },
   policy: UploadPolicy,
 ): string {
   const parts: string[] = [];
-  if (batch.tooLarge > 0) parts.push(`${batch.tooLarge} 个文件超过上限 ${limitMB(policy)} MB`);
+  if (batch.tooLarge > 0) parts.push(`${batch.tooLarge} 个文件超过上限 ${policy.maxBytes >> 20} MB`);
   if (batch.unsupported > 0) parts.push(`${batch.unsupported} 个文件类型不在允许列表`);
   if (batch.empty > 0) parts.push(`${batch.empty} 个空文件`);
   return parts.length > 0 ? `有${parts.join("，")}，未插入` : "";
@@ -79,7 +71,7 @@ export function attachmentFailureText(
 ): string {
   switch (result.reason) {
     case "too_large":
-      return `文件超过上限 ${limitMB(policy)} MB`;
+      return `文件超过上限 ${policy.maxBytes >> 20} MB`;
     case "unsupported":
       return "该文件类型不在允许列表";
     case "conflict":
