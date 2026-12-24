@@ -1,7 +1,5 @@
 /** Helpers for pasting and dropping screenshots into the note editor. */
 
-export const MAX_IMAGE_BYTES: number = 10 * 1024 * 1024;
-
 export const IMAGE_TYPES: ReadonlySet<string> = new Set([
   "image/png",
   "image/jpeg",
@@ -11,13 +9,21 @@ export const IMAGE_TYPES: ReadonlySet<string> = new Set([
 
 export type Anchor = { pos: number };
 
+export type UploadFailureReason =
+  | "auth"
+  | "too_large"
+  | "unsupported"
+  | "conflict"
+  | "server"
+  | "network";
+
+export type AssetUpload =
+  | { ok: true; markdown: string; linkMarkdown: string }
+  | { ok: false; reason: UploadFailureReason; status?: number };
+
 export type UploadResult =
   | { ok: true; markdown: string }
-  | {
-      ok: false;
-      reason: "auth" | "too_large" | "unsupported" | "conflict" | "server" | "network";
-      status?: number;
-    };
+  | { ok: false; reason: UploadFailureReason; status?: number };
 
 export type FetchLike = (
   url: string,
@@ -25,14 +31,19 @@ export type FetchLike = (
 ) => Promise<{ status: number; ok: boolean; json(): Promise<unknown> }>;
 
 /** Keep only the four accepted image types, skip empty and oversized files, preserve order. */
-export function pickImages<T extends { type: string; size: number }>(files: Iterable<T>): T[] {
+export function pickImages<T extends { type: string; size: number }>(
+  files: Iterable<T>,
+  maxBytes: number,
+): T[] {
   return Array.from(files).filter(
-    (file) => IMAGE_TYPES.has(file.type) && file.size <= MAX_IMAGE_BYTES && file.size > 0,
+    (file) => IMAGE_TYPES.has(file.type) && file.size <= maxBytes && file.size > 0,
   );
 }
 
 /** Shown whenever an event carried images but not all of them were acceptable. */
-export const IMAGE_BATCH_REJECTED_TEXT = "有图片超过 10 MB 或格式不支持，整批没有插入";
+export function imageBatchRejectedText(maxBytes: number): string {
+  return `有图片超过 ${maxBytes >> 20} MB 或格式不支持，整批没有插入`;
+}
 
 /** True when the payload is at least trying to be an image, accepted or not. */
 export function hasImageCandidate(files: Iterable<{ type: string }>): boolean {
@@ -57,9 +68,10 @@ export type ImageBatch<T> = {
  */
 export function classifyImages<T extends { type: string; size: number }>(
   files: Iterable<T>,
+  maxBytes: number,
 ): ImageBatch<T> {
   const all = Array.from(files);
-  const images = pickImages(all);
+  const images = pickImages(all, maxBytes);
   return {
     images,
     imageAttempt: hasImageCandidate(all),
@@ -85,12 +97,16 @@ export function mapAnchor(
   return { pos: changes.mapPos(anchor.pos, -1) };
 }
 
-/** Upload one image as a note asset and return the markdown the API hands back. */
-export async function uploadImage(
+/**
+ * POST one file as a note asset. Status codes map to a failure reason; a 2xx
+ * response must carry both markdown strings the API hands back, otherwise it
+ * counts as a server failure.
+ */
+async function uploadFile(
   fetchImpl: FetchLike,
   noteId: string,
   file: File,
-): Promise<UploadResult> {
+): Promise<AssetUpload> {
   const form = new FormData();
   form.append("file", file);
   try {
@@ -106,15 +122,37 @@ export async function uploadImage(
     if (res.status === 409) return { ok: false, reason: "conflict", status: res.status };
     if (!res.ok) return { ok: false, reason: "server", status: res.status };
     const body: unknown = await res.json();
-    const markdown =
-      typeof body === "object" && body !== null && "markdown" in body
-        ? (body as { markdown: unknown }).markdown
+    const read = (key: string): unknown =>
+      typeof body === "object" && body !== null && key in body
+        ? (body as Record<string, unknown>)[key]
         : undefined;
-    if (typeof markdown !== "string") {
+    const markdown = read("markdown");
+    const linkMarkdown = read("linkMarkdown");
+    if (typeof markdown !== "string" || typeof linkMarkdown !== "string") {
       return { ok: false, reason: "server", status: res.status };
     }
-    return { ok: true, markdown };
+    return { ok: true, markdown, linkMarkdown };
   } catch {
     return { ok: false, reason: "network" };
   }
+}
+
+/** Upload any allowed attachment and return both markdown forms the API hands back. */
+export async function uploadAsset(
+  fetchImpl: FetchLike,
+  noteId: string,
+  file: File,
+): Promise<AssetUpload> {
+  return uploadFile(fetchImpl, noteId, file);
+}
+
+/** Upload one image as a note asset and return the markdown the API hands back. */
+export async function uploadImage(
+  fetchImpl: FetchLike,
+  noteId: string,
+  file: File,
+): Promise<UploadResult> {
+  const result = await uploadAsset(fetchImpl, noteId, file);
+  if (!result.ok) return result;
+  return { ok: true, markdown: result.markdown };
 }
