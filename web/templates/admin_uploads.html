@@ -1,0 +1,26 @@
+{{define "content"}}
+{{template "appbar" .}}
+<main class="page">
+  <div class="page-head">
+    <h1 class="page-title">上传</h1>
+  </div>
+
+  {{if .OK}}<p class="form-ok" role="status">{{.OK}}</p>{{end}}
+  {{if .Error}}<p class="form-error" role="alert">{{.Error}}</p>{{end}}
+
+  <form class="admin-create" method="post" action="/admin/uploads" novalidate>
+    <div class="field">
+      <label for="uploadExtensions">允许的扩展名</label>
+      <textarea class="input" id="uploadExtensions" name="extensions" rows="4" autocomplete="off" spellcheck="false">{{.ExtensionsText}}</textarea>
+    </div>
+    <div class="field">
+      <label for="uploadMaxMB">单文件上限（MB）</label>
+      <input class="input" id="uploadMaxMB" name="maxMB" type="number" min="1" max="100" step="1" value="{{.MaxMBText}}" required>
+    </div>
+    <button class="btn btn-primary" type="submit">保存</button>
+  </form>
+
+  <p class="hint">扩展名用逗号、空格或换行分隔，保存时自动转成小写并去重，只接受字母和数字（1–10 位）。单文件上限是 1–100 之间的整数 MB，最高 100 MB。修改立即生效，不用重启服务。</p>
+  <p class="hint">列表留空即关闭附件上传。图片（PNG、JPEG、WebP、GIF）始终可以通过粘贴或拖入上传。除图片和 PDF 外的文件一律作为附件下载。</p>
+</main>
+{{end}}

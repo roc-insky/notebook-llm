@@ -20,6 +20,7 @@
     <a href="/tags" {{if eq .Nav "tags"}}aria-current="page"{{end}}>标签</a>
     <a href="/trash" {{if eq .Nav "trash"}}aria-current="page"{{end}}>回收站</a>
     {{if .IsAdmin}}<a href="/admin/users" {{if eq .Nav "admin"}}aria-current="page"{{end}}>用户</a>{{end}}
+    {{if .IsAdmin}}<a href="/admin/uploads" {{if eq .Nav "uploads"}}aria-current="page"{{end}}>上传</a>{{end}}
     <a href="/account" {{if eq .Nav "account"}}aria-current="page"{{end}}>账号</a>
   </nav>
   <span class="spacer"></span>

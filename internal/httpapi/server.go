@@ -155,6 +155,8 @@ func New(cfg config.Config, deps Deps) *Server {
 	mux.HandleFunc("POST /admin/users", s.handleAdminCreateUserPage)
 	mux.HandleFunc("POST /admin/users/{id}/reset", s.handleAdminResetPasswordPage)
 	mux.HandleFunc("POST /admin/users/{id}/toggle", s.handleAdminToggleUserPage)
+	mux.HandleFunc("GET /admin/uploads", s.handleAdminUploadsPage)
+	mux.HandleFunc("POST /admin/uploads", s.handleAdminSaveUploadsPage)
 	mux.HandleFunc("GET /account", s.handleAccountPage)
 	mux.HandleFunc("POST /account", s.handleAccountSubmit)
 	mux.HandleFunc("POST /account/tokens", s.handleAccountTokenCreate)
