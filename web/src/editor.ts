@@ -8,13 +8,12 @@ import { markdown } from "@codemirror/lang-markdown";
 import { HighlightStyle, syntaxHighlighting } from "@codemirror/language";
 import { tags } from "@lezer/highlight";
 import {
+  IMAGE_TYPES,
   classifyImages,
   hasImageCandidate,
   imageBatchRejectedText,
-  imageInsertText,
   mapAnchor,
   uploadAsset,
-  uploadImage,
   type Anchor,
   type UploadResult,
 } from "./image-paste.ts";
@@ -35,6 +34,8 @@ import {
 
 const SAVE_DELAY = 800;
 const PREVIEW_DELAY = 350;
+// A stuck save must not pin the global upload lock forever.
+const SAVE_WAIT_LIMIT_MS = 10_000;
 
 const highlightStyle = HighlightStyle.define([
   { tag: tags.heading1, fontSize: "1.32em", fontWeight: "600", color: "var(--ink)" },
@@ -230,6 +231,9 @@ function start(root: HTMLElement) {
 
   const pendingAnchors: Anchor[] = [];
   let uploading = false;
+  // After an upload error is shown, ignore save state changes until the user
+  // edits or starts another upload so a late save cannot replace the reason.
+  let holdUploadError = false;
 
   let saveTimer: number | undefined;
   let previewTimer: number | undefined;
@@ -285,75 +289,30 @@ function start(root: HTMLElement) {
     }
   };
 
-  type UploadOutcome = { auth: boolean; messages: string[] };
+  type UploadKind = "image" | "attachment";
+  type AcceptedUpload = { file: File; kind: UploadKind };
 
-  const insertImages = async (files: File[], pos: number, maxBytes: number): Promise<UploadOutcome> => {
-    const anchor: Anchor = { pos };
-    pendingAnchors.push(anchor);
-    setState("saving", files.length > 1 ? `图片上传中（${files.length} 张）` : "图片上传中…");
-    const results = await Promise.all(files.map((file) => uploadImage(fetch, noteId, file)));
-    const index = pendingAnchors.indexOf(anchor);
-    if (index >= 0) pendingAnchors.splice(index, 1);
-    const failure = results.find((result): result is Extract<UploadResult, { ok: false }> => !result.ok);
-    if (failure) {
-      if (failure.reason === "auth") {
-        redirectToLogin();
-        return { auth: true, messages: [] };
-      }
-      return { auth: false, messages: [uploadFailureText(failure, maxBytes)] };
-    }
-    const text = imageInsertText(
-      results.filter((result): result is Extract<UploadResult, { ok: true }> => result.ok).map((result) => result.markdown),
-    );
-    // 用户已经把光标挪走时只放图、不抢光标；还停在锚点才跟到插入内容末尾。
-    const sel = view.state.selection.main;
-    const keepCaret = sel.empty && sel.head === anchor.pos;
-    const hadFocus = view.hasFocus;
-    view.dispatch({
-      changes: { from: anchor.pos, insert: text },
-      ...(keepCaret ? { selection: { anchor: anchor.pos + text.length }, scrollIntoView: true } : {}),
-    });
-    if (hadFocus) view.focus();
-    return { auth: false, messages: [] };
+  const imagePrecheckReason = (file: File, maxBytes: number): string => {
+    if (file.size === 0) return "空文件";
+    if (file.size > maxBytes) return `图片太大，上限 ${maxBytes >> 20} MB`;
+    return "这种图片传不了";
   };
 
-  const insertAttachments = async (files: File[], pos: number, rejectedText: string): Promise<UploadOutcome> => {
-    const messages: string[] = rejectedText ? [rejectedText] : [];
-    const anchor: Anchor = { pos };
-    pendingAnchors.push(anchor);
-    const hadFocus = view.hasFocus;
-    let inserted = 0;
+  // Wait for any save (including a queued one that starts after the active one
+  // finishes) but never longer than SAVE_WAIT_LIMIT_MS.
+  const waitForSaveBeforeError = async (): Promise<void> => {
+    let timer: number | undefined;
     try {
-      for (let i = 0; i < files.length; i += 1) {
-        setState("saving", `上传中 ${i + 1}/${files.length}…`);
-        const result = await uploadAsset(fetch, noteId, files[i]);
-        if (!result.ok) {
-          if (result.reason === "auth") {
-            redirectToLogin();
-            return { auth: true, messages };
-          }
-          messages.push(`${files[i].name}：${attachmentFailureText(result, policy)}`);
-          continue;
-        }
-        // 每批插入只用 \n 连接，不在批次前后加空行。
-        const insertPos = anchor.pos;
-        const text = (inserted > 0 ? "\n" : "") + result.linkMarkdown;
-        const sel = view.state.selection.main;
-        const keepCaret = sel.empty && sel.head === insertPos;
-        view.dispatch({
-          changes: { from: insertPos, insert: text },
-          ...(keepCaret ? { selection: { anchor: insertPos + text.length, scrollIntoView: true } } : {}),
-        });
-        // updateListener 用 assoc=-1 映射锚点，不会跟着这次插入前进，要手动推进。
-        anchor.pos = insertPos + text.length;
-        inserted += 1;
-        if (hadFocus) view.focus();
-      }
+      const timeout = new Promise<void>((resolve) => {
+        timer = window.setTimeout(resolve, SAVE_WAIT_LIMIT_MS);
+      });
+      await Promise.race([
+        Promise.all([runSave(false).catch(() => undefined), sync.waitForIdle()]),
+        timeout,
+      ]);
     } finally {
-      const index = pendingAnchors.indexOf(anchor);
-      if (index >= 0) pendingAnchors.splice(index, 1);
+      if (timer !== undefined) window.clearTimeout(timer);
     }
-    return { auth: false, messages };
   };
 
   const insertFiles = async (files: File[], pos: number): Promise<void> => {
@@ -363,47 +322,95 @@ function start(root: HTMLElement) {
       return;
     }
     uploading = true;
+    holdUploadError = false;
     try {
-      const imageFiles: File[] = [];
-      const otherFiles: File[] = [];
-      for (const file of files) {
-        if (file.type.startsWith("image/")) imageFiles.push(file);
-        else otherFiles.push(file);
-      }
       const messages: string[] = [];
+      const imageFiles = files.filter((file) => IMAGE_TYPES.has(file.type));
+      const otherFiles = files.filter((file) => !IMAGE_TYPES.has(file.type));
 
-      // 图片先处理，且不受附件扩展名白名单限制。
-      if (imageFiles.length > 0) {
-        const batch = classifyImages(imageFiles, policy.maxBytes);
-        if (batch.rejected > 0) {
-          messages.push(imageBatchRejectedText(policy.maxBytes));
-        } else {
-          const outcome = await insertImages(batch.images, pos, policy.maxBytes);
-          if (outcome.auth) return;
-          messages.push(...outcome.messages);
+      // Only the four content-sniffed image types are always allowed. Other
+      // image/* files (svg, bmp, heic, ...) follow the attachment allowlist.
+      const imageBatch = classifyImages(imageFiles, policy.maxBytes);
+      const imageBatchRejected = imageBatch.rejected > 0;
+      // A rejected image means the whole image batch is skipped, as before.
+      const acceptedImages = new Set<File>(imageBatchRejected ? [] : imageBatch.images);
+      if (imageBatchRejected) {
+        messages.push(imageBatchRejectedText(policy.maxBytes));
+        for (const file of imageFiles) {
+          if (!acceptedImages.has(file)) {
+            messages.push(`${file.name}：${imagePrecheckReason(file, policy.maxBytes)}`);
+          }
         }
       }
 
-      if (otherFiles.length > 0) {
-        const batch = classifyAttachments(otherFiles, policy);
-        const rejectedText = attachmentRejectionText(batch, policy);
-        if (batch.accepted.length === 0) {
-          if (rejectedText) messages.push(rejectedText);
+      const attachmentBatch = classifyAttachments(otherFiles, policy);
+      const rejectedText = attachmentRejectionText(attachmentBatch, policy);
+      if (rejectedText) messages.push(rejectedText);
+      const acceptedAttachments = new Set(attachmentBatch.accepted);
+
+      // Keep the user's selection/paste order across image and attachment files.
+      const accepted: AcceptedUpload[] = [];
+      for (const file of files) {
+        if (IMAGE_TYPES.has(file.type)) {
+          if (acceptedImages.has(file)) accepted.push({ file, kind: "image" });
+        } else if (acceptedAttachments.has(file)) {
+          accepted.push({ file, kind: "attachment" });
+        }
+      }
+
+      if (accepted.length > 0) {
+        const anchor: Anchor = { pos };
+        pendingAnchors.push(anchor);
+        const allImages = accepted.every((item) => item.kind === "image");
+        if (allImages) {
+          setState("saving", accepted.length > 1 ? `图片上传中（${accepted.length} 张）` : "图片上传中…");
         } else {
-          const outcome = await insertAttachments(batch.accepted, pos, rejectedText);
-          if (outcome.auth) return;
-          messages.push(...outcome.messages);
+          setState("saving", `上传中 ${accepted.length} 个文件…`);
+        }
+        try {
+          const results = await Promise.all(accepted.map((item) => uploadAsset(fetch, noteId, item.file)));
+          if (results.some((result) => !result.ok && result.reason === "auth")) {
+            redirectToLogin();
+            return;
+          }
+          const inserted: string[] = [];
+          for (let i = 0; i < accepted.length; i += 1) {
+            const item = accepted[i];
+            const result = results[i];
+            if (!result.ok) {
+              const reason =
+                item.kind === "image"
+                  ? uploadFailureText(result, policy.maxBytes)
+                  : attachmentFailureText(result, policy);
+              messages.push(`${item.file.name}：${reason}`);
+              continue;
+            }
+            inserted.push(item.kind === "image" ? result.markdown : result.linkMarkdown);
+          }
+          if (inserted.length > 0) {
+            // 每批只按原选择顺序用换行拼接，批次前后不加空行。
+            const text = inserted.join("\n");
+            // 用户已经把光标挪走时只插入、不抢光标；还停在锚点才跟到内容末尾。
+            const sel = view.state.selection.main;
+            const keepCaret = sel.empty && sel.head === anchor.pos;
+            const hadFocus = view.hasFocus;
+            view.dispatch({
+              changes: { from: anchor.pos, insert: text },
+              ...(keepCaret ? { selection: { anchor: anchor.pos + text.length, scrollIntoView: true } } : {}),
+            });
+            if (hadFocus) view.focus();
+          }
+        } finally {
+          const index = pendingAnchors.indexOf(anchor);
+          if (index >= 0) pendingAnchors.splice(index, 1);
         }
       }
 
       if (messages.length === 0) return;
-      // 有失败或预检拒绝时，先让已插入的内容保存完，再显示错误状态；
-      // 若当时已有保存正在进行，runSave 会排队并立即返回，这里等它真正结束。
       const text = messages.join("；");
-      await runSave(false);
-      while (sync.isSaving()) {
-        await new Promise<void>((resolve) => window.setTimeout(resolve, 50));
-      }
+      // Wait for the successful insertions to autosave before surfacing failures.
+      await waitForSaveBeforeError();
+      holdUploadError = true;
       setState("error", text);
     } finally {
       uploading = false;
@@ -757,6 +764,7 @@ function start(root: HTMLElement) {
   }
 
   const onEdit = () => {
+    holdUploadError = false;
     updateWordCount();
     sync.markBodyEdited();
     if (sync.isConflict()) {
@@ -770,6 +778,7 @@ function start(root: HTMLElement) {
   };
 
   const onTagEdit = () => {
+    holdUploadError = false;
     if (tagEditorHint) tagEditorHint.textContent = DEFAULT_TAG_HINT;
     if (sync.isConflict()) {
       setState("dirty", "未保存", "这一版在别处改过");
@@ -990,7 +999,12 @@ function start(root: HTMLElement) {
     onRevision: (value) => {
       root.dataset.revision = String(value);
     },
-    onState: (state, text, title) => setState(state, text, title),
+    onState: (state, text, title) => {
+      // After an upload failure is shown, let that reason stay visible until the
+      // next user edit or upload instead of letting a late save overwrite it.
+      if (holdUploadError) return;
+      setState(state, text, title);
+    },
     onConflict: (data) => showConflict(data),
     onHideConflict: () => hideConflict(),
     onTagsChanged: () => {
