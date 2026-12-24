@@ -878,9 +878,14 @@ type editorNote struct {
 }
 
 type editorPageData struct {
-	Title string
-	Nonce string
-	Note  editorNote
+	Title          string
+	Nonce          string
+	Note           editorNote
+	UploadExts     string
+	UploadMaxMB    int
+	UploadAccept   string
+	UploadTitle    string
+	UploadDisabled bool
 }
 
 func (s *Server) handleEditorPage(w http.ResponseWriter, r *http.Request) {
@@ -946,9 +951,20 @@ func (s *Server) handleEditorPage(w http.ResponseWriter, r *http.Request) {
 
 	state := s.noteRenderState(ctx, id, doc.Front.Revision)
 	title := displayTitle(doc.Front.Title)
+	policy := s.uploadPolicy(ctx)
+	exts := strings.Join(policy.Extensions, " ")
+	uploadTitle := "附件上传已关闭"
+	if len(policy.Extensions) > 0 {
+		uploadTitle = "上传文件（" + exts + "）"
+	}
 	writePage(w, http.StatusOK, "editor", fmt.Sprintf(appCSP, nonce), editorPageData{
-		Title: title + " · 笔记",
-		Nonce: nonce,
+		Title:          title + " · 笔记",
+		Nonce:          nonce,
+		UploadExts:     exts,
+		UploadMaxMB:    policy.MaxMB(),
+		UploadAccept:   policy.Accept(),
+		UploadTitle:    uploadTitle,
+		UploadDisabled: len(policy.Extensions) == 0,
 		Note: editorNote{
 			ID:            id,
 			Title:         doc.Front.Title,

@@ -1,6 +1,7 @@
 package httpapi_test
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -8,6 +9,8 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+
+	"notebook/internal/upload"
 )
 
 // nonceFromBody pulls the per-response nonce out of the page so the CSP header
@@ -254,6 +257,59 @@ func TestListAndEditorPages(t *testing.T) {
 	}
 	if strings.Contains(body, "<script>") {
 		t.Fatalf("editor page must not use inline scripts")
+	}
+}
+
+func TestEditorPageShowsUploadPolicy(t *testing.T) {
+	e := newTestServer(t)
+	alice := e.newUser("alice", "pw", "")
+	n := e.createNote(alice, "笔记", "body")
+	raw, err := upload.Encode(upload.Policy{Extensions: []string{"pdf", "doc"}, MaxBytes: 1 << 20})
+	if err != nil {
+		t.Fatalf("Encode: %v", err)
+	}
+	if err := e.DB.SetSetting(context.Background(), upload.SettingKey, raw); err != nil {
+		t.Fatalf("SetSetting: %v", err)
+	}
+	rec := serveAs(e, alice, http.MethodGet, "/edit/"+n.ID)
+	body := rec.Body.String()
+	for _, want := range []string{
+		`data-upload-exts="pdf doc"`,
+		`data-upload-max-mb="1"`,
+		`id="upload-file"`,
+		`id="upload-input"`,
+		`accept=".pdf,.doc"`,
+		`title="上传文件（pdf doc）"`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("editor page missing %q", want)
+		}
+	}
+}
+
+func TestEditorPageWithEmptyUploadPolicy(t *testing.T) {
+	e := newTestServer(t)
+	alice := e.newUser("alice", "pw", "")
+	n := e.createNote(alice, "笔记", "body")
+	raw, err := upload.Encode(upload.Policy{Extensions: []string{}, MaxBytes: 10 << 20})
+	if err != nil {
+		t.Fatalf("Encode: %v", err)
+	}
+	if err := e.DB.SetSetting(context.Background(), upload.SettingKey, raw); err != nil {
+		t.Fatalf("SetSetting: %v", err)
+	}
+	rec := serveAs(e, alice, http.MethodGet, "/edit/"+n.ID)
+	body := rec.Body.String()
+	for _, want := range []string{
+		`data-upload-exts=""`,
+		`data-upload-max-mb="10"`,
+		`accept=""`,
+		`title="附件上传已关闭"`,
+		`disabled`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("editor page missing %q", want)
+		}
 	}
 }
 
