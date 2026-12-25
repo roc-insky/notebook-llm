@@ -1327,6 +1327,182 @@ func TestRecoverPendingRemovesStaleLog(t *testing.T) {
 	}
 }
 
+// TestRecoverPendingDBReadyWithoutSnapshot completes a db_ready swap after the
+// snapshot directory is gone. A db_ready journal never reads the snapshot, so
+// its disappearance must not block recovery.
+func TestRecoverPendingDBReadyWithoutSnapshot(t *testing.T) {
+	ctx := context.Background()
+	dsn := testpg.DSN(t)
+	parent := t.TempDir()
+	target := filepath.Join(parent, "data")
+	backupDir := filepath.Join(parent, "data.bak-20260101T000000Z")
+	stageDir := filepath.Join(parent, ".notebook-restore-nosnap")
+	if err := os.MkdirAll(backupDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(backupDir, "old.txt"), []byte("old"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	docID := note.NewID()
+	writeTestNote(t, stageDir, docID, 1, nil, "restored body")
+	if err := writeRestoreLog(target, RestoreLog{
+		Phase:     RestorePhaseDBReady,
+		DataDir:   target,
+		Snapshot:  filepath.Join(parent, "snapshot-gone"),
+		StageDir:  stageDir,
+		BackupDir: backupDir,
+	}); err != nil {
+		t.Fatalf("write restore log: %v", err)
+	}
+	if err := RecoverPending(ctx, config.Config{DataDir: target, DatabaseURL: dsn}); err != nil {
+		t.Fatalf("RecoverPending: %v", err)
+	}
+	notePath := filepath.Join(target, "notes", testUser, docID, "note.md")
+	if _, err := os.Stat(notePath); err != nil {
+		t.Fatalf("recovered note.md: %v", err)
+	}
+	if b, err := os.ReadFile(filepath.Join(backupDir, "old.txt")); err != nil || string(b) != "old" {
+		t.Fatalf("backup tree disturbed: %q, %v", b, err)
+	}
+	if _, err := os.Stat(restoreLogPath(target)); !os.IsNotExist(err) {
+		t.Fatalf("restore log still present: %v", err)
+	}
+	if _, err := os.Stat(stageDir); !os.IsNotExist(err) {
+		t.Fatalf("stage still present: %v", err)
+	}
+}
+
+// TestRecoverPendingStaleLogWithoutSnapshot removes a stale db_ready journal
+// whose swap already happened even though the snapshot directory is gone.
+func TestRecoverPendingStaleLogWithoutSnapshot(t *testing.T) {
+	ctx := context.Background()
+	dsn := testpg.DSN(t)
+	parent := t.TempDir()
+	target := filepath.Join(parent, "data")
+	if err := os.MkdirAll(target, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	marker := filepath.Join(target, "marker.txt")
+	if err := os.WriteFile(marker, []byte("live"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeRestoreLog(target, RestoreLog{
+		Phase:    RestorePhaseDBReady,
+		DataDir:  target,
+		Snapshot: filepath.Join(parent, "snapshot-gone"),
+		StageDir: filepath.Join(parent, ".notebook-restore-gone"),
+	}); err != nil {
+		t.Fatalf("write restore log: %v", err)
+	}
+	if err := RecoverPending(ctx, config.Config{DataDir: target, DatabaseURL: dsn}); err != nil {
+		t.Fatalf("RecoverPending: %v", err)
+	}
+	if _, err := os.Stat(restoreLogPath(target)); !os.IsNotExist(err) {
+		t.Fatalf("stale restore log still present: %v", err)
+	}
+	if b, err := os.ReadFile(marker); err != nil || string(b) != "live" {
+		t.Fatalf("data dir disturbed: %q, %v", b, err)
+	}
+}
+
+// TestRecoverPendingAcceptsSymlinkBackup completes a db_ready swap where the
+// old data directory was a symlink, so the renamed backup is a symlink too.
+func TestRecoverPendingAcceptsSymlinkBackup(t *testing.T) {
+	ctx := context.Background()
+	dsn := testpg.DSN(t)
+	parent := t.TempDir()
+	target := filepath.Join(parent, "data")
+	oldTree := filepath.Join(parent, "old-tree")
+	backupDir := filepath.Join(parent, "data.bak-20260101T000000Z")
+	stageDir := filepath.Join(parent, ".notebook-restore-linkbackup")
+	if err := os.MkdirAll(oldTree, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(oldTree, "old.txt"), []byte("old"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(oldTree, backupDir); err != nil {
+		t.Fatal(err)
+	}
+	docID := note.NewID()
+	writeTestNote(t, stageDir, docID, 1, nil, "restored body")
+	if err := writeRestoreLog(target, RestoreLog{
+		Phase:     RestorePhaseDBReady,
+		DataDir:   target,
+		Snapshot:  filepath.Join(parent, "snapshot-gone"),
+		StageDir:  stageDir,
+		BackupDir: backupDir,
+	}); err != nil {
+		t.Fatalf("write restore log: %v", err)
+	}
+	if err := RecoverPending(ctx, config.Config{DataDir: target, DatabaseURL: dsn}); err != nil {
+		t.Fatalf("RecoverPending: %v", err)
+	}
+	notePath := filepath.Join(target, "notes", testUser, docID, "note.md")
+	if _, err := os.Stat(notePath); err != nil {
+		t.Fatalf("recovered note.md: %v", err)
+	}
+	if b, err := os.ReadFile(filepath.Join(backupDir, "old.txt")); err != nil || string(b) != "old" {
+		t.Fatalf("symlink backup tree disturbed: %q, %v", b, err)
+	}
+	if info, err := os.Lstat(backupDir); err != nil || info.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("backup is no longer the moved symlink: %v, %v", info, err)
+	}
+	if _, err := os.Stat(restoreLogPath(target)); !os.IsNotExist(err) {
+		t.Fatalf("restore log still present: %v", err)
+	}
+}
+
+// TestRestoreInitialJournalSyncFailureCleansUp simulates the journal parent
+// fsync failing after the journal was renamed into place, before any database
+// work. The journal and stage must be removed and the old tree and database
+// left untouched.
+func TestRestoreInitialJournalSyncFailureCleansUp(t *testing.T) {
+	ctx := context.Background()
+	dir, dsn, liveFiles := newDataset(t)
+	snap, err := Create(ctx, config.Config{DataDir: dir, DatabaseURL: dsn})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	liveID := filepath.Base(filepath.Dir(liveFiles[0]))
+	updateNoteTitle(t, dsn, liveID, "changed after snapshot")
+
+	syncErr := errors.New("simulated restore log directory sync failure")
+	origSync := restoreLogDirSync
+	restoreLogDirSync = func(string) error { return syncErr }
+	t.Cleanup(func() { restoreLogDirSync = origSync })
+
+	parent := t.TempDir()
+	target := filepath.Join(parent, "data")
+	if err := os.MkdirAll(target, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	marker := filepath.Join(target, "old.txt")
+	if err := os.WriteFile(marker, []byte("old"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	err = RestoreWithOptions(ctx, config.Config{DataDir: target, DatabaseURL: dsn}, snap.Path, RestoreOptions{Force: true})
+	if !errors.Is(err, syncErr) {
+		t.Fatalf("RestoreWithOptions = %v, want journal sync error", err)
+	}
+	if got := noteTitle(t, dsn, liveID); got != "changed after snapshot" {
+		t.Fatalf("database changed by failed restore: title = %q", got)
+	}
+	if b, err := os.ReadFile(marker); err != nil || string(b) != "old" {
+		t.Fatalf("old data dir disturbed: %q, %v", b, err)
+	}
+	if _, err := os.Stat(restoreLogPath(target)); !os.IsNotExist(err) {
+		t.Fatalf("restore log left behind: %v", err)
+	}
+	entries, err := os.ReadDir(parent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 || entries[0].Name() != "data" {
+		t.Fatalf("parent entries after failed restore = %v, want only data", entries)
+	}
+}
+
 // TestRecoverPendingResumesDBRestoring builds the state left by a crash while
 // the database was still being restored (data directory missing, stage present,
 // journal db_restoring). Recovery redoes the database restore and installs the
@@ -1729,9 +1905,24 @@ func TestRecoverPendingRejectsMalformedJournal(t *testing.T) {
 			want: "does not match",
 		},
 		{
+			name: "backup is a symlink to a file",
+			build: func(t *testing.T, parent, target, stageDir, snapshotDir string) RestoreLog {
+				file := filepath.Join(parent, "not-a-dir")
+				if err := os.WriteFile(file, []byte("x"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				link := filepath.Join(parent, "data.bak-20260101T000000Z")
+				if err := os.Symlink(file, link); err != nil {
+					t.Fatal(err)
+				}
+				return RestoreLog{Phase: RestorePhaseDBReady, DataDir: target, Snapshot: snapshotDir, StageDir: stageDir, BackupDir: link}
+			},
+			want: "is not a directory",
+		},
+		{
 			name: "snapshot is missing",
 			build: func(t *testing.T, parent, target, stageDir, snapshotDir string) RestoreLog {
-				return RestoreLog{Phase: RestorePhaseDBReady, DataDir: target, Snapshot: filepath.Join(parent, "missing-snapshot"), StageDir: stageDir}
+				return RestoreLog{Phase: RestorePhaseDBRestoring, DataDir: target, Snapshot: filepath.Join(parent, "missing-snapshot"), StageDir: stageDir}
 			},
 			want: "missing-snapshot",
 		},
@@ -1742,7 +1933,7 @@ func TestRecoverPendingRejectsMalformedJournal(t *testing.T) {
 				if err := os.Symlink(snapshotDir, link); err != nil {
 					t.Fatal(err)
 				}
-				return RestoreLog{Phase: RestorePhaseDBReady, DataDir: target, Snapshot: link, StageDir: stageDir}
+				return RestoreLog{Phase: RestorePhaseDBRestoring, DataDir: target, Snapshot: link, StageDir: stageDir}
 			},
 			want: "is a symlink",
 		},
@@ -1753,14 +1944,14 @@ func TestRecoverPendingRejectsMalformedJournal(t *testing.T) {
 				if err := os.WriteFile(file, []byte("x"), 0o600); err != nil {
 					t.Fatal(err)
 				}
-				return RestoreLog{Phase: RestorePhaseDBReady, DataDir: target, Snapshot: file, StageDir: stageDir}
+				return RestoreLog{Phase: RestorePhaseDBRestoring, DataDir: target, Snapshot: file, StageDir: stageDir}
 			},
 			want: "is not a directory",
 		},
 		{
 			name: "snapshot is relative",
 			build: func(t *testing.T, parent, target, stageDir, snapshotDir string) RestoreLog {
-				return RestoreLog{Phase: RestorePhaseDBReady, DataDir: target, Snapshot: "relative/snapshot", StageDir: stageDir}
+				return RestoreLog{Phase: RestorePhaseDBRestoring, DataDir: target, Snapshot: "relative/snapshot", StageDir: stageDir}
 			},
 			want: "not a clean absolute path",
 		},

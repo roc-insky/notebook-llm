@@ -177,7 +177,10 @@ func RestoreWithOptions(ctx context.Context, cfg config.Config, snapshotPath str
 		BackupDir: backupPath,
 	}
 	if err := writeRestoreLog(dataDir, logEntry); err != nil {
-		return err
+		// The journal may already be installed when its directory sync fails.
+		// Remove it (and the stage) so a journal never outlives its stage
+		// before the database was touched.
+		return abortRestore(dataDir, err)
 	}
 	if err := callRestoreHook(RestorePhaseDBRestoring); err != nil {
 		return abortRestore(dataDir, err)

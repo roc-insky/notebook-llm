@@ -53,6 +53,11 @@ type RestoreLog struct {
 // to fail at a chosen point; production never sets it.
 var restorePhaseHook func(phase string) error
 
+// restoreLogDirSync fsyncs the directory holding the journal after the journal
+// is renamed into place. Tests replace it to exercise a failure after the
+// rename; production uses syncDir.
+var restoreLogDirSync = syncDir
+
 func restoreLogPath(dataDir string) string {
 	return dataDir + restoreLogSuffix
 }
@@ -104,7 +109,7 @@ func writeRestoreLog(dataDir string, l RestoreLog) error {
 	// The journal must survive a power loss once the database commit has
 	// happened, otherwise a restored database could be paired with the old
 	// note tree and no recovery record.
-	if err := syncDir(filepath.Dir(path)); err != nil {
+	if err := restoreLogDirSync(filepath.Dir(path)); err != nil {
 		return fmt.Errorf("restore: sync restore log directory: %w", err)
 	}
 	return nil
@@ -142,19 +147,24 @@ func readRestoreLog(dataDir string) (*RestoreLog, error) {
 
 // validateRestoreLogPaths checks every path in a journal before recovery uses
 // it. Recovery moves and deletes directories, so a journal may only name the
-// data directory's own staging and backup siblings and a real snapshot
-// directory. Validation is read-only and never creates anything.
+// data directory's own staging and backup siblings. The snapshot is only read
+// when recovery re-runs the database restore (db_restoring); a db_ready or
+// stale journal never touches it, so its directory may already be gone.
+// Validation is read-only and never creates anything.
 func validateRestoreLogPaths(dataDir string, l *RestoreLog) error {
 	if strings.TrimSpace(l.StageDir) == "" || strings.TrimSpace(l.Snapshot) == "" {
 		return errors.New("restore: restore log is incomplete")
 	}
 	stagePrefix := restoreStagePrefix
-	if err := validateLogSibling(dataDir, l.StageDir, stagePrefix, "staging dir"); err != nil {
+	if err := validateLogSibling(dataDir, l.StageDir, stagePrefix, "staging dir", false); err != nil {
 		return err
 	}
 	if l.BackupDir != "" {
 		backupPrefix := filepath.Base(dataDir) + ".bak-"
-		if err := validateLogSibling(dataDir, l.BackupDir, backupPrefix, "backup dir"); err != nil {
+		// The backup is the old data directory moved aside. Restoring into a
+		// symlinked data directory moves that symlink, so a symlink backup is
+		// a valid crash state as long as it resolves to a directory.
+		if err := validateLogSibling(dataDir, l.BackupDir, backupPrefix, "backup dir", true); err != nil {
 			return err
 		}
 		if l.BackupDir == l.StageDir {
@@ -163,6 +173,9 @@ func validateRestoreLogPaths(dataDir string, l *RestoreLog) error {
 	}
 	if !filepath.IsAbs(l.Snapshot) || filepath.Clean(l.Snapshot) != l.Snapshot {
 		return fmt.Errorf("restore: restore log snapshot %q is not a clean absolute path", l.Snapshot)
+	}
+	if l.Phase != RestorePhaseDBRestoring {
+		return nil
 	}
 	info, err := os.Lstat(l.Snapshot)
 	if err != nil {
@@ -179,8 +192,9 @@ func validateRestoreLogPaths(dataDir string, l *RestoreLog) error {
 
 // validateLogSibling requires path to be a direct sibling of dataDir whose
 // base name starts with prefix and continues with something. An existing path
-// must be a real directory, not a symlink.
-func validateLogSibling(dataDir, path, prefix, label string) error {
+// must be a directory, not a symlink, unless allowSymlink is set (a backup
+// that is itself the moved symlinked data directory).
+func validateLogSibling(dataDir, path, prefix, label string, allowSymlink bool) error {
 	if !filepath.IsAbs(path) || filepath.Clean(path) != path {
 		return fmt.Errorf("restore: restore log %s %q is not a clean absolute path", label, path)
 	}
@@ -202,7 +216,13 @@ func validateLogSibling(dataDir, path, prefix, label string) error {
 		return fmt.Errorf("restore: inspect restore log %s %s: %w", label, path, err)
 	}
 	if info.Mode()&os.ModeSymlink != 0 {
-		return fmt.Errorf("restore: restore log %s %s is a symlink", label, path)
+		if !allowSymlink {
+			return fmt.Errorf("restore: restore log %s %s is a symlink", label, path)
+		}
+		info, err = os.Stat(path)
+		if err != nil {
+			return fmt.Errorf("restore: inspect restore log %s %s: %w", label, path, err)
+		}
 	}
 	if !info.IsDir() {
 		return fmt.Errorf("restore: restore log %s %s is not a directory", label, path)
