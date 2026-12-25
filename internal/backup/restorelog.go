@@ -58,9 +58,18 @@ var restorePhaseHook func(phase string) error
 // rename; production uses syncDir.
 var restoreLogDirSync = syncDir
 
+// restoreLogRemove is the file-removal step of removeRestoreLog. Tests replace
+// it to simulate a journal that cannot be removed.
+var restoreLogRemove = os.Remove
+
 func restoreLogPath(dataDir string) string {
 	return dataDir + restoreLogSuffix
 }
+
+// ErrPendingRestore reports that a restore journal exists for the data
+// directory. A caller holding the data lock that finds one must release the
+// lock and recover it instead of proceeding on the half-restored tree.
+var ErrPendingRestore = errors.New("restore: a pending restore journal exists")
 
 // PendingRestore reports whether an interrupted restore left a journal beside
 // dataDir. It does not take the data lock and never creates anything.
@@ -232,7 +241,7 @@ func validateLogSibling(dataDir, path, prefix, label string, allowSymlink bool) 
 
 func removeRestoreLog(dataDir string) error {
 	path := restoreLogPath(dataDir)
-	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+	if err := restoreLogRemove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("restore: remove restore log: %w", err)
 	}
 	if err := syncDir(filepath.Dir(path)); err != nil {
@@ -241,10 +250,13 @@ func removeRestoreLog(dataDir string) error {
 	return nil
 }
 
-// abortRestore removes the journal and returns err. The caller's deferred
-// stage cleanup removes the staging directory.
-func abortRestore(dataDir string, err error) error {
+// abortRestore removes the journal and returns err. On success the caller's
+// deferred stage cleanup removes the staging directory. If the journal cannot
+// be removed, *cleanupStage is cleared: the journal still names the stage, so
+// deleting it would leave an unrecoverable pending restore.
+func abortRestore(dataDir string, err error, cleanupStage *bool) error {
 	if rmErr := removeRestoreLog(dataDir); rmErr != nil {
+		*cleanupStage = false
 		return fmt.Errorf("%w (also %v)", err, rmErr)
 	}
 	return err

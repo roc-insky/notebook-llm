@@ -979,3 +979,96 @@ func TestMigrateSQLiteCommandRecoversPendingRestore(t *testing.T) {
 		t.Fatalf("migrate-sqlite stderr = %q, want migrate error", stderr.String())
 	}
 }
+
+// TestDataLockRechecksPendingRestoreAfterAcquire plants a pending restore
+// journal only after the command has taken the data lock. The command must
+// release the lock, recover the journal, and retry instead of proceeding on a
+// half-restored directory.
+func TestDataLockRechecksPendingRestoreAfterAcquire(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		args     func(dataDir, dsn string) []string
+		wantCode int
+	}{
+		{"backup", func(dataDir, dsn string) []string {
+			return []string{"backup", "-data", dataDir, "-db", dsn}
+		}, 0},
+		{"openStore", func(dataDir, dsn string) []string {
+			return []string{"user", "list", "-data", dataDir, "-db", dsn}
+		}, 0},
+		{"purge", func(dataDir, dsn string) []string {
+			return []string{"purge", "-data", dataDir, "-db", dsn, "-older-than", "0"}
+		}, 0},
+		{"migrate-sqlite", func(dataDir, dsn string) []string {
+			return []string{"migrate-sqlite", "-data", dataDir, "-db", dsn}
+		}, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dsn := testpg.DSN(t)
+			parent := t.TempDir()
+			dataDir, backupDir, _, noteRel := writePendingDBReadyRestore(t, parent)
+			journalPath := dataDir + ".restore.json"
+			saved, err := os.ReadFile(journalPath)
+			if err != nil {
+				t.Fatalf("read pending journal: %v", err)
+			}
+			if err := os.Remove(journalPath); err != nil {
+				t.Fatalf("remove pending journal: %v", err)
+			}
+
+			origHook := dataLockAcquiredHook
+			wrote := false
+			dataLockAcquiredHook = func() {
+				if wrote {
+					return
+				}
+				wrote = true
+				if err := os.WriteFile(journalPath, saved, 0o600); err != nil {
+					t.Fatalf("plant pending journal after lock: %v", err)
+				}
+			}
+			t.Cleanup(func() { dataLockAcquiredHook = origHook })
+
+			var stdout, stderr bytes.Buffer
+			code := run(tc.args(dataDir, dsn), &stdout, &stderr)
+			if code != tc.wantCode {
+				t.Fatalf("%s exit = %d, want %d (stderr %s)", tc.name, code, tc.wantCode, stderr.String())
+			}
+			if !wrote {
+				t.Fatal("data lock hook never ran")
+			}
+			assertPendingRestoreCompleted(t, dataDir, backupDir, noteRel)
+		})
+	}
+}
+
+// TestRestoreCommandRetriesAfterPendingRestore checks the restore command's
+// retry when RestoreWithOptions finds a journal that appeared after the
+// command's initial pending check.
+func TestRestoreCommandRetriesAfterPendingRestore(t *testing.T) {
+	dsn := testpg.DSN(t)
+	origRestore := restoreWithOptions
+	calls := 0
+	restoreWithOptions = func(ctx context.Context, cfg config.Config, snapshot string, opts backup.RestoreOptions) error {
+		calls++
+		if calls == 1 {
+			return backup.ErrPendingRestore
+		}
+		return nil
+	}
+	t.Cleanup(func() { restoreWithOptions = origRestore })
+
+	parent := t.TempDir()
+	dataDir := filepath.Join(parent, "data")
+	var stdout, stderr bytes.Buffer
+	code := run([]string{"restore", "-data", dataDir, "-db", dsn, filepath.Join(parent, "snapshot")}, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("restore exit = %d, want 0 (stderr %s)", code, stderr.String())
+	}
+	if calls != 2 {
+		t.Fatalf("restore attempts = %d, want 2", calls)
+	}
+	if !strings.Contains(stdout.String(), "restored ") {
+		t.Fatalf("restore stdout = %q, want restored line", stdout.String())
+	}
+}

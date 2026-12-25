@@ -122,8 +122,11 @@ var migrations = [][]string{
 		)`,
 		`CREATE INDEX IF NOT EXISTS idx_share_links_note ON share_links(user_id, note_id)`,
 		`CREATE INDEX IF NOT EXISTS idx_share_links_expires ON share_links(expires_at)`,
-		// Per-account tag catalog and the derived note-tag index. tags is
-		// durable account data; note_tags is rebuilt from note.md like notes.
+		// Per-account tag catalog and note-tag relations. Both tables are
+		// authoritative relational data: tags survive as account data and
+		// note_tags holds the current tags for each note (note.md carries only
+		// content; a tag-bearing write updates these rows atomically with the
+		// note index row).
 		// The composite foreign keys keep a relation's owner in step with its
 		// tag and note; deleting a tag cascades its links, while deleting a
 		// note with relations is refused (the caller deletes the relations

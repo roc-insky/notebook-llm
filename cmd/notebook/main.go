@@ -119,28 +119,9 @@ func serve(args []string, stdout, stderr io.Writer) int {
 	// first one's in-flight render. A pending restore journal is completed
 	// before the lock is held, because recovery takes its own lock and may be
 	// resuming a swap that left the data directory missing.
-	var lock *datalock.Lock
-	for {
-		if err := ensureNoPendingRestore(ctx, cfg); err != nil {
-			return failf(stderr, "%v", err)
-		}
-		lock, err = datalock.Acquire(cfg.DataDir)
-		if err != nil {
-			return failf(stderr, "%v", err)
-		}
-		pending, err := backup.PendingRestore(cfg.DataDir)
-		if err != nil {
-			_ = lock.Close()
-			return failf(stderr, "%v", err)
-		}
-		if !pending {
-			break
-		}
-		// A restore started between the journal check and taking the lock won
-		// the race; release the lock and recover before trying again.
-		if err := lock.Close(); err != nil {
-			return failf(stderr, "release data lock: %v", err)
-		}
+	lock, err := acquireDataLock(ctx, cfg)
+	if err != nil {
+		return failf(stderr, "%v", err)
 	}
 	defer lock.Close()
 	db, err := store.OpenWithOptions(cfg.DatabaseURL, store.Options{MaxOpenConns: cfg.DBMaxConns})
@@ -263,6 +244,43 @@ func (h *storeHandle) Close() error {
 	return err
 }
 
+// dataLockAcquiredHook, when non-nil, runs after the data lock is acquired and
+// before the pending-restore re-check. Tests use it to simulate a restore that
+// crashed and released its lock in the check/acquire window.
+var dataLockAcquiredHook func()
+
+// acquireDataLock completes any pending restore and takes the exclusive
+// data-directory lock. The pending check is repeated after the lock is held:
+// a restore can crash between the first check and the acquire, and acting on
+// the half-restored tree is exactly what the journal exists to prevent.
+func acquireDataLock(ctx context.Context, cfg config.Config) (*datalock.Lock, error) {
+	for {
+		if err := ensureNoPendingRestore(ctx, cfg); err != nil {
+			return nil, err
+		}
+		lock, err := datalock.Acquire(cfg.DataDir)
+		if err != nil {
+			return nil, err
+		}
+		if dataLockAcquiredHook != nil {
+			dataLockAcquiredHook()
+		}
+		pending, err := backup.PendingRestore(cfg.DataDir)
+		if err != nil {
+			_ = lock.Close()
+			return nil, err
+		}
+		if !pending {
+			return lock, nil
+		}
+		// A restore started between the journal check and taking the lock won
+		// the race; release the lock and recover before trying again.
+		if err := lock.Close(); err != nil {
+			return nil, fmt.Errorf("release data lock: %w", err)
+		}
+	}
+}
+
 // ensureNoPendingRestore completes an interrupted restore before the caller
 // takes the data-directory lock. Recovery takes its own lock on the directory
 // it operates on, so callers must not already hold the data lock.
@@ -301,11 +319,9 @@ func openStore(cfg config.Config) (*storeHandle, error) {
 		return nil, errors.New("database URL required: pass -db or set NOTEBOOK_DATABASE_URL")
 	}
 	// Finish any interrupted restore before taking the lock: its journal owns
-	// the data directory until the database and the tree agree again.
-	if err := ensureNoPendingRestore(context.Background(), cfg); err != nil {
-		return nil, err
-	}
-	lock, err := datalock.Acquire(cfg.DataDir)
+	// the data directory until the database and the tree agree again. The
+	// pending check is repeated under the lock to close the check/acquire race.
+	lock, err := acquireDataLock(context.Background(), cfg)
 	if err != nil {
 		return nil, err
 	}
@@ -611,13 +627,11 @@ func backupCmd(args []string, stdout, stderr io.Writer) int {
 		PGRestorePath: restoreTool,
 		PSQLPath:      psqlTool,
 	}
-	if err := ensureNoPendingRestore(context.Background(), cfg); err != nil {
-		return failf(stderr, "%v", err)
-	}
 	// pg_dump reads a consistent snapshot of the live database; holding the
 	// data-directory lock keeps a serve from writing notes into the tree at the
-	// same time.
-	lock, err := datalock.Acquire(*data)
+	// same time. acquireDataLock also closes the pending-restore check/acquire
+	// race by re-checking under the lock.
+	lock, err := acquireDataLock(context.Background(), cfg)
 	if err != nil {
 		return failf(stderr, "%v", err)
 	}
@@ -636,6 +650,9 @@ func backupCmd(args []string, stdout, stderr io.Writer) int {
 	}
 	return 0
 }
+
+// restoreWithOptions is a test seam for the restore command's retry loop.
+var restoreWithOptions = backup.RestoreWithOptions
 
 func restoreCmd(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("notebook restore", flag.ContinueOnError)
@@ -677,11 +694,21 @@ func restoreCmd(args []string, stdout, stderr io.Writer) int {
 		PGRestorePath: restoreTool,
 		PSQLPath:      psqlTool,
 	}
-	if err := ensureNoPendingRestore(context.Background(), cfg); err != nil {
-		return failf(stderr, "%v", err)
-	}
-	if err := backup.RestoreWithOptions(context.Background(), cfg, snap, backup.RestoreOptions{Force: *force}); err != nil {
-		return failf(stderr, "%v", err)
+	for {
+		if err := ensureNoPendingRestore(context.Background(), cfg); err != nil {
+			return failf(stderr, "%v", err)
+		}
+		err := restoreWithOptions(context.Background(), cfg, snap, backup.RestoreOptions{Force: *force})
+		if errors.Is(err, backup.ErrPendingRestore) {
+			// A restore crashed and released its lock between the pending
+			// check above and RestoreWithOptions taking the lock. Recover it
+			// and try this restore again.
+			continue
+		}
+		if err != nil {
+			return failf(stderr, "%v", err)
+		}
+		break
 	}
 	fmt.Fprintf(stdout, "restored %s from %s\n", *data, snap)
 	return 0
@@ -701,10 +728,7 @@ func purgeCmd(args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 	cfg := config.Config{DataDir: *data, DatabaseURL: *dsn}
-	if err := ensureNoPendingRestore(context.Background(), cfg); err != nil {
-		return failf(stderr, "%v", err)
-	}
-	lock, err := datalock.Acquire(*data)
+	lock, err := acquireDataLock(context.Background(), cfg)
 	if err != nil {
 		return failf(stderr, "%v", err)
 	}
@@ -762,10 +786,7 @@ func migrateSQLiteCmd(args []string, stdout, stderr io.Writer) int {
 		return failf(stderr, "database URL required: pass -db or set NOTEBOOK_DATABASE_URL")
 	}
 	cfg := config.Config{DataDir: *data, DatabaseURL: *dsn}
-	if err := ensureNoPendingRestore(context.Background(), cfg); err != nil {
-		return failf(stderr, "%v", err)
-	}
-	lock, err := datalock.Acquire(*data)
+	lock, err := acquireDataLock(context.Background(), cfg)
 	if err != nil {
 		return failf(stderr, "%v", err)
 	}

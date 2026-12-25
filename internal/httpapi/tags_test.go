@@ -2,6 +2,8 @@ package httpapi_test
 
 import (
 	"bytes"
+	"context"
+	"errors"
 	"net/http"
 	"os"
 	"slices"
@@ -9,6 +11,7 @@ import (
 	"strings"
 	"testing"
 
+	"notebook/internal/httpapi"
 	"notebook/internal/note"
 	"notebook/internal/store"
 )
@@ -697,4 +700,102 @@ func TestNoteTagAPI(t *testing.T) {
 			t.Fatalf("filter work after restore = %v, want source", got)
 		}
 	})
+}
+
+func TestNoteTagSameNameRecreationDoesNotResurrectLinks(t *testing.T) {
+	e, alice, _, work, home, _ := tagFixture(t)
+
+	rec := serveAs(e, alice, http.MethodPost, "/api/notes", jsonBody(t, map[string]any{
+		"title": "both", "body": "alpha", "tagIds": []string{work.ID, home.ID},
+	}))
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create tagged note = %d %s", rec.Code, rec.Body.String())
+	}
+	tagged := decodeJSON[noteJSON](t, rec)
+	rec = serveAs(e, alice, http.MethodPost, "/api/notes", jsonBody(t, map[string]any{
+		"title": "only-work", "body": "beta", "tagIds": []string{work.ID},
+	}))
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create only-work note = %d %s", rec.Code, rec.Body.String())
+	}
+	onlyWork := decodeJSON[noteJSON](t, rec)
+
+	rec = serveAs(e, alice, http.MethodDelete, "/api/tags/"+work.ID)
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("delete tag = %d %s", rec.Code, rec.Body.String())
+	}
+	recreated := e.createTagAPI(alice, "Work")
+	if recreated.ID == work.ID {
+		t.Fatalf("recreated tag reused deleted id %q", work.ID)
+	}
+
+	// Links to the deleted ID stay gone: the new tag with the same name is a
+	// different row and must not adopt the old notes.
+	for _, tc := range []struct {
+		note noteJSON
+		want []string
+	}{
+		{tagged, []string{home.ID}},
+		{onlyWork, []string{}},
+	} {
+		rec = serveAs(e, alice, http.MethodGet, "/api/notes/"+tc.note.ID)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("read note %s = %d %s", tc.note.ID, rec.Code, rec.Body.String())
+		}
+		got := decodeJSON[noteJSON](t, rec)
+		if !slices.Equal(sortedIDs(got.TagIDs), sortedIDs(tc.want)) {
+			t.Fatalf("read note %s tagIds = %v, want %v", tc.note.ID, got.TagIDs, tc.want)
+		}
+		if stored := noteTagIDsOf(t, e, alice, tc.note.ID); !slices.Equal(sortedIDs(stored), sortedIDs(tc.want)) {
+			t.Fatalf("stored note %s tagIds = %v, want %v", tc.note.ID, stored, tc.want)
+		}
+	}
+	rec = serveAs(e, alice, http.MethodGet, "/api/notes?tag="+work.ID)
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("filter deleted tag = %d %s, want 404", rec.Code, rec.Body.String())
+	}
+	rec = serveAs(e, alice, http.MethodGet, "/api/notes?tag="+recreated.ID)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("filter recreated tag = %d %s, want 200", rec.Code, rec.Body.String())
+	}
+	if got := listIDs(decodeJSON[noteListJSON](t, rec).Items); len(got) != 0 {
+		t.Fatalf("recreated tag resurrected notes = %v, want none", got)
+	}
+}
+
+func TestNoteTagWriteResponseFallsBackToKnownIDsOnLookupFailure(t *testing.T) {
+	e, alice, _, work, home, _ := tagFixture(t)
+	restore := httpapi.SetNoteTagIDsAfterWriteForTest(func(ctx context.Context, db *store.DB, userID, noteID string) ([]string, error) {
+		return nil, errors.New("injected post-write lookup failure")
+	})
+	defer restore()
+
+	rec := serveAs(e, alice, http.MethodPost, "/api/notes", jsonBody(t, map[string]any{
+		"title": "tagged", "body": "alpha", "tagIds": []string{work.ID, home.ID},
+	}))
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create tagged note = %d %s", rec.Code, rec.Body.String())
+	}
+	created := decodeJSON[noteJSON](t, rec)
+	want := sortedIDs([]string{work.ID, home.ID})
+	if !slices.Equal(sortedIDs(created.TagIDs), want) {
+		t.Fatalf("create response tagIds = %v, want committed %v", created.TagIDs, want)
+	}
+	if stored := noteTagIDsOf(t, e, alice, created.ID); !slices.Equal(sortedIDs(stored), want) {
+		t.Fatalf("stored create tagIds = %v, want %v", stored, want)
+	}
+
+	rec = serveAs(e, alice, http.MethodPut, "/api/notes/"+created.ID, jsonBody(t, map[string]any{
+		"revision": created.Revision, "tagIds": []string{home.ID},
+	}))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("update tagged note = %d %s", rec.Code, rec.Body.String())
+	}
+	updated := decodeJSON[noteJSON](t, rec)
+	if !slices.Equal(updated.TagIDs, []string{home.ID}) {
+		t.Fatalf("update response tagIds = %v, want committed [%s]", updated.TagIDs, home.ID)
+	}
+	if stored := noteTagIDsOf(t, e, alice, created.ID); !slices.Equal(stored, []string{home.ID}) {
+		t.Fatalf("stored update tagIds = %v, want [%s]", stored, home.ID)
+	}
 }

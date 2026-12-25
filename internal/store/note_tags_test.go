@@ -101,6 +101,39 @@ func TestReplaceNoteTagsSemantics(t *testing.T) {
 	}
 }
 
+func TestReplaceNoteTagsMissingNoteIsNotFound(t *testing.T) {
+	db := openTestDB(t)
+	ctx := context.Background()
+	createTagTestUsers(t, db, "u-alice", "u-bob")
+	work, err := db.CreateTag(ctx, "u-alice", "Work")
+	if err != nil {
+		t.Fatal(err)
+	}
+	bobNote := taggedNoteFixture(t, db, "n-bob", "u-bob")
+
+	// A missing note, an empty tag set on a missing note, and another
+	// account's note all report ErrNotFound instead of leaking the raw
+	// foreign-key violation from the note_tags insert.
+	for _, tc := range []struct {
+		name string
+		user string
+		note string
+		tags []string
+	}{
+		{"missing note with tags", "u-alice", "01MISSING", []string{work.ID}},
+		{"missing note without tags", "u-alice", "01MISSING", nil},
+		{"other account's note", "u-alice", bobNote.ID, []string{work.ID}},
+	} {
+		err := db.ReplaceNoteTags(ctx, tc.user, tc.note, tc.tags)
+		if !errors.Is(err, store.ErrNotFound) {
+			t.Fatalf("%s: ReplaceNoteTags err = %v, want ErrNotFound", tc.name, err)
+		}
+		if got, err := db.NoteTagIDs(ctx, "u-alice", tc.note); err != nil || len(got) != 0 {
+			t.Fatalf("%s: NoteTagIDs = %v, %v; want empty", tc.name, got, err)
+		}
+	}
+}
+
 func TestUpsertNoteAtomicityAndLinkPreservation(t *testing.T) {
 	db := openTestDB(t)
 	ctx := context.Background()

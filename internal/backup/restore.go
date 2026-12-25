@@ -117,6 +117,18 @@ func RestoreWithOptions(ctx context.Context, cfg config.Config, snapshotPath str
 	}
 	defer oldLock.Close()
 
+	// A restore may have crashed between the caller's pending check and this
+	// lock being taken. Re-check under the lock: proceeding here would pair a
+	// fresh restore with a half-restored tree and journal. The caller releases
+	// the lock (via this return) and recovers before retrying.
+	pending, err := PendingRestore(dataDir)
+	if err != nil {
+		return fmt.Errorf("restore: %w", err)
+	}
+	if pending {
+		return fmt.Errorf("%w: %s", ErrPendingRestore, restoreLogPath(dataDir))
+	}
+
 	// Stage verified copies next to the data directory. The current tree stays
 	// untouched until the stage is complete and verified.
 	if err := os.MkdirAll(filepath.Dir(dataDir), 0o755); err != nil {
@@ -180,13 +192,13 @@ func RestoreWithOptions(ctx context.Context, cfg config.Config, snapshotPath str
 		// The journal may already be installed when its directory sync fails.
 		// Remove it (and the stage) so a journal never outlives its stage
 		// before the database was touched.
-		return abortRestore(dataDir, err)
+		return abortRestore(dataDir, err, &cleanupStage)
 	}
 	if err := callRestoreHook(RestorePhaseDBRestoring); err != nil {
-		return abortRestore(dataDir, err)
+		return abortRestore(dataDir, err, &cleanupStage)
 	}
 	if err := restoreCommit(ctx, cfg, filepath.Join(stage, dbMemberName), stage, restoreTool, psqlTool); err != nil {
-		return abortRestore(dataDir, err)
+		return abortRestore(dataDir, err, &cleanupStage)
 	}
 	// The database is committed from here on. Any failure keeps the journal
 	// and the stage so the next start can finish the restore; the old tree is

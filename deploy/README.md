@@ -168,8 +168,11 @@ notebook migrate-sqlite -data /home/ubuntu/notebook-data -db "$NOTEBOOK_DATABASE
 `audit_log`、`notes`、`share_links`、`tags`、`note_tags`、`tag_share_links`、`settings`
 都没有数据；另有 `schema_migrations` 记录 schema 版本），在一个事务里写入全部表、
 校验计数和关键字段；提交之后，再把 `notes/` 与 `trash/` 里 `note.md` 的旧 `tagIds`
-去掉（不改 revision、标题和正文），最后把旧库改名为
-`notebook.db.migrated-<UTC 时间戳>` 并删除 `-wal`/`-shm`。目标非空（任一业务表有行）
+去掉（不改 revision、标题和正文），最后把旧库和它的 SQLite sidecar 一起改名为
+`notebook.db.migrated-<UTC 时间戳>`（`-wal`/`-shm` 分别改名为
+`notebook.db.migrated-<UTC 时间戳>-wal` 和 `-shm`，不会删除）。`-wal` 可能包含尚未
+checkpoint 进主库的已提交数据，归档时必须和主库放在一起；三个文件保持同一前缀才能在
+回滚时被 SQLite 一致地打开。目标非空（任一业务表有行）
 时直接拒绝，不改笔记文件、不改旧库；数据库 schema 比当前二进制新时也会拒绝，旧的
 空 schema 会先由命令升级到当前版本再迁移。
 
@@ -222,7 +225,8 @@ runuser -u ubuntu -- bash -c \
   被丢弃的关联；
 - `missing_note_files`：旧库里有 `notes` 行、且至少有一条旧 `note_tags` 关联，但数据目录里找不到 `note.md` 的笔记；没有旧关联的缺失笔记不会出现在摘要里；
 - `stripped_files`：清掉了 `tagIds` 的笔记文件数；
-- `archive:`：旧库被改名后的路径（没有可归档的库时可能显示 `-`）。
+- `archive:`：旧库被改名后的主库路径（没有可归档的库时可能显示 `-`）；同目录下
+  同前缀的 `-wal`/`-shm` 是随主库一起归档的 sidecar。
 
 **不要忽略 `dropped:` 或 `missing_note:` 行。** 摘要不会列出没有旧关联的缺失笔记，迁移前应另行核对旧库 `notes` 行与数据目录里的 `note.md`。迁移失败时先不要启动新服务，也不要
 删除旧二进制和迁移前快照。如果失败发生在数据库提交之前，PostgreSQL 事务回滚，SQLite
@@ -291,6 +295,11 @@ runuser -u ubuntu -- /opt/notebook/notebook-pre-pg restore \
 多出来的环境变量对旧二进制也无影响，但建议一起换回以免混淆。
 
 回滚完成、旧服务确认正常后，重新启用备份定时器：`svc enable --now notebook-backup.timer`（等价于 `systemctl --user enable --now notebook-backup.timer`）。
+
+如果不用迁移前快照、而是直接用 `notebook.db.migrated-<UTC 时间戳>` 归档恢复旧版本，
+必须把主库和同前缀的 `-wal`/`-shm` **三个文件一起**复制回数据目录并恢复为
+`notebook.db`、`notebook.db-wal`、`notebook.db-shm` 的名称；只拷主库会丢掉只在 WAL
+里的已提交数据。
 
 回滚**不会**清理已经写进 PostgreSQL 的数据。下次重试迁移时，目标库必须重新变空：
 删掉并重建数据库（`DROP DATABASE notebook; CREATE DATABASE notebook OWNER notebook;`），

@@ -227,7 +227,8 @@ func normalizeTagIDs(tagIDs []string) []string {
 // ReplaceNoteTags makes noteID's note_tags links exactly tagIDs for userID.
 // The set is deduped and sorted; links not in the set are deleted, and only
 // IDs present in userID's catalog are inserted: unknown IDs and IDs belonging
-// to another account are ignored rather than rejected.
+// to another account are ignored rather than rejected. A noteID that does not
+// exist for userID returns ErrNotFound.
 func (db *DB) ReplaceNoteTags(ctx context.Context, userID, noteID string, tagIDs []string) error {
 	if userID == "" || noteID == "" {
 		return errors.New("store: replace note tags: user id and note id are required")
@@ -237,6 +238,15 @@ func (db *DB) ReplaceNoteTags(ctx context.Context, userID, noteID string, tagIDs
 		return fmt.Errorf("store: replace note tags for %q: %w", noteID, err)
 	}
 	defer tx.Rollback()
+	var noteExists bool
+	if err := tx.QueryRowContext(ctx,
+		"SELECT EXISTS (SELECT 1 FROM notes WHERE id = $1 AND user_id = $2)",
+		noteID, userID).Scan(&noteExists); err != nil {
+		return fmt.Errorf("store: replace note tags for %q: %w", noteID, err)
+	}
+	if !noteExists {
+		return fmt.Errorf("%w: note %q", ErrNotFound, noteID)
+	}
 	if err := replaceNoteTags(ctx, tx, noteID, userID, tagIDs); err != nil {
 		return fmt.Errorf("store: replace note tags for %q: %w", noteID, err)
 	}

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"testing"
 
 	"notebook/internal/config"
@@ -46,7 +47,7 @@ func TestNoteMutationResponseTagLookupFailure(t *testing.T) {
 		}
 
 		rec := httptest.NewRecorder()
-		srv.writeNoteMutationResponse(rec, httptest.NewRequest(http.MethodPost, "/api/notes", nil), http.StatusCreated, doc)
+		srv.writeNoteMutationResponse(rec, httptest.NewRequest(http.MethodPost, "/api/notes", nil), http.StatusCreated, doc, nil)
 		if rec.Code != http.StatusCreated {
 			t.Fatalf("mutation response = %d %s, want 201", rec.Code, rec.Body.String())
 		}
@@ -65,6 +66,35 @@ func TestNoteMutationResponseTagLookupFailure(t *testing.T) {
 		srv.writeNoteResponse(rec, httptest.NewRequest(http.MethodGet, "/api/notes/n1", nil), http.StatusOK, doc)
 		if rec.Code != http.StatusInternalServerError {
 			t.Fatalf("GET response = %d %s, want 500", rec.Code, rec.Body.String())
+		}
+	})
+
+	t.Run("known tag ids survive lookup failure", func(t *testing.T) {
+		srv, db := newNoteResponseTestServer(t)
+		if err := db.Close(); err != nil {
+			t.Fatalf("close db: %v", err)
+		}
+		doc := note.Doc{
+			Front: note.Front{
+				ID:       "n2",
+				Title:    "Note",
+				Owner:    "u1",
+				Revision: 3,
+			},
+			Body: "committed body",
+		}
+		known := []string{"tag-a", "tag-b"}
+		rec := httptest.NewRecorder()
+		srv.writeNoteMutationResponse(rec, httptest.NewRequest(http.MethodPut, "/api/notes/"+doc.Front.ID, nil), http.StatusOK, doc, known)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("mutation response = %d %s, want 200", rec.Code, rec.Body.String())
+		}
+		payload := decodeNotePayload(t, rec)
+		if !slices.Equal(payload.TagIDs, known) {
+			t.Fatalf("mutation tagIds = %#v, want known %#v", payload.TagIDs, known)
+		}
+		if payload.SharedTagIDs == nil || len(payload.SharedTagIDs) != 0 {
+			t.Fatalf("mutation sharedTagIds = %#v, want empty non-nil slice", payload.SharedTagIDs)
 		}
 	})
 
@@ -97,7 +127,7 @@ func TestNoteMutationResponseTagLookupFailure(t *testing.T) {
 		}
 
 		rec := httptest.NewRecorder()
-		srv.writeNoteMutationResponse(rec, httptest.NewRequest(http.MethodPut, "/api/notes/n1", nil), http.StatusOK, doc)
+		srv.writeNoteMutationResponse(rec, httptest.NewRequest(http.MethodPut, "/api/notes/n1", nil), http.StatusOK, doc, nil)
 		if rec.Code != http.StatusOK {
 			t.Fatalf("mutation response = %d %s, want 200", rec.Code, rec.Body.String())
 		}

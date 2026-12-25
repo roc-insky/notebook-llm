@@ -53,6 +53,11 @@ var Version = "dev"
 // one second and therefore exercise the numeric-suffix naming.
 var nowFunc = time.Now
 
+// snapshotPublishHook, when non-nil, runs after the staging directory is
+// fsynced and before it is renamed to its final timestamp name. Tests use it
+// to inject failures and to observe that the final name does not exist yet.
+var snapshotPublishHook func(stagingDir string) error
+
 // Member describes one file inside a snapshot.
 type Member struct {
 	Size   int64  `json:"size"`
@@ -130,29 +135,37 @@ func Create(ctx context.Context, cfg config.Config) (Snapshot, error) {
 	}
 
 	createdAt := nowFunc().UTC().Truncate(time.Second)
-	snapshotDir, err := newSnapshotDir(dataDir, createdAt)
+	backupsDir := filepath.Join(dataDir, "backups")
+	if err := os.MkdirAll(backupsDir, 0o700); err != nil {
+		return Snapshot{}, fmt.Errorf("backup: create backups dir: %w", err)
+	}
+	stagingDir, err := os.MkdirTemp(backupsDir, ".staging-")
 	if err != nil {
-		return Snapshot{}, err
+		return Snapshot{}, fmt.Errorf("backup: create staging dir: %w", err)
 	}
 	cleanup := true
 	defer func() {
 		if cleanup {
-			_ = os.RemoveAll(snapshotDir)
+			_ = os.RemoveAll(stagingDir)
 		}
 	}()
 
-	if err := runPGDump(ctx, cfg.DatabaseURL, dumpTool, filepath.Join(snapshotDir, dbMemberName)); err != nil {
+	if err := runPGDump(ctx, cfg.DatabaseURL, dumpTool, filepath.Join(stagingDir, dbMemberName)); err != nil {
 		return Snapshot{}, fmt.Errorf("backup: pg_dump: %w", err)
 	}
 
-	notesMember := filepath.Join(snapshotDir, notesMemberName)
+	notesMember := filepath.Join(stagingDir, notesMemberName)
 	if err := writeNotesArchive(ctx, filepath.Join(dataDir, "notes"), notesMember); err != nil {
 		return Snapshot{}, err
 	}
 
 	members := make(map[string]Member, 2)
 	for _, name := range []string{dbMemberName, notesMemberName} {
-		m, err := describeMember(filepath.Join(snapshotDir, name))
+		path := filepath.Join(stagingDir, name)
+		if err := syncFile(path); err != nil {
+			return Snapshot{}, fmt.Errorf("backup: sync %s: %w", name, err)
+		}
+		m, err := describeMember(path)
 		if err != nil {
 			return Snapshot{}, err
 		}
@@ -166,14 +179,30 @@ func Create(ctx context.Context, cfg config.Config) (Snapshot, error) {
 		Counts:        Counts{Notes: live, Trashed: trashed},
 		Members:       members,
 	}
-	if err := writeManifest(filepath.Join(snapshotDir, manifestName), manifest); err != nil {
+	if err := writeManifest(filepath.Join(stagingDir, manifestName), manifest); err != nil {
 		return Snapshot{}, err
 	}
-	if err := syncDir(snapshotDir); err != nil {
+	if err := syncDir(stagingDir); err != nil {
 		return Snapshot{}, err
 	}
 
+	snapshotDir, err := nextSnapshotPath(backupsDir, createdAt)
+	if err != nil {
+		return Snapshot{}, err
+	}
+	if snapshotPublishHook != nil {
+		if err := snapshotPublishHook(stagingDir); err != nil {
+			return Snapshot{}, fmt.Errorf("backup: publish snapshot: %w", err)
+		}
+	}
+	if err := os.Rename(stagingDir, snapshotDir); err != nil {
+		return Snapshot{}, fmt.Errorf("backup: publish snapshot: %w", err)
+	}
 	cleanup = false
+	if err := syncDir(backupsDir); err != nil {
+		return Snapshot{}, fmt.Errorf("backup: sync backups dir: %w", err)
+	}
+
 	// Prune only once the new snapshot is complete: the snapshot just printed
 	// to stdout must never be one of the directories retention removes.
 	if err := prune(dataDir, keepSnapshots, snapshotDir); err != nil {
@@ -403,13 +432,10 @@ func runTool(ctx context.Context, env []string, bin string, args ...string) erro
 	return nil
 }
 
-// newSnapshotDir creates a fresh timestamp-named directory. Two snapshots in
-// the same second get a numeric suffix instead of overwriting each other.
-func newSnapshotDir(dataDir string, createdAt time.Time) (string, error) {
-	backups := filepath.Join(dataDir, "backups")
-	if err := os.MkdirAll(backups, 0o700); err != nil {
-		return "", fmt.Errorf("backup: create backups dir: %w", err)
-	}
+// nextSnapshotPath returns the next free timestamp-named path under backups.
+// The snapshot is built in a hidden staging directory and renamed here in one
+// step, so this path must not exist until the rename publishes it.
+func nextSnapshotPath(backups string, createdAt time.Time) (string, error) {
 	base := createdAt.Format("20060102T150405Z")
 	for i := 0; ; i++ {
 		name := base
@@ -417,11 +443,12 @@ func newSnapshotDir(dataDir string, createdAt time.Time) (string, error) {
 			name = fmt.Sprintf("%s-%d", base, i)
 		}
 		p := filepath.Join(backups, name)
-		if _, err := os.Stat(p); errors.Is(err, os.ErrNotExist) {
-			if err := os.Mkdir(p, 0o700); err != nil {
-				return "", fmt.Errorf("backup: create snapshot dir: %w", err)
-			}
+		_, err := os.Lstat(p)
+		if errors.Is(err, os.ErrNotExist) {
 			return p, nil
+		}
+		if err != nil {
+			return "", fmt.Errorf("backup: choose snapshot dir: %w", err)
 		}
 	}
 }
@@ -450,6 +477,12 @@ func prune(dataDir string, keep int, protect string) error {
 	var dirs []snapshotDir
 	for _, e := range entries {
 		if !e.IsDir() {
+			continue
+		}
+		// Hidden directories are in-progress staging directories (for example
+		// after a crash) or unrelated tooling. They are never snapshots and
+		// must not count toward retention or be evicted.
+		if strings.HasPrefix(e.Name(), ".") {
 			continue
 		}
 		info, err := e.Info()
@@ -669,6 +702,18 @@ func writeManifest(path string, m Manifest) error {
 	if err := f.Sync(); err != nil {
 		_ = f.Close()
 		return fmt.Errorf("backup: sync manifest: %w", err)
+	}
+	return f.Close()
+}
+
+func syncFile(path string) error {
+	f, err := os.OpenFile(path, os.O_RDWR, 0)
+	if err != nil {
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return err
 	}
 	return f.Close()
 }

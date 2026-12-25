@@ -270,7 +270,11 @@ func seedOldDatabase(t *testing.T, dir string, old oldData, userVersion int) {
 		t.Fatalf("open fixture sqlite: %v", err)
 	}
 	defer db.Close()
+	seedOldDatabaseInto(t, db, old, userVersion)
+}
 
+func seedOldDatabaseInto(t *testing.T, db *sql.DB, old oldData, userVersion int) {
+	t.Helper()
 	schema, err := os.ReadFile(filepath.Join("testdata", "schema_v7.sql"))
 	if err != nil {
 		t.Fatalf("read schema fixture: %v", err)
@@ -327,6 +331,49 @@ func seedOldDatabase(t *testing.T, dir string, old oldData, userVersion int) {
 	}
 	if _, err := db.Exec(fmt.Sprintf("PRAGMA user_version = %d", userVersion)); err != nil {
 		t.Fatalf("set fixture user_version: %v", err)
+	}
+}
+
+// seedOldDatabaseWALOnly builds a fixture whose rows exist only in the WAL:
+// the writer connection stays open with auto-checkpoint disabled while the
+// main database, -wal and -shm files are copied to dir, reproducing the state
+// after a hard crash before SQLite could checkpoint.
+func seedOldDatabaseWALOnly(t *testing.T, dir string, old oldData, userVersion int) {
+	t.Helper()
+	srcDir := t.TempDir()
+	src := filepath.Join(srcDir, "notebook.db")
+	db, err := sql.Open("sqlite", src)
+	if err != nil {
+		t.Fatalf("open fixture sqlite: %v", err)
+	}
+	db.SetMaxOpenConns(1)
+	db.SetMaxIdleConns(1)
+	defer db.Close()
+
+	var mode string
+	if err := db.QueryRow("PRAGMA journal_mode=WAL").Scan(&mode); err != nil {
+		t.Fatalf("enable WAL on fixture: %v", err)
+	}
+	if !strings.EqualFold(mode, "wal") {
+		t.Fatalf("fixture journal_mode = %q, want wal", mode)
+	}
+	if _, err := db.Exec("PRAGMA wal_autocheckpoint=0"); err != nil {
+		t.Fatalf("disable fixture auto-checkpoint: %v", err)
+	}
+	seedOldDatabaseInto(t, db, old, userVersion)
+
+	for _, suffix := range []string{"", "-wal", "-shm"} {
+		data, err := os.ReadFile(src + suffix)
+		if err != nil {
+			t.Fatalf("read WAL fixture %s: %v", src+suffix, err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "notebook.db"+suffix), data, 0o600); err != nil {
+			t.Fatalf("copy WAL fixture %s: %v", src+suffix, err)
+		}
+	}
+	walInfo, err := os.Stat(filepath.Join(dir, "notebook.db-wal"))
+	if err != nil || walInfo.Size() == 0 {
+		t.Fatalf("fixture WAL is missing or empty: size=%v err=%v", walInfo, err)
 	}
 }
 
@@ -553,6 +600,9 @@ func TestRunMigratesAllTablesAndStripsLegacyTags(t *testing.T) {
 		if _, err := os.Stat(filepath.Join(f.dir, "notebook.db"+suffix)); !errors.Is(err, os.ErrNotExist) {
 			t.Errorf("old database sidecar %s still exists (err=%v)", suffix, err)
 		}
+		if _, err := os.Stat(summary.ArchivedDB + suffix); err != nil {
+			t.Errorf("archived sidecar %s missing: %v", suffix, err)
+		}
 	}
 
 	// The archived database must still be a readable SQLite v7 database.
@@ -623,6 +673,150 @@ func TestRunMigratesAllTablesAndStripsLegacyTags(t *testing.T) {
 		t.Errorf("second run changed note files")
 	}
 	assertOldDBPending(t, second.dir, secondDB)
+}
+
+// TestRunArchivesWALResidentData is review item 2: rows committed to the WAL
+// and not yet checkpointed must survive archiving and be readable from the
+// archived database with its moved -wal/-shm sidecars.
+func TestRunArchivesWALResidentData(t *testing.T) {
+	f := newFixture(t)
+	seedOldDatabaseWALOnly(t, f.dir, f.old, 7)
+	writeFixtureFiles(t, f.dir, f.files)
+
+	// Prove the fixture really keeps its rows in the WAL: the main database
+	// file alone has no users table.
+	mainOnly := filepath.Join(t.TempDir(), "main-only.db")
+	mainBytes, err := os.ReadFile(filepath.Join(f.dir, "notebook.db"))
+	if err != nil {
+		t.Fatalf("read main fixture db: %v", err)
+	}
+	if err := os.WriteFile(mainOnly, mainBytes, 0o600); err != nil {
+		t.Fatalf("write main-only fixture: %v", err)
+	}
+	mainDB, err := sql.Open("sqlite", mainOnly)
+	if err != nil {
+		t.Fatalf("open main-only fixture: %v", err)
+	}
+	var mainUsers int
+	if err := mainDB.QueryRow("SELECT count(*) FROM users").Scan(&mainUsers); err == nil {
+		t.Fatalf("main database alone has %d users; fixture is not WAL-resident", mainUsers)
+	}
+	if err := mainDB.Close(); err != nil {
+		t.Fatalf("close main-only fixture: %v", err)
+	}
+
+	dsn := testpg.DSN(t)
+	summary, err := Run(context.Background(), config.Config{DataDir: f.dir, DatabaseURL: dsn})
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if summary.ArchivedDB == "" {
+		t.Fatalf("Run returned no archive path: %+v", summary)
+	}
+	for _, suffix := range []string{"", "-wal", "-shm"} {
+		if _, err := os.Stat(filepath.Join(f.dir, "notebook.db"+suffix)); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("old database %s still exists (err=%v)", suffix, err)
+		}
+	}
+	walInfo, err := os.Stat(summary.ArchivedDB + "-wal")
+	if err != nil {
+		t.Fatalf("archived WAL missing: %v", err)
+	}
+	if walInfo.Size() == 0 {
+		t.Fatal("archived WAL is empty")
+	}
+	if _, err := os.Stat(summary.ArchivedDB + "-shm"); err != nil {
+		t.Fatalf("archived SHM missing: %v", err)
+	}
+
+	archiveDB, err := sql.Open("sqlite", "file:"+filepath.ToSlash(summary.ArchivedDB)+"?mode=ro")
+	if err != nil {
+		t.Fatalf("open archive: %v", err)
+	}
+	var userCount int
+	if err := archiveDB.QueryRow("SELECT count(*) FROM users").Scan(&userCount); err != nil {
+		t.Fatalf("read archived WAL-resident rows: %v", err)
+	}
+	if err := archiveDB.Close(); err != nil {
+		t.Fatalf("close archive: %v", err)
+	}
+	if userCount != len(f.old.Users) {
+		t.Errorf("archived users = %d, want %d", userCount, len(f.old.Users))
+	}
+
+	// The migration itself must also have read the WAL-resident rows.
+	got := readPGData(t, dsn)
+	want := f.old
+	want.NoteTags = make([]oldNoteTag, 0, len(f.links))
+	for _, link := range f.links {
+		want.NoteTags = append(want.NoteTags, oldNoteTag{UserID: link.UserID, NoteID: link.NoteID, TagID: link.TagID})
+	}
+	assertOldDataEqual(t, want, got)
+}
+
+// TestRunPostCommitFailuresJoinAndKeepCommittedData is review item 6a: after
+// the PostgreSQL transaction commits, a strip failure and an archive failure
+// are both reported via errors.Join while the committed import and the partial
+// summary are still returned.
+func TestRunPostCommitFailuresJoinAndKeepCommittedData(t *testing.T) {
+	f := newFixture(t)
+	f.seed(t, 7)
+	dsn := testpg.DSN(t)
+
+	stripErr := errors.New("injected strip failure")
+	archiveErr := errors.New("injected archive failure")
+	targetPath := noteFixturePath(t, f.dir, *f.file(f.nKnown))
+
+	origStrip := stripLegacyTagIDs
+	origArchive := archiveOldDatabaseFn
+	t.Cleanup(func() {
+		stripLegacyTagIDs = origStrip
+		archiveOldDatabaseFn = origArchive
+	})
+	stripLegacyTagIDs = func(path string) (bool, error) {
+		if path == targetPath {
+			return false, stripErr
+		}
+		return note.StripLegacyTagIDs(path)
+	}
+	archiveOldDatabaseFn = func(string) (string, error) {
+		return "", archiveErr
+	}
+
+	summary, err := Run(context.Background(), config.Config{DataDir: f.dir, DatabaseURL: dsn})
+	if err == nil {
+		t.Fatal("Run succeeded, want joined post-commit errors")
+	}
+	if !errors.Is(err, stripErr) || !errors.Is(err, archiveErr) {
+		t.Errorf("Run error = %v, want both strip and archive errors joined", err)
+	}
+	if !strings.Contains(err.Error(), "strip tagIds from") || !strings.Contains(err.Error(), "injected archive failure") {
+		t.Errorf("Run error = %q, want descriptive strip and archive messages", err)
+	}
+	if summary.ArchivedDB != "" {
+		t.Errorf("summary.ArchivedDB = %q after archive failure, want empty", summary.ArchivedDB)
+	}
+	if summary.StrippedFiles != f.stripped-1 {
+		t.Errorf("summary.StrippedFiles = %d, want %d (the failed file was not stripped)", summary.StrippedFiles, f.stripped-1)
+	}
+	if summary.Tables["users"] != len(f.old.Users) || summary.Tables["notes"] != len(f.old.Notes) {
+		t.Errorf("summary tables = %#v, want committed counts", summary.Tables)
+	}
+	if summary.Associations != len(f.links) {
+		t.Errorf("summary associations = %d, want %d", summary.Associations, len(f.links))
+	}
+
+	// The PostgreSQL transaction committed despite the post-commit errors.
+	got := readPGData(t, dsn)
+	want := f.old
+	want.NoteTags = make([]oldNoteTag, 0, len(f.links))
+	for _, link := range f.links {
+		want.NoteTags = append(want.NoteTags, oldNoteTag{UserID: link.UserID, NoteID: link.NoteID, TagID: link.TagID})
+	}
+	assertOldDataEqual(t, want, got)
+	if _, err := os.Stat(filepath.Join(f.dir, "notebook.db")); err != nil {
+		t.Errorf("old database touched despite injected archive failure: %v", err)
+	}
 }
 
 func TestRunRefusesNonEmptyTargetWithoutSideEffects(t *testing.T) {

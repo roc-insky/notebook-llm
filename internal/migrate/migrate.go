@@ -133,7 +133,7 @@ func Run(ctx context.Context, cfg config.Config) (Summary, error) {
 
 	var postCommitErrs []error
 	for _, file := range plan.files {
-		rewritten, err := note.StripLegacyTagIDs(file.path)
+		rewritten, err := stripLegacyTagIDs(file.path)
 		if err != nil {
 			postCommitErrs = append(postCommitErrs, fmt.Errorf("migrate: strip tagIds from %s: %w", file.path, err))
 			continue
@@ -143,7 +143,7 @@ func Run(ctx context.Context, cfg config.Config) (Summary, error) {
 		}
 	}
 
-	archivePath, archiveErr := archiveOldDatabase(cfg.DataDir)
+	archivePath, archiveErr := archiveOldDatabaseFn(cfg.DataDir)
 	if archivePath != "" {
 		summary.ArchivedDB = archivePath
 	}
@@ -592,22 +592,84 @@ func nullableIntArg(value *int) any {
 	return *value
 }
 
+// stripLegacyTagIDs and archiveOldDatabaseFn are seams for tests that need
+// to exercise a failure after the PostgreSQL transaction has committed.
+var (
+	stripLegacyTagIDs    = note.StripLegacyTagIDs
+	archiveOldDatabaseFn = archiveOldDatabase
+)
+
+// archiveOldDatabase moves notebook.db and any SQLite WAL/SHM sidecars to
+// notebook.db.migrated-<UTC>[-wal|-shm]. The sidecars must travel with the
+// database: a -wal file can hold committed transactions that were never
+// checkpointed into notebook.db, so deleting it would silently lose data on
+// rollback. The data directory is fsynced after all renames.
 func archiveOldDatabase(dataDir string) (string, error) {
 	oldPath := filepath.Join(dataDir, "notebook.db")
 	archivePath := oldPath + ".migrated-" + time.Now().UTC().Format("20060102T150405Z")
-	if _, err := os.Stat(archivePath); err == nil {
-		return "", fmt.Errorf("migrate: archive %s already exists", archivePath)
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return "", fmt.Errorf("migrate: check archive path %s: %w", archivePath, err)
-	}
-	if err := os.Rename(oldPath, archivePath); err != nil {
-		return "", fmt.Errorf("migrate: archive old database %s: %w", oldPath, err)
-	}
-	for _, suffix := range []string{"-wal", "-shm"} {
-		sidecar := oldPath + suffix
-		if err := os.Remove(sidecar); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return archivePath, fmt.Errorf("migrate: remove old database sidecar %s: %w", sidecar, err)
+
+	entries := []string{"", "-wal", "-shm"}
+	for _, suffix := range entries {
+		dst := archivePath + suffix
+		if _, err := os.Lstat(dst); err == nil {
+			return "", fmt.Errorf("migrate: archive %s already exists", dst)
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return "", fmt.Errorf("migrate: check archive path %s: %w", dst, err)
 		}
 	}
+
+	type movedFile struct{ src, dst string }
+	moved := make([]movedFile, 0, len(entries))
+	revert := func() error {
+		var errs []error
+		for i := len(moved) - 1; i >= 0; i-- {
+			if err := os.Rename(moved[i].dst, moved[i].src); err != nil {
+				errs = append(errs, err)
+			}
+		}
+		return errors.Join(errs...)
+	}
+
+	for _, suffix := range entries {
+		src := oldPath + suffix
+		dst := archivePath + suffix
+		if _, err := os.Lstat(src); err != nil {
+			if suffix != "" && errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			if rbErr := revert(); rbErr != nil {
+				return "", errors.Join(fmt.Errorf("migrate: inspect old database %s: %w", src, err), fmt.Errorf("migrate: roll back archive: %w", rbErr))
+			}
+			return "", fmt.Errorf("migrate: inspect old database %s: %w", src, err)
+		}
+		if err := os.Rename(src, dst); err != nil {
+			if rbErr := revert(); rbErr != nil {
+				return "", errors.Join(fmt.Errorf("migrate: archive %s: %w", src, err), fmt.Errorf("migrate: roll back archive: %w", rbErr))
+			}
+			return "", fmt.Errorf("migrate: archive %s: %w", src, err)
+		}
+		moved = append(moved, movedFile{src: src, dst: dst})
+	}
+
+	if err := syncDir(dataDir); err != nil {
+		return archivePath, fmt.Errorf("migrate: sync data directory after archiving: %w", err)
+	}
 	return archivePath, nil
+}
+
+func syncDir(path string) error {
+	d, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer d.Close()
+	if err := d.Sync(); err != nil {
+		// Some filesystems reject fsync on a directory; the files themselves
+		// were renamed within this directory, so treat it as unsupported.
+		if errors.Is(err, os.ErrInvalid) {
+			return nil
+		}
+		return err
+	}
+	return nil
 }

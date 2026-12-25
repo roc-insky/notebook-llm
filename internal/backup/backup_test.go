@@ -387,6 +387,154 @@ func TestPruneKeepsNewestSnapshots(t *testing.T) {
 	}
 }
 
+func TestPruneIgnoresHiddenStagingDirectories(t *testing.T) {
+	dataDir := t.TempDir()
+	backups := filepath.Join(dataDir, "backups")
+	for i := 0; i < keepSnapshots; i++ {
+		name := time.Date(2026, 1, 1, 0, i, 0, 0, time.UTC).Format("20060102T150405Z")
+		if err := os.MkdirAll(filepath.Join(backups, name), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// A staging directory left behind by a crashed backup is hidden, holds
+	// partial members, and must neither count toward retention nor be pruned.
+	staging := filepath.Join(backups, ".staging-crashed")
+	if err := os.MkdirAll(staging, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(staging, dbMemberName), []byte("partial"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := prune(dataDir, keepSnapshots, ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(staging); err != nil {
+		t.Fatalf("hidden staging directory was pruned: %v", err)
+	}
+	entries, err := os.ReadDir(backups)
+	if err != nil {
+		t.Fatal(err)
+	}
+	visible := 0
+	for _, e := range entries {
+		if !strings.HasPrefix(e.Name(), ".") {
+			visible++
+		}
+	}
+	if visible != keepSnapshots {
+		t.Fatalf("kept %d visible snapshots, want %d", visible, keepSnapshots)
+	}
+}
+
+func TestCreatePublishFailureLeavesNoFinalSnapshotAndEvictsNothing(t *testing.T) {
+	dir, dsn, _ := newDataset(t)
+	fixed := t0()
+	origNow := nowFunc
+	nowFunc = func() time.Time { return fixed }
+	t.Cleanup(func() { nowFunc = origNow })
+
+	backups := filepath.Join(dir, "backups")
+	var existing []string
+	for i := 0; i < keepSnapshots+3; i++ {
+		name := time.Date(2025, 1, 1, 0, i, 0, 0, time.UTC).Format("20060102T150405Z")
+		p := filepath.Join(backups, name)
+		if err := os.MkdirAll(p, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		existing = append(existing, p)
+	}
+
+	origHook := snapshotPublishHook
+	t.Cleanup(func() { snapshotPublishHook = origHook })
+	var observedStage string
+	snapshotPublishHook = func(stagingDir string) error {
+		observedStage = stagingDir
+		if _, err := os.Stat(filepath.Join(stagingDir, manifestName)); err != nil {
+			t.Errorf("staging directory lacks manifest before publish: %v", err)
+		}
+		return errors.New("injected publish failure")
+	}
+
+	_, err := Create(context.Background(), config.Config{DataDir: dir, DatabaseURL: dsn})
+	if err == nil || !strings.Contains(err.Error(), "injected publish failure") {
+		t.Fatalf("Create error = %v, want injected publish failure", err)
+	}
+	if observedStage == "" || !strings.HasPrefix(filepath.Base(observedStage), ".staging-") {
+		t.Fatalf("publish hook observed stage %q, want hidden .staging-*", observedStage)
+	}
+	finalName := fixed.Format("20060102T150405Z")
+	if _, err := os.Stat(filepath.Join(backups, finalName)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("failed create published a final snapshot (stat err=%v)", err)
+	}
+	if _, err := os.Stat(observedStage); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("failed create left staging directory behind (stat err=%v)", err)
+	}
+	entries, err := os.ReadDir(backups)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != len(existing) {
+		t.Fatalf("backups entries after failed create = %d, want %d (no eviction)", len(entries), len(existing))
+	}
+	for _, p := range existing {
+		if _, err := os.Stat(p); err != nil {
+			t.Fatalf("existing backup %s evicted by failed create: %v", filepath.Base(p), err)
+		}
+	}
+}
+
+func TestCreatePublishesSnapshotByAtomicRename(t *testing.T) {
+	dir, dsn, _ := newDataset(t)
+	fixed := t0()
+	origNow := nowFunc
+	nowFunc = func() time.Time { return fixed }
+	t.Cleanup(func() { nowFunc = origNow })
+
+	backups := filepath.Join(dir, "backups")
+	finalName := fixed.Format("20060102T150405Z")
+	finalPath := filepath.Join(backups, finalName)
+	origHook := snapshotPublishHook
+	t.Cleanup(func() { snapshotPublishHook = origHook })
+	hookRan := false
+	snapshotPublishHook = func(stagingDir string) error {
+		hookRan = true
+		// Before publish the completed snapshot exists only under the hidden
+		// staging name; no timestamp directory is visible yet.
+		if _, err := os.Stat(finalPath); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("final snapshot path exists before publish (stat err=%v)", err)
+		}
+		for _, name := range []string{dbMemberName, notesMemberName, manifestName} {
+			if _, err := os.Stat(filepath.Join(stagingDir, name)); err != nil {
+				t.Errorf("staging is missing %s before publish: %v", name, err)
+			}
+		}
+		return nil
+	}
+
+	snap, err := Create(context.Background(), config.Config{DataDir: dir, DatabaseURL: dsn})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	if !hookRan {
+		t.Fatal("publish hook did not run")
+	}
+	if snap.Path != finalPath {
+		t.Fatalf("snapshot path = %q, want %q", snap.Path, finalPath)
+	}
+	for _, name := range []string{dbMemberName, notesMemberName, manifestName} {
+		if _, err := os.Stat(filepath.Join(finalPath, name)); err != nil {
+			t.Errorf("published snapshot missing %s: %v", name, err)
+		}
+	}
+	entries, err := os.ReadDir(backups)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 || entries[0].Name() != finalName {
+		t.Fatalf("backups entries = %v, want only %s", entries, finalName)
+	}
+}
+
 // TestCreateNeverPrunesTheSnapshotItJustWrote is review item 1. Snapshot
 // directory names have second resolution and a freed name is reused, so the
 // newest snapshot can carry the lexically smallest name. This test reproduces
@@ -1129,6 +1277,139 @@ func TestRestoreFailureBeforeCommitCleansUp(t *testing.T) {
 	}
 	if len(entries) != 1 || entries[0].Name() != "data" {
 		t.Fatalf("parent entries after failed restore = %v, want only data", entries)
+	}
+}
+
+// TestRestoreRefusesPendingJournalUnderLock simulates a restore that appears
+// between the caller's pending check and the library taking the data lock.
+// The library must refuse to start a second restore on top of the journal.
+func TestRestoreRefusesPendingJournalUnderLock(t *testing.T) {
+	ctx := context.Background()
+	dir, dsn, liveFiles := newDataset(t)
+	snap, err := Create(ctx, config.Config{DataDir: dir, DatabaseURL: dsn})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	liveID := filepath.Base(filepath.Dir(liveFiles[0]))
+	updateNoteTitle(t, dsn, liveID, "changed after snapshot")
+
+	parent := t.TempDir()
+	target := filepath.Join(parent, "data")
+	if err := os.MkdirAll(target, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	marker := filepath.Join(target, "old.txt")
+	if err := os.WriteFile(marker, []byte("old"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stage := filepath.Join(parent, ".notebook-restore-manual")
+	if err := os.MkdirAll(stage, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeRestoreLog(target, RestoreLog{
+		Phase:    RestorePhaseDBRestoring,
+		DataDir:  target,
+		Snapshot: snap.Path,
+		StageDir: stage,
+	}); err != nil {
+		t.Fatalf("write restore log: %v", err)
+	}
+
+	err = RestoreWithOptions(ctx, config.Config{DataDir: target, DatabaseURL: dsn}, snap.Path, RestoreOptions{Force: true})
+	if !errors.Is(err, ErrPendingRestore) {
+		t.Fatalf("RestoreWithOptions = %v, want ErrPendingRestore", err)
+	}
+	if _, err := os.Stat(restoreLogPath(target)); err != nil {
+		t.Fatalf("pending journal removed: %v", err)
+	}
+	if _, err := os.Stat(stage); err != nil {
+		t.Fatalf("pending stage removed: %v", err)
+	}
+	if got := noteTitle(t, dsn, liveID); got != "changed after snapshot" {
+		t.Fatalf("database changed by refused restore: title = %q", got)
+	}
+	if b, err := os.ReadFile(marker); err != nil || string(b) != "old" {
+		t.Fatalf("old data dir disturbed: %q, %v", b, err)
+	}
+}
+
+// TestRestoreJournalRemovalFailureKeepsStage simulates a restore failing
+// before the database commit and then failing to remove its journal. The
+// journal and stage must both remain so the next start can recover, and the
+// returned error must still carry the original failure.
+func TestRestoreJournalRemovalFailureKeepsStage(t *testing.T) {
+	ctx := context.Background()
+	dir, dsn, liveFiles := newDataset(t)
+	snap, err := Create(ctx, config.Config{DataDir: dir, DatabaseURL: dsn})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	liveID := filepath.Base(filepath.Dir(liveFiles[0]))
+	updateNoteTitle(t, dsn, liveID, "changed after snapshot")
+
+	parent := t.TempDir()
+	target := filepath.Join(parent, "data")
+	if err := os.MkdirAll(target, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	marker := filepath.Join(target, "old.txt")
+	if err := os.WriteFile(marker, []byte("old"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	restoreErr := errors.New("simulated restore failure before commit")
+	removeErr := errors.New("simulated journal removal failure")
+	setRestoreHook(t, func(phase string) error {
+		if phase == RestorePhaseDBRestoring {
+			return restoreErr
+		}
+		return nil
+	})
+	origRemove := restoreLogRemove
+	restoreLogRemove = func(string) error { return removeErr }
+	t.Cleanup(func() { restoreLogRemove = origRemove })
+
+	err = RestoreWithOptions(ctx, config.Config{DataDir: target, DatabaseURL: dsn}, snap.Path, RestoreOptions{Force: true})
+	if !errors.Is(err, restoreErr) {
+		t.Fatalf("RestoreWithOptions = %v, want original restore error", err)
+	}
+	if !strings.Contains(err.Error(), removeErr.Error()) {
+		t.Fatalf("RestoreWithOptions = %v, want journal removal error %q", err, removeErr)
+	}
+	entry, err := readRestoreLog(target)
+	if err != nil {
+		t.Fatalf("read restore log: %v", err)
+	}
+	if entry == nil {
+		t.Fatal("journal removed after removal failure")
+	}
+	if entry.Phase != RestorePhaseDBRestoring {
+		t.Fatalf("journal phase = %q, want %q", entry.Phase, RestorePhaseDBRestoring)
+	}
+	if _, err := os.Stat(entry.StageDir); err != nil {
+		t.Fatalf("stage removed after journal removal failure: %v", err)
+	}
+	if got := noteTitle(t, dsn, liveID); got != "changed after snapshot" {
+		t.Fatalf("database changed by failed restore: title = %q", got)
+	}
+	if b, err := os.ReadFile(marker); err != nil || string(b) != "old" {
+		t.Fatalf("old data dir disturbed: %q, %v", b, err)
+	}
+
+	// Once journal removal works again, recovery from the retained state
+	// succeeds and removes both the journal and the stage.
+	restoreLogRemove = origRemove
+	setRestoreHook(t, nil)
+	if err := RecoverPending(ctx, config.Config{DataDir: target, DatabaseURL: dsn}); err != nil {
+		t.Fatalf("RecoverPending: %v", err)
+	}
+	if _, err := os.Stat(restoreLogPath(target)); !os.IsNotExist(err) {
+		t.Fatalf("restore log left after recovery: %v", err)
+	}
+	if _, err := os.Stat(entry.StageDir); !os.IsNotExist(err) {
+		t.Fatalf("stage left after recovery: %v", err)
+	}
+	if got := noteTitle(t, dsn, liveID); got != "标题" {
+		t.Fatalf("database title after recovery = %q, want 标题", got)
 	}
 }
 
