@@ -380,6 +380,11 @@ func writePendingDBReadyRestore(t *testing.T, parent string) (dataDir, backupDir
 	}, Body: "body\n"}
 	writeNoteFile(t, stageDir, "u-test", doc)
 	noteRel = filepath.Join("notes", "u-test", doc.Front.ID, "note.md")
+	// The journal is validated on recovery: the snapshot must be a real
+	// directory next to the data dir.
+	if err := os.MkdirAll(filepath.Join(parent, "snapshot"), 0o700); err != nil {
+		t.Fatal(err)
+	}
 	b, err := json.Marshal(backup.RestoreLog{
 		Phase:     backup.RestorePhaseDBReady,
 		DataDir:   dataDir,
@@ -394,6 +399,19 @@ func writePendingDBReadyRestore(t *testing.T, parent string) (dataDir, backupDir
 		t.Fatal(err)
 	}
 	return dataDir, backupDir, stageDir, noteRel
+}
+
+func assertPendingRestoreCompleted(t *testing.T, dataDir, backupDir, noteRel string) {
+	t.Helper()
+	if _, err := os.Stat(filepath.Join(dataDir, noteRel)); err != nil {
+		t.Fatalf("pending restore not completed: %v", err)
+	}
+	if b, err := os.ReadFile(filepath.Join(backupDir, "old.txt")); err != nil || string(b) != "old" {
+		t.Fatalf("old tree not preserved: %q, %v", b, err)
+	}
+	if _, err := os.Stat(dataDir + ".restore.json"); !os.IsNotExist(err) {
+		t.Fatalf("restore log still present: %v", err)
+	}
 }
 
 // TestBackupCommandCompletesPendingRestore is the CLI-level check that a
@@ -872,5 +890,92 @@ func TestMigrateSQLiteCommand(t *testing.T) {
 	}
 	if err := lock.Close(); err != nil {
 		t.Fatalf("release lock: %v", err)
+	}
+}
+
+// TestReindexCommandRecoversPendingRestore checks reindex, which takes the
+// data lock and opens the store itself rather than through openStore.
+func TestReindexCommandRecoversPendingRestore(t *testing.T) {
+	dsn := testpg.DSN(t)
+	db, err := store.Open(dsn)
+	if err != nil {
+		t.Fatalf("open postgres: %v", err)
+	}
+	if err := db.Migrate(); err != nil {
+		t.Fatalf("migrate: %v", err)
+	}
+	if err := db.CreateUser(context.Background(), store.User{ID: "u-test", Username: "reindexer", Hash: "x", Role: store.RoleUser}); err != nil {
+		t.Fatalf("create user: %v", err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatalf("close db: %v", err)
+	}
+	parent := t.TempDir()
+	dataDir, backupDir, _, noteRel := writePendingDBReadyRestore(t, parent)
+
+	var stdout, stderr bytes.Buffer
+	if code := run([]string{"reindex", "-data", dataDir, "-db", dsn}, &stdout, &stderr); code != 0 {
+		t.Fatalf("reindex exit %d: %s", code, stderr.String())
+	}
+	assertPendingRestoreCompleted(t, dataDir, backupDir, noteRel)
+	if !strings.Contains(stdout.String(), "scanned=") {
+		t.Fatalf("reindex stdout = %q, want scanned counts", stdout.String())
+	}
+}
+
+// TestPurgeCommandRecoversPendingRestore checks purge, which takes the data
+// lock before handing the directory to backup.Purge.
+func TestPurgeCommandRecoversPendingRestore(t *testing.T) {
+	dsn := testpg.DSN(t)
+	parent := t.TempDir()
+	dataDir, backupDir, _, noteRel := writePendingDBReadyRestore(t, parent)
+
+	var stdout, stderr bytes.Buffer
+	if code := run([]string{"purge", "-data", dataDir, "-db", dsn, "-older-than", "0"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("purge exit %d: %s", code, stderr.String())
+	}
+	assertPendingRestoreCompleted(t, dataDir, backupDir, noteRel)
+	if !strings.Contains(stdout.String(), "purged notes=") {
+		t.Fatalf("purge stdout = %q, want purge counts", stdout.String())
+	}
+}
+
+// TestRestoreCommandRecoversPendingRestore checks that restore finishes an
+// earlier interrupted restore before it validates the new snapshot argument.
+// The new snapshot path is missing on purpose, so the command fails after the
+// recovery and the recovered data directory stays.
+func TestRestoreCommandRecoversPendingRestore(t *testing.T) {
+	dsn := testpg.DSN(t)
+	parent := t.TempDir()
+	dataDir, backupDir, _, noteRel := writePendingDBReadyRestore(t, parent)
+
+	var stdout, stderr bytes.Buffer
+	code := run([]string{"restore", "-data", dataDir, "-db", dsn, filepath.Join(parent, "missing-snapshot")}, &stdout, &stderr)
+	if code != 1 {
+		t.Fatalf("restore with missing snapshot exit = %d, want 1 (stderr %s)", code, stderr.String())
+	}
+	assertPendingRestoreCompleted(t, dataDir, backupDir, noteRel)
+	if !strings.Contains(stderr.String(), "snapshot") {
+		t.Fatalf("restore stderr = %q, want snapshot error", stderr.String())
+	}
+}
+
+// TestMigrateSQLiteCommandRecoversPendingRestore checks that migrate-sqlite
+// finishes an earlier interrupted restore before it looks for the old SQLite
+// database. There is no notebook.db in the recovered tree, so the command
+// fails after the recovery and the recovered data directory stays.
+func TestMigrateSQLiteCommandRecoversPendingRestore(t *testing.T) {
+	dsn := testpg.DSN(t)
+	parent := t.TempDir()
+	dataDir, backupDir, _, noteRel := writePendingDBReadyRestore(t, parent)
+
+	var stdout, stderr bytes.Buffer
+	code := run([]string{"migrate-sqlite", "-data", dataDir, "-db", dsn}, &stdout, &stderr)
+	if code != 1 {
+		t.Fatalf("migrate-sqlite without old db exit = %d, want 1 (stderr %s)", code, stderr.String())
+	}
+	assertPendingRestoreCompleted(t, dataDir, backupDir, noteRel)
+	if !strings.Contains(stderr.String(), "migrate-sqlite") {
+		t.Fatalf("migrate-sqlite stderr = %q, want migrate error", stderr.String())
 	}
 }

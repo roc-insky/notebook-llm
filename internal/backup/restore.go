@@ -18,9 +18,11 @@ import (
 	"notebook/internal/store"
 )
 
-// restoreStagePattern names the temporary directory a restore assembles next to
-// the data directory. The leading dot keeps it out of a plain ls.
-const restoreStagePattern = ".notebook-restore-*"
+// restoreStagePrefix names the temporary directories a restore assembles next
+// to the data directory. The leading dot keeps them out of a plain ls.
+const restoreStagePrefix = ".notebook-restore-"
+
+const restoreStagePattern = restoreStagePrefix + "*"
 
 // RestoreOptions controls a restore.
 type RestoreOptions struct {
@@ -72,6 +74,12 @@ func RestoreWithOptions(ctx context.Context, cfg config.Config, snapshotPath str
 	if err != nil {
 		return fmt.Errorf("restore: resolve snapshot: %w", err)
 	}
+	// Store the canonical path in the journal so recovery validates the same
+	// directory this process staged from.
+	snapDir, err = filepath.EvalSymlinks(snapDir)
+	if err != nil {
+		return fmt.Errorf("restore: resolve snapshot: %w", err)
+	}
 	info, err := os.Stat(snapDir)
 	if err != nil {
 		return fmt.Errorf("restore: snapshot: %w", err)
@@ -118,6 +126,15 @@ func RestoreWithOptions(ctx context.Context, cfg config.Config, snapshotPath str
 	if err != nil {
 		return fmt.Errorf("restore: create staging dir: %w", err)
 	}
+	// Hold the stage lock from the moment the stage exists. Recovery locks the
+	// stage when the data directory is missing, so this lock is what stops it
+	// from swapping the stage out from under an in-flight restore.
+	stageLock, err := datalock.Acquire(stage)
+	if err != nil {
+		_ = os.RemoveAll(stage)
+		return fmt.Errorf("restore: lock staged data: %w", err)
+	}
+	defer stageLock.Close()
 	cleanupStage := true
 	defer func() {
 		if cleanupStage {
@@ -165,13 +182,19 @@ func RestoreWithOptions(ctx context.Context, cfg config.Config, snapshotPath str
 	if err := callRestoreHook(RestorePhaseDBRestoring); err != nil {
 		return abortRestore(dataDir, err)
 	}
-	if err := restoreDatabase(ctx, cfg, filepath.Join(stage, dbMemberName), stage, restoreTool, psqlTool); err != nil {
+	if err := restoreCommit(ctx, cfg, filepath.Join(stage, dbMemberName), stage, restoreTool, psqlTool); err != nil {
 		return abortRestore(dataDir, err)
 	}
 	// The database is committed from here on. Any failure keeps the journal
 	// and the stage so the next start can finish the restore; the old tree is
 	// still in place until the swap.
 	cleanupStage = false
+	if err := callRestoreHook(restorePhaseDBCommitted); err != nil {
+		return err
+	}
+	if err := finishRestoreDB(cfg, stage); err != nil {
+		return err
+	}
 	if err := os.Remove(filepath.Join(stage, dbMemberName)); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("restore: remove staged dump: %w", err)
 	}
@@ -182,14 +205,6 @@ func RestoreWithOptions(ctx context.Context, cfg config.Config, snapshotPath str
 	if err := callRestoreHook(RestorePhaseDBReady); err != nil {
 		return err
 	}
-
-	// Lock the stage before the swap so the data directory is already locked at
-	// the instant it appears under its final name.
-	stageLock, err := datalock.Acquire(stage)
-	if err != nil {
-		return fmt.Errorf("restore: lock staged data: %w", err)
-	}
-	defer stageLock.Close()
 
 	if err := installStagedDir(dataDir, stage, backupPath); err != nil {
 		return err
