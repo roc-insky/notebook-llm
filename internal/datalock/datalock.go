@@ -2,10 +2,10 @@
 //
 // Every verb that opens the store — serve, the account commands, reindex,
 // render, backup and purge — takes an exclusive lock on <data>/notebook.lock
-// for the whole run. Without it two processes share one SQLite directory: the
-// second serve's startup reset steals the first one's in-flight render, and a
-// restore -force against a served directory silently discards writes made
-// after the snapshot.
+// for the whole run. Without it two processes would share one data directory:
+// the second serve's startup reset steals the first one's in-flight render,
+// and a restore -force against a served directory silently discards writes
+// made after the snapshot.
 //
 // The lock is advisory (flock(2)); it protects against other notebook
 // processes, not against arbitrary tools editing the tree.

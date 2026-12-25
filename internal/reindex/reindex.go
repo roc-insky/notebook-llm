@@ -1,4 +1,4 @@
-// Package reindex rebuilds the SQLite note index from the only source of
+// Package reindex rebuilds the PostgreSQL note index from the only source of
 // truth: the note.md files. It is the recovery path after a restore, a lost
 // or corrupted database, and a hand-edited tree. It never renames, rewrites or
 // deletes a note file; a disagreement is reported, not guessed.

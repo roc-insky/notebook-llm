@@ -1,7 +1,7 @@
 package httpapi
 
 // Note routes. The invariant, stated once and enforced everywhere below:
-// note.md is the truth and the SQLite row is a disposable index.
+// note.md is the truth and the PostgreSQL row is a disposable index.
 //
 // Every mutation therefore writes the file first — note.WriteAtomic is the
 // single commit point and the caller bumps Revision and UpdatedAt before
