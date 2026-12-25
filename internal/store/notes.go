@@ -139,16 +139,16 @@ func (db *DB) NoteByID(ctx context.Context, id string) (Note, error) {
 // full-text search. Keeping it in one place is why a page and its total cannot
 // disagree about which rows they describe.
 //
-// A non-empty q filters with a case insensitive LIKE over title and body_text.
-// LIKE (not a full-text index) is deliberate, because it also matches CJK
-// text; LIKE treats % and _ as wildcards, so q's own % and _ are escaped and
+// A non-empty q filters with a case insensitive ILIKE over title and body_text.
+// ILIKE (not a full-text index) is deliberate, because it also matches CJK
+// text; ILIKE treats % and _ as wildcards, so q's own % and _ are escaped and
 // matched literally.
 func notesWhere(userID, q string) (where string, args []any) {
 	where = "user_id = $1 AND deleted_at IS NULL"
 	args = []any{userID}
 	if q != "" {
 		pattern := "%" + escapeLike(q) + "%"
-		where += " AND (title LIKE $2 ESCAPE '\\' OR body_text LIKE $3 ESCAPE '\\')"
+		where += " AND (title ILIKE $2 ESCAPE '\\' OR body_text ILIKE $3 ESCAPE '\\')"
 		args = append(args, pattern, pattern)
 	}
 	return where, args
@@ -200,8 +200,8 @@ func (db *DB) ListNotesPage(ctx context.Context, userID, q string, limit, offset
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("store: list notes for %q: %w", userID, err)
 	}
-	// Close before the second query: the pool has one connection, so reading
-	// tags while these rows are still open would block forever.
+	// Close before the second query so these rows' connection is released
+	// before tags are read.
 	if err := rows.Close(); err != nil {
 		return nil, fmt.Errorf("store: list notes for %q: %w", userID, err)
 	}

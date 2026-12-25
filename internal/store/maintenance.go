@@ -57,7 +57,7 @@ func (db *DB) AllNotes(ctx context.Context) ([]IndexRow, error) {
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
-	// Close before the second query: the pool has one connection.
+	// Close before the second query so the rows' connection is released.
 	if err := rows.Close(); err != nil {
 		return nil, fmt.Errorf("list notes: %w", err)
 	}

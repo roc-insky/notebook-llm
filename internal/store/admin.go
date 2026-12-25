@@ -148,9 +148,8 @@ func (db *DB) ResetUserPassword(ctx context.Context, id, hash, actorID string) e
 // administrator, the target is already disabled, or a second enabled
 // administrator exists. An advisory transaction lock serializes concurrent
 // guard evaluations, so two concurrent disables cannot both observe "another
-// admin exists" and leave nobody in charge; the correctness does not depend on
-// the pool being one connection. An UPDATE that matches no row is either an
-// unknown id or the refused last admin, so the same transaction reads the row
+// admin exists" and leave nobody in charge. An UPDATE that matches no row is
+// either an unknown id or the refused last admin, so the same transaction reads the row
 // back to tell those apart.
 func (db *DB) SetUserDisabledGuarded(ctx context.Context, id string, disabled bool) error {
 	tx, err := db.BeginTx(ctx, nil)

@@ -269,8 +269,8 @@ func loadNoteTagIDs(ctx context.Context, q queryer, noteIDs []string) (map[strin
 }
 
 // populateNoteTags fills TagIDs on a slice of notes returned by a summary
-// query. Callers must have closed the note rows first (the pool has a single
-// connection).
+// query. Callers should have closed the note rows first so their connection is
+// released.
 func populateNoteTags(ctx context.Context, q queryer, notes []Note) error {
 	if len(notes) == 0 {
 		return nil
@@ -359,7 +359,7 @@ func (db *DB) ListTaggedNotesPage(ctx context.Context, userID, q, tagID string, 
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("store: list tagged notes for %q: %w", userID, err)
 	}
-	// Close before reading relations: the pool has one connection.
+	// Close before reading relations so the rows' connection is released.
 	if err := rows.Close(); err != nil {
 		return nil, fmt.Errorf("store: list tagged notes for %q: %w", userID, err)
 	}

@@ -830,6 +830,7 @@ func TestListOrderingSearchAndLimit(t *testing.T) {
 		{"a_b", plain.ID},    // _ must be literal: a_b does not match axb
 		{"%", percent.ID},    // a bare % matches only the literal percent
 		{"diagram", diagram.ID},
+		{"DIAGRAM", diagram.ID}, // search is case-insensitive
 	} {
 		rec := serveAs(e, u, http.MethodGet, "/api/notes?q="+url.QueryEscape(tc.q))
 		got := decodeJSON[noteListJSON](t, rec)
@@ -841,6 +842,10 @@ func TestListOrderingSearchAndLimit(t *testing.T) {
 	// "body" appears in every note body: the OR must cover body_text too.
 	if got := decodeJSON[noteListJSON](t, serveAs(e, u, http.MethodGet, "/api/notes?q=body")); len(got.Items) != 4 {
 		t.Fatalf("q=body returned %d notes, want 4", len(got.Items))
+	}
+	// Case-insensitive search must match across both title and body.
+	if got := decodeJSON[noteListJSON](t, serveAs(e, u, http.MethodGet, "/api/notes?q=BODY")); len(got.Items) != 4 {
+		t.Fatalf("q=BODY returned %d notes, want 4", len(got.Items))
 	}
 	// An empty q is no filter at all.
 	if got := decodeJSON[noteListJSON](t, serveAs(e, u, http.MethodGet, "/api/notes?q=")); len(got.Items) != 4 {

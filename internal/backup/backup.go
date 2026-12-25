@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -193,9 +194,10 @@ func toolPath(configured, name string) string {
 
 // pgEnv builds the environment for a PostgreSQL client tool from dsn. The DSN
 // itself never appears in argv (ps would expose its password); the client
-// reads host, port, user, password and database from PG* variables, and a
-// DSN search_path becomes PGOPTIONS so schema-isolated tests restore and dump
-// only their own schema. It also returns the schemas named by search_path.
+// reads host, port, user, password, database, TLS and timeout settings from
+// PG* variables, and a DSN search_path becomes PGOPTIONS so schema-isolated
+// tests restore and dump only their own schema. It also returns the schemas
+// named by search_path.
 func pgEnv(dsn string) ([]string, []string, error) {
 	cfg, err := pgx.ParseConfig(dsn)
 	if err != nil {
@@ -207,8 +209,28 @@ func pgEnv(dsn string) ([]string, []string, error) {
 	env = setEnv(env, "PGUSER", cfg.User)
 	env = setEnv(env, "PGPASSWORD", cfg.Password)
 	env = setEnv(env, "PGDATABASE", cfg.Database)
+	env = setEnv(env, "PGSSLMODE", pgSSLMode(cfg))
+	if cfg.ConnectTimeout > 0 {
+		secs := int64((cfg.ConnectTimeout + time.Second - 1) / time.Second)
+		env = setEnv(env, "PGCONNECT_TIMEOUT", strconv.FormatInt(secs, 10))
+	}
+	if app := cfg.RuntimeParams["application_name"]; app != "" {
+		env = setEnv(env, "PGAPPNAME", app)
+	}
+	// pgx stores certificate paths only as loaded TLS state, so recover the
+	// file names from the DSN for libpq clients that need to load them too.
+	for _, p := range []struct{ param, env string }{
+		{"sslrootcert", "PGSSLROOTCERT"},
+		{"sslcert", "PGSSLCERT"},
+		{"sslkey", "PGSSLKEY"},
+	} {
+		if v := dsnParam(dsn, p.param); v != "" {
+			env = setEnv(env, p.env, v)
+		}
+	}
 	var schemas []string
 	if sp := strings.TrimSpace(cfg.RuntimeParams["search_path"]); sp != "" {
+		// Replace an inherited PGOPTIONS too: the DSN's search_path must win.
 		env = setEnv(env, "PGOPTIONS", "-c search_path="+sp)
 		for _, s := range strings.Split(sp, ",") {
 			if s = strings.TrimSpace(s); s != "" {
@@ -217,6 +239,97 @@ func pgEnv(dsn string) ([]string, []string, error) {
 		}
 	}
 	return env, schemas, nil
+}
+
+// pgSSLMode maps the TLS state pgx resolved from the DSN back to the libpq
+// sslmode name, so pg_dump and psql negotiate TLS the same way the store does.
+// pgx does not retain the original sslmode string.
+func pgSSLMode(cfg *pgx.ConnConfig) string {
+	if cfg.TLSConfig == nil {
+		for _, fb := range cfg.Fallbacks {
+			if fb.TLSConfig != nil {
+				return "allow"
+			}
+		}
+		return "disable"
+	}
+	for _, fb := range cfg.Fallbacks {
+		if fb.TLSConfig == nil {
+			return "prefer"
+		}
+	}
+	if cfg.TLSConfig.InsecureSkipVerify {
+		if cfg.TLSConfig.VerifyPeerCertificate != nil {
+			return "verify-ca"
+		}
+		return "require"
+	}
+	return "verify-full"
+}
+
+// dsnParam extracts one libpq connection parameter from a URL or keyword DSN.
+// pgx parses the full DSN; this only reads values, such as certificate paths,
+// that pgx discards after loading them into its TLS configuration.
+func dsnParam(dsn, key string) string {
+	if strings.HasPrefix(dsn, "postgres://") || strings.HasPrefix(dsn, "postgresql://") {
+		u, err := url.Parse(dsn)
+		if err != nil {
+			return ""
+		}
+		return u.Query().Get(key)
+	}
+	for i := 0; i < len(dsn); {
+		for i < len(dsn) && isDSNSpace(dsn[i]) {
+			i++
+		}
+		if i >= len(dsn) {
+			return ""
+		}
+		start := i
+		for i < len(dsn) && !isDSNSpace(dsn[i]) && dsn[i] != '=' {
+			i++
+		}
+		name := dsn[start:i]
+		for i < len(dsn) && isDSNSpace(dsn[i]) {
+			i++
+		}
+		if i >= len(dsn) || dsn[i] != '=' {
+			continue
+		}
+		for i < len(dsn) && (dsn[i] == '=' || isDSNSpace(dsn[i])) {
+			i++
+		}
+		var value strings.Builder
+		if i < len(dsn) && dsn[i] == '\'' {
+			i++
+			for i < len(dsn) {
+				if dsn[i] == '\\' && i+1 < len(dsn) {
+					value.WriteByte(dsn[i+1])
+					i += 2
+					continue
+				}
+				if dsn[i] == '\'' {
+					i++
+					break
+				}
+				value.WriteByte(dsn[i])
+				i++
+			}
+		} else {
+			for i < len(dsn) && !isDSNSpace(dsn[i]) {
+				value.WriteByte(dsn[i])
+				i++
+			}
+		}
+		if name == key {
+			return value.String()
+		}
+	}
+	return ""
+}
+
+func isDSNSpace(b byte) bool {
+	return b == ' ' || b == '\t' || b == '\n' || b == '\r'
 }
 
 func setEnv(env []string, key, value string) []string {
