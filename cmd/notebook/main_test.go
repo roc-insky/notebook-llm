@@ -19,14 +19,16 @@ import (
 	"notebook/internal/httpapi"
 	"notebook/internal/note"
 	"notebook/internal/store"
+	"notebook/internal/testpg"
 )
 
 // TestUserAddGeneratedPasswordLogsIn is required test (g): the password printed
 // by `user add` must be the credential the HTTP login accepts.
 func TestUserAddGeneratedPasswordLogsIn(t *testing.T) {
 	dir := t.TempDir()
+	dsn := testpg.DSN(t)
 	var stdout, stderr bytes.Buffer
-	if code := run([]string{"user", "add", "-data", dir, "-username", "alice", "-admin"}, &stdout, &stderr); code != 0 {
+	if code := run([]string{"user", "add", "-data", dir, "-db", dsn, "-username", "alice", "-admin"}, &stdout, &stderr); code != 0 {
 		t.Fatalf("user add exit %d, stderr %s", code, stderr.String())
 	}
 	pw := strings.TrimSpace(stdout.String())
@@ -37,7 +39,7 @@ func TestUserAddGeneratedPasswordLogsIn(t *testing.T) {
 		t.Fatal("password printed to stderr")
 	}
 
-	db, err := openStore(dir)
+	db, err := openStore(config.Config{DataDir: dir, DatabaseURL: dsn})
 	if err != nil {
 		t.Fatalf("open store: %v", err)
 	}
@@ -104,14 +106,15 @@ func TestUserAddGeneratedPasswordLogsIn(t *testing.T) {
 
 func TestUserAddExplicitPasswordIsNotPrinted(t *testing.T) {
 	dir := t.TempDir()
+	dsn := testpg.DSN(t)
 	var stdout, stderr bytes.Buffer
-	if code := run([]string{"user", "add", "-data", dir, "-username", "bob", "-password", "hunter2-long"}, &stdout, &stderr); code != 0 {
+	if code := run([]string{"user", "add", "-data", dir, "-db", dsn, "-username", "bob", "-password", "hunter2-long"}, &stdout, &stderr); code != 0 {
 		t.Fatalf("exit %d, stderr %s", code, stderr.String())
 	}
 	if strings.TrimSpace(stdout.String()) != "" {
 		t.Fatalf("stdout = %q, want empty when -password is given", stdout.String())
 	}
-	db, err := openStore(dir)
+	db, err := openStore(config.Config{DataDir: dir, DatabaseURL: dsn})
 	if err != nil {
 		t.Fatalf("open store: %v", err)
 	}
@@ -128,7 +131,7 @@ func TestUserAddExplicitPasswordIsNotPrinted(t *testing.T) {
 	if err := db.Close(); err != nil {
 		t.Fatalf("close store: %v", err)
 	}
-	if code := run([]string{"user", "add", "-data", dir, "-username", "bob"}, &stdout, &stderr); code != 1 {
+	if code := run([]string{"user", "add", "-data", dir, "-db", dsn, "-username", "bob"}, &stdout, &stderr); code != 1 {
 		t.Fatalf("duplicate user add exit = %d, want 1", code)
 	}
 	if !strings.Contains(stderr.String(), "already exists") {
@@ -138,20 +141,21 @@ func TestUserAddExplicitPasswordIsNotPrinted(t *testing.T) {
 
 func TestUserDisableRefusesLastAdmin(t *testing.T) {
 	dir := t.TempDir()
+	dsn := testpg.DSN(t)
 	var stdout, stderr bytes.Buffer
-	if code := run([]string{"user", "add", "-data", dir, "-username", "alice", "-admin", "-password", "alice-pass"}, &stdout, &stderr); code != 0 {
+	if code := run([]string{"user", "add", "-data", dir, "-db", dsn, "-username", "alice", "-admin", "-password", "alice-pass"}, &stdout, &stderr); code != 0 {
 		t.Fatalf("add alice exit %d: %s", code, stderr.String())
 	}
-	if code := run([]string{"user", "disable", "-data", dir, "-username", "alice"}, &stdout, &stderr); code != 1 {
+	if code := run([]string{"user", "disable", "-data", dir, "-db", dsn, "-username", "alice"}, &stdout, &stderr); code != 1 {
 		t.Fatalf("disable last admin exit = %d, want 1", code)
 	}
 	if !strings.Contains(stderr.String(), "last enabled admin") {
 		t.Fatalf("stderr = %q, want the last-admin refusal", stderr.String())
 	}
-	if code := run([]string{"user", "add", "-data", dir, "-username", "bob", "-admin", "-password", "bob-pass"}, &stdout, &stderr); code != 0 {
+	if code := run([]string{"user", "add", "-data", dir, "-db", dsn, "-username", "bob", "-admin", "-password", "bob-pass"}, &stdout, &stderr); code != 0 {
 		t.Fatalf("add bob exit %d: %s", code, stderr.String())
 	}
-	if code := run([]string{"user", "disable", "-data", dir, "-username", "alice"}, &stdout, &stderr); code != 0 {
+	if code := run([]string{"user", "disable", "-data", dir, "-db", dsn, "-username", "alice"}, &stdout, &stderr); code != 0 {
 		t.Fatalf("disable with two admins exit = %d, stderr %s", code, stderr.String())
 	}
 }
@@ -168,6 +172,7 @@ func TestUnknownCommandIsUsageError(t *testing.T) {
 
 func TestReindexCommandBuildsIndex(t *testing.T) {
 	dir := t.TempDir()
+	dsn := testpg.DSN(t)
 	doc := note.Doc{Front: note.Front{
 		ID: note.NewID(), Title: "标题", Owner: "u-test", Revision: 1,
 		CreatedAt: time.Now().UTC(), UpdatedAt: time.Now().UTC(),
@@ -175,13 +180,13 @@ func TestReindexCommandBuildsIndex(t *testing.T) {
 	writeNoteFile(t, dir, "u-test", doc)
 
 	var stdout, stderr bytes.Buffer
-	if code := run([]string{"reindex", "-data", dir}, &stdout, &stderr); code != 0 {
+	if code := run([]string{"reindex", "-data", dir, "-db", dsn}, &stdout, &stderr); code != 0 {
 		t.Fatalf("reindex exit %d: %s", code, stderr.String())
 	}
 	if !strings.Contains(stdout.String(), "inserted=1") {
 		t.Fatalf("stdout = %q, want inserted=1", stdout.String())
 	}
-	db, err := openStore(dir)
+	db, err := openStore(config.Config{DataDir: dir, DatabaseURL: dsn})
 	if err != nil {
 		t.Fatalf("open store: %v", err)
 	}
@@ -198,7 +203,7 @@ func TestReindexCommandBuildsIndex(t *testing.T) {
 	}
 
 	stdout.Reset()
-	if code := run([]string{"reindex", "-data", dir}, &stdout, &stderr); code != 0 {
+	if code := run([]string{"reindex", "-data", dir, "-db", dsn}, &stdout, &stderr); code != 0 {
 		t.Fatalf("second reindex exit %d: %s", code, stderr.String())
 	}
 	if !strings.Contains(stdout.String(), "inserted=0 updated=0") {
@@ -208,7 +213,8 @@ func TestReindexCommandBuildsIndex(t *testing.T) {
 
 func TestRenderCommandsQueue(t *testing.T) {
 	dir := t.TempDir()
-	db, err := openStore(dir)
+	dsn := testpg.DSN(t)
+	db, err := openStore(config.Config{DataDir: dir, DatabaseURL: dsn})
 	if err != nil {
 		t.Fatalf("open store: %v", err)
 	}
@@ -222,10 +228,10 @@ func TestRenderCommandsQueue(t *testing.T) {
 	db.Close()
 
 	var stdout, stderr bytes.Buffer
-	if code := run([]string{"render", "-data", dir}, &stdout, &stderr); code != 2 {
+	if code := run([]string{"render", "-data", dir, "-db", dsn}, &stdout, &stderr); code != 2 {
 		t.Fatalf("render without flags exit = %d, want 2", code)
 	}
-	if code := run([]string{"render", "-data", dir, "-stale"}, &stdout, &stderr); code != 0 {
+	if code := run([]string{"render", "-data", dir, "-db", dsn, "-stale"}, &stdout, &stderr); code != 0 {
 		t.Fatalf("render -stale exit %d: %s", code, stderr.String())
 	}
 	if !strings.Contains(stdout.String(), "queued=1") {
@@ -235,6 +241,7 @@ func TestRenderCommandsQueue(t *testing.T) {
 
 func TestBackupAndRestoreCommands(t *testing.T) {
 	dir := t.TempDir()
+	dsn := testpg.DSN(t)
 	doc := note.Doc{Front: note.Front{
 		ID: note.NewID(), Title: "备份", Owner: "u-test", Revision: 2,
 		CreatedAt: time.Now().UTC(), UpdatedAt: time.Now().UTC(),
@@ -242,21 +249,21 @@ func TestBackupAndRestoreCommands(t *testing.T) {
 	writeNoteFile(t, dir, "u-test", doc)
 
 	var stdout, stderr bytes.Buffer
-	if code := run([]string{"reindex", "-data", dir}, &stdout, &stderr); code != 0 {
+	if code := run([]string{"reindex", "-data", dir, "-db", dsn}, &stdout, &stderr); code != 0 {
 		t.Fatalf("reindex exit %d: %s", code, stderr.String())
 	}
 	stdout.Reset()
-	if code := run([]string{"backup", "-data", dir}, &stdout, &stderr); code != 0 {
+	if code := run([]string{"backup", "-data", dir, "-db", dsn}, &stdout, &stderr); code != 0 {
 		t.Fatalf("backup exit %d: %s", code, stderr.String())
 	}
 	snap := strings.Fields(stdout.String())[0]
-	if _, err := os.Stat(filepath.Join(snap, "notebook.db")); err != nil {
-		t.Fatalf("snapshot db: %v", err)
+	if _, err := os.Stat(filepath.Join(snap, "notebook.dump")); err != nil {
+		t.Fatalf("snapshot dump: %v", err)
 	}
 
 	fresh := t.TempDir()
 	stdout.Reset()
-	if code := run([]string{"restore", "-data", fresh, snap}, &stdout, &stderr); code != 0 {
+	if code := run([]string{"restore", "-data", fresh, "-db", dsn, snap}, &stdout, &stderr); code != 0 {
 		t.Fatalf("restore exit %d: %s", code, stderr.String())
 	}
 	notePath := filepath.Join(fresh, "notes", "u-test", doc.Front.ID, "note.md")
@@ -270,7 +277,7 @@ func TestBackupAndRestoreCommands(t *testing.T) {
 	if restored.Front.ID != doc.Front.ID || restored.Front.Revision != 2 {
 		t.Fatalf("restored front = %+v", restored.Front)
 	}
-	rdb, err := openStore(fresh)
+	rdb, err := openStore(config.Config{DataDir: fresh, DatabaseURL: dsn})
 	if err != nil {
 		t.Fatalf("open restored store: %v", err)
 	}
@@ -304,6 +311,7 @@ func writeNoteFile(t *testing.T, dataDir, userID string, doc note.Doc) {
 // stealing the in-flight render or the store.
 func TestSecondProcessLockIsRefused(t *testing.T) {
 	dir := t.TempDir()
+	dsn := testpg.DSN(t)
 	now := time.Now().UTC()
 	doc := note.Doc{Front: note.Front{
 		ID: note.NewID(), Title: "锁定", Owner: "u-test", Revision: 1,
@@ -312,7 +320,7 @@ func TestSecondProcessLockIsRefused(t *testing.T) {
 	writeNoteFile(t, dir, "u-test", doc)
 
 	var stdout, stderr bytes.Buffer
-	if code := run([]string{"reindex", "-data", dir}, &stdout, &stderr); code != 0 {
+	if code := run([]string{"reindex", "-data", dir, "-db", dsn}, &stdout, &stderr); code != 0 {
 		t.Fatalf("reindex exit %d: %s", code, stderr.String())
 	}
 
@@ -325,12 +333,12 @@ func TestSecondProcessLockIsRefused(t *testing.T) {
 
 	// An in-flight render is exactly the state a second process used to steal
 	// by resetting it on startup.
-	raw, err := store.Open(filepath.Join(dir, "notebook.db"))
+	raw, err := store.Open(dsn)
 	if err != nil {
 		t.Fatalf("raw open: %v", err)
 	}
 	if _, err := raw.Exec(context.Background(),
-		"UPDATE notes SET render_status = 'rendering', rendered_revision = NULL WHERE id = ?",
+		"UPDATE notes SET render_status = 'rendering', rendered_revision = NULL WHERE id = $1",
 		doc.Front.ID); err != nil {
 		t.Fatalf("mark rendering: %v", err)
 	}
@@ -339,11 +347,11 @@ func TestSecondProcessLockIsRefused(t *testing.T) {
 	}
 
 	for _, args := range [][]string{
-		{"reindex", "-data", dir},
-		{"render", "-data", dir, "-stale"},
-		{"user", "list", "-data", dir},
-		{"backup", "-data", dir},
-		{"purge", "-data", dir},
+		{"reindex", "-data", dir, "-db", dsn},
+		{"render", "-data", dir, "-db", dsn, "-stale"},
+		{"user", "list", "-data", dir, "-db", dsn},
+		{"backup", "-data", dir, "-db", dsn},
+		{"purge", "-data", dir, "-db", dsn},
 	} {
 		stdout.Reset()
 		stderr.Reset()
@@ -362,13 +370,13 @@ func TestSecondProcessLockIsRefused(t *testing.T) {
 	}
 
 	// The refused verbs did not reset the interrupted render.
-	raw, err = store.Open(filepath.Join(dir, "notebook.db"))
+	raw, err = store.Open(dsn)
 	if err != nil {
 		t.Fatalf("raw reopen: %v", err)
 	}
 	defer raw.Close()
 	var status string
-	if err := raw.QueryRow("SELECT render_status FROM notes WHERE id = ?", doc.Front.ID).Scan(&status); err != nil {
+	if err := raw.QueryRow("SELECT render_status FROM notes WHERE id = $1", doc.Front.ID).Scan(&status); err != nil {
 		t.Fatalf("read render_status: %v", err)
 	}
 	if status != "rendering" {
@@ -381,7 +389,7 @@ func TestSecondProcessLockIsRefused(t *testing.T) {
 	}
 	stdout.Reset()
 	stderr.Reset()
-	if code := run([]string{"reindex", "-data", dir}, &stdout, &stderr); code != 0 {
+	if code := run([]string{"reindex", "-data", dir, "-db", dsn}, &stdout, &stderr); code != 0 {
 		t.Fatalf("reindex after release exit %d: %s", code, stderr.String())
 	}
 }
@@ -390,8 +398,21 @@ func TestSecondProcessLockIsRefused(t *testing.T) {
 // including on a data directory that has no store yet.
 func TestReindexDryRunCreatesNothing(t *testing.T) {
 	dir := t.TempDir()
+	dsn := testpg.DSN(t)
+	// Dry-run never migrates, so the schema must already be current.
+	db, err := store.Open(dsn)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	if err := db.Migrate(); err != nil {
+		db.Close()
+		t.Fatalf("store.Migrate: %v", err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatalf("close db: %v", err)
+	}
 	var stdout, stderr bytes.Buffer
-	if code := run([]string{"reindex", "-data", dir, "-dry-run"}, &stdout, &stderr); code != 0 {
+	if code := run([]string{"reindex", "-data", dir, "-db", dsn, "-dry-run"}, &stdout, &stderr); code != 0 {
 		t.Fatalf("dry-run exit %d: %s", code, stderr.String())
 	}
 	if !strings.Contains(stdout.String(), "dry-run ") {
@@ -417,14 +438,18 @@ func TestReindexDryRunCreatesNothing(t *testing.T) {
 	}, Body: "正文\n"}
 	writeNoteFile(t, dir, "u-test", doc)
 	stdout.Reset()
-	if code := run([]string{"reindex", "-data", dir, "-dry-run"}, &stdout, &stderr); code != 0 {
+	if code := run([]string{"reindex", "-data", dir, "-db", dsn, "-dry-run"}, &stdout, &stderr); code != 0 {
 		t.Fatalf("dry-run over a tree exit %d: %s", code, stderr.String())
 	}
 	if !strings.Contains(stdout.String(), "inserted=1") {
 		t.Fatalf("stdout = %q, want the tree scan to count the note", stdout.String())
 	}
-	if _, err := os.Stat(filepath.Join(dir, "notebook.db")); !os.IsNotExist(err) {
-		t.Fatalf("dry run created notebook.db (stat error %v)", err)
+	entries, err = os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("read dir: %v", err)
+	}
+	if len(entries) != 1 || entries[0].Name() != "notes" {
+		t.Fatalf("dry run changed the data directory: %v", entries)
 	}
 }
 
@@ -433,6 +458,7 @@ func TestReindexDryRunCreatesNothing(t *testing.T) {
 // silently ignore -force. Both orders must work and agree with the help text.
 func TestRestoreAcceptsForceBeforeAndAfterSnapshot(t *testing.T) {
 	src := t.TempDir()
+	dsn := testpg.DSN(t)
 	now := time.Now().UTC()
 	doc := note.Doc{Front: note.Front{
 		ID: note.NewID(), Title: "恢复", Owner: "u-test", Revision: 1,
@@ -441,11 +467,11 @@ func TestRestoreAcceptsForceBeforeAndAfterSnapshot(t *testing.T) {
 	writeNoteFile(t, src, "u-test", doc)
 
 	var stdout, stderr bytes.Buffer
-	if code := run([]string{"reindex", "-data", src}, &stdout, &stderr); code != 0 {
+	if code := run([]string{"reindex", "-data", src, "-db", dsn}, &stdout, &stderr); code != 0 {
 		t.Fatalf("reindex exit %d: %s", code, stderr.String())
 	}
 	stdout.Reset()
-	if code := run([]string{"backup", "-data", src}, &stdout, &stderr); code != 0 {
+	if code := run([]string{"backup", "-data", src, "-db", dsn}, &stdout, &stderr); code != 0 {
 		t.Fatalf("backup exit %d: %s", code, stderr.String())
 	}
 	snap := strings.Fields(stdout.String())[0]
@@ -455,10 +481,10 @@ func TestRestoreAcceptsForceBeforeAndAfterSnapshot(t *testing.T) {
 		args func(target string) []string
 	}{
 		{"flags-first", func(target string) []string {
-			return []string{"restore", "-force", "-data", target, snap}
+			return []string{"restore", "-force", "-data", target, "-db", dsn, snap}
 		}},
 		{"flags-after-snapshot", func(target string) []string {
-			return []string{"restore", "-data", target, snap, "-force"}
+			return []string{"restore", "-data", target, "-db", dsn, snap, "-force"}
 		}},
 	}
 	for _, o := range orders {
@@ -469,7 +495,7 @@ func TestRestoreAcceptsForceBeforeAndAfterSnapshot(t *testing.T) {
 			}
 			stdout.Reset()
 			stderr.Reset()
-			if code := run([]string{"restore", "-data", target, snap}, &stdout, &stderr); code != 1 {
+			if code := run([]string{"restore", "-data", target, "-db", dsn, snap}, &stdout, &stderr); code != 1 {
 				t.Fatalf("restore without -force exit = %d, want 1 (stderr %q)", code, stderr.String())
 			}
 			if !strings.Contains(stderr.String(), "not empty") {
@@ -484,8 +510,8 @@ func TestRestoreAcceptsForceBeforeAndAfterSnapshot(t *testing.T) {
 			if code := run(o.args(target), &stdout, &stderr); code != 0 {
 				t.Fatalf("restore with -force exit = %d: %s", code, stderr.String())
 			}
-			if _, err := os.Stat(filepath.Join(target, "notebook.db")); err != nil {
-				t.Fatalf("restored db: %v", err)
+			if _, err := os.Stat(filepath.Join(target, "notes")); err != nil {
+				t.Fatalf("restored notes: %v", err)
 			}
 			if _, err := os.Stat(filepath.Join(target, "keep.txt")); !os.IsNotExist(err) {
 				t.Fatalf("-force left the old content in place (stat error %v)", err)

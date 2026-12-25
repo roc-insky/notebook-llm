@@ -47,7 +47,7 @@ func TestCreateSessionStoresHashNotToken(t *testing.T) {
 	}
 
 	var id, storedToken string
-	if err := db.QueryRowContext(ctx, "SELECT id FROM sessions WHERE user_id = ?", u.ID).Scan(&id); err != nil {
+	if err := db.QueryRowContext(ctx, "SELECT id FROM sessions WHERE user_id = $1", u.ID).Scan(&id); err != nil {
 		t.Fatalf("query session: %v", err)
 	}
 	if id != hashSessionToken(token) {
@@ -57,7 +57,7 @@ func TestCreateSessionStoresHashNotToken(t *testing.T) {
 		t.Fatal("plaintext token stored in the database")
 	}
 	// The token must not appear in any column, not just id.
-	if err := db.QueryRowContext(ctx, "SELECT id || user_id || created_at || expires_at || ua FROM sessions").Scan(&storedToken); err != nil {
+	if err := db.QueryRowContext(ctx, "SELECT concat(id, user_id, created_at, expires_at, ua) FROM sessions").Scan(&storedToken); err != nil {
 		t.Fatalf("query session row: %v", err)
 	}
 	if storedToken == token {
@@ -142,8 +142,8 @@ func TestSessionUserRejectsExpiredSession(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	past := time.Now().UTC().Add(-time.Minute).Format(time.RFC3339)
-	if _, err := db.Exec(ctx, "UPDATE sessions SET expires_at = ? WHERE id = ?", past, hashSessionToken(token)); err != nil {
+	past := time.Now().UTC().Add(-time.Minute)
+	if _, err := db.Exec(ctx, "UPDATE sessions SET expires_at = $1 WHERE id = $2", past, hashSessionToken(token)); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := db.SessionUser(ctx, token); !errors.Is(err, store.ErrNotFound) {
@@ -151,7 +151,7 @@ func TestSessionUserRejectsExpiredSession(t *testing.T) {
 	}
 	// The expired row is removed on the hit rather than lingering forever.
 	var n int
-	if err := db.QueryRowContext(ctx, "SELECT COUNT(*) FROM sessions WHERE id = ?", hashSessionToken(token)).Scan(&n); err != nil {
+	if err := db.QueryRowContext(ctx, "SELECT COUNT(*) FROM sessions WHERE id = $1", hashSessionToken(token)).Scan(&n); err != nil {
 		t.Fatal(err)
 	}
 	if n != 0 {
@@ -188,8 +188,8 @@ func TestSessionInfoSlidesExpiryUsingSessionTTL(t *testing.T) {
 	// A session created five days ago has two days left. A request slides it
 	// back to a full seven-day idle window and reports the slide.
 	now := time.Now().UTC()
-	if _, err := db.Exec(ctx, "UPDATE sessions SET created_at = ?, expires_at = ? WHERE id = ?",
-		now.Add(-5*24*time.Hour).Format(time.RFC3339), now.Add(2*24*time.Hour).Format(time.RFC3339), id); err != nil {
+	if _, err := db.Exec(ctx, "UPDATE sessions SET created_at = $1, expires_at = $2 WHERE id = $3",
+		now.Add(-5*24*time.Hour), now.Add(2*24*time.Hour), id); err != nil {
 		t.Fatal(err)
 	}
 
@@ -208,14 +208,11 @@ func TestSessionInfoSlidesExpiryUsingSessionTTL(t *testing.T) {
 		t.Fatalf("User = %+v, want %+v", info.User, u)
 	}
 
-	var stored string
-	if err := db.QueryRowContext(ctx, "SELECT expires_at FROM sessions WHERE id = ?", id).Scan(&stored); err != nil {
+	var stored time.Time
+	if err := db.QueryRowContext(ctx, "SELECT expires_at FROM sessions WHERE id = $1", id).Scan(&stored); err != nil {
 		t.Fatal(err)
 	}
-	exp, err := time.Parse(time.RFC3339, stored)
-	if err != nil {
-		t.Fatalf("stored expires_at %q: %v", stored, err)
-	}
+	exp := stored
 	low := before.Add(store.SessionTTL - time.Minute)
 	high := time.Now().UTC().Add(store.SessionTTL + time.Minute)
 	if exp.Before(low) || exp.After(high) {
@@ -230,12 +227,12 @@ func TestSessionInfoSlidesExpiryUsingSessionTTL(t *testing.T) {
 	if info.Slid {
 		t.Fatal("second SessionInfo reported a slide")
 	}
-	var again string
-	if err := db.QueryRowContext(ctx, "SELECT expires_at FROM sessions WHERE id = ?", id).Scan(&again); err != nil {
+	var again time.Time
+	if err := db.QueryRowContext(ctx, "SELECT expires_at FROM sessions WHERE id = $1", id).Scan(&again); err != nil {
 		t.Fatal(err)
 	}
-	if again != stored {
-		t.Fatalf("expiry moved to %q, want unchanged %q", again, stored)
+	if !again.Equal(stored) {
+		t.Fatalf("expiry moved to %v, want unchanged %v", again, stored)
 	}
 }
 
@@ -252,8 +249,8 @@ func TestSessionInfoPreservesShortSessionTTL(t *testing.T) {
 	// The session was issued with a two-hour TTL and has 30 minutes left.
 	// Sliding must give it another two hours, not the global seven-day TTL.
 	now := time.Now().UTC()
-	if _, err := db.Exec(ctx, "UPDATE sessions SET created_at = ?, expires_at = ? WHERE id = ?",
-		now.Add(-90*time.Minute).Format(time.RFC3339), now.Add(30*time.Minute).Format(time.RFC3339), id); err != nil {
+	if _, err := db.Exec(ctx, "UPDATE sessions SET created_at = $1, expires_at = $2 WHERE id = $3",
+		now.Add(-90*time.Minute), now.Add(30*time.Minute), id); err != nil {
 		t.Fatal(err)
 	}
 	before := time.Now().UTC()
@@ -267,14 +264,11 @@ func TestSessionInfoPreservesShortSessionTTL(t *testing.T) {
 	if info.TTL < 2*time.Hour-time.Minute || info.TTL > 2*time.Hour+time.Minute {
 		t.Fatalf("TTL = %v, want about 2h", info.TTL)
 	}
-	var stored string
-	if err := db.QueryRowContext(ctx, "SELECT expires_at FROM sessions WHERE id = ?", id).Scan(&stored); err != nil {
+	var stored time.Time
+	if err := db.QueryRowContext(ctx, "SELECT expires_at FROM sessions WHERE id = $1", id).Scan(&stored); err != nil {
 		t.Fatal(err)
 	}
-	exp, err := time.Parse(time.RFC3339, stored)
-	if err != nil {
-		t.Fatalf("stored expires_at %q: %v", stored, err)
-	}
+	exp := stored
 	if exp.Before(before.Add(time.Hour)) || exp.After(time.Now().UTC().Add(2*time.Hour+time.Minute)) {
 		t.Fatalf("slid expiry = %v, want about %v", exp, before.Add(2*time.Hour))
 	}
@@ -290,9 +284,9 @@ func TestSessionInfoDoesNotSlideWithinThreshold(t *testing.T) {
 	}
 	id := hashSessionToken(token)
 	now := time.Now().UTC()
-	steady := now.Add(store.SessionTTL - 30*time.Minute).Format(time.RFC3339)
-	if _, err := db.Exec(ctx, "UPDATE sessions SET created_at = ?, expires_at = ? WHERE id = ?",
-		now.Add(-30*time.Minute).Format(time.RFC3339), steady, id); err != nil {
+	steady := now.Add(store.SessionTTL - 30*time.Minute)
+	if _, err := db.Exec(ctx, "UPDATE sessions SET created_at = $1, expires_at = $2 WHERE id = $3",
+		now.Add(-30*time.Minute), steady, id); err != nil {
 		t.Fatal(err)
 	}
 	info, err := db.SessionInfo(ctx, token)
@@ -302,12 +296,12 @@ func TestSessionInfoDoesNotSlideWithinThreshold(t *testing.T) {
 	if info.Slid {
 		t.Fatal("SessionInfo slid an expiry that was less than an hour behind")
 	}
-	var stored string
-	if err := db.QueryRowContext(ctx, "SELECT expires_at FROM sessions WHERE id = ?", id).Scan(&stored); err != nil {
+	var stored time.Time
+	if err := db.QueryRowContext(ctx, "SELECT expires_at FROM sessions WHERE id = $1", id).Scan(&stored); err != nil {
 		t.Fatal(err)
 	}
-	if stored != steady {
-		t.Fatalf("expiry moved to %q, want unchanged %q", stored, steady)
+	if !stored.Equal(steady) {
+		t.Fatalf("expiry moved to %v, want unchanged %v", stored, steady)
 	}
 }
 
@@ -354,8 +348,8 @@ func TestDeleteExpiredSessions(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	past := time.Now().UTC().Add(-time.Minute).Format(time.RFC3339)
-	if _, err := db.Exec(ctx, "UPDATE sessions SET created_at = ?, expires_at = ? WHERE id = ?",
+	past := time.Now().UTC().Add(-time.Minute)
+	if _, err := db.Exec(ctx, "UPDATE sessions SET created_at = $1, expires_at = $2 WHERE id = $3",
 		past, past, hashSessionToken(expired)); err != nil {
 		t.Fatal(err)
 	}

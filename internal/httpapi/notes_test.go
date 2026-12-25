@@ -154,24 +154,20 @@ type indexRow struct {
 	BodyText   string
 	SizeBytes  int64
 	HasMermaid bool
-	DeletedAt  sql.NullString
-	UpdatedAt  string
+	DeletedAt  sql.NullTime
+	UpdatedAt  time.Time
 }
 
 func readIndexRow(t *testing.T, db *store.DB, id string) indexRow {
 	t.Helper()
-	var (
-		r   indexRow
-		mer int
-	)
+	var r indexRow
 	err := db.QueryRowContext(context.Background(),
 		"SELECT user_id, title, revision, body_text, size_bytes, has_mermaid, deleted_at, updated_at "+
-			"FROM notes WHERE id = ?", id).
-		Scan(&r.UserID, &r.Title, &r.Revision, &r.BodyText, &r.SizeBytes, &mer, &r.DeletedAt, &r.UpdatedAt)
+			"FROM notes WHERE id = $1", id).
+		Scan(&r.UserID, &r.Title, &r.Revision, &r.BodyText, &r.SizeBytes, &r.HasMermaid, &r.DeletedAt, &r.UpdatedAt)
 	if err != nil {
 		t.Fatalf("read index row %s: %v", id, err)
 	}
-	r.HasMermaid = mer != 0
 	return r
 }
 
@@ -789,7 +785,7 @@ func TestListOrderingSearchAndLimit(t *testing.T) {
 
 	// Pin every updated_at to the same instant: the tie-break must be
 	// deterministic (id DESC), not insertion order by luck.
-	if _, err := e.DB.Exec(context.Background(), "UPDATE notes SET updated_at = ?", "2026-01-01T00:00:00Z"); err != nil {
+	if _, err := e.DB.Exec(context.Background(), "UPDATE notes SET updated_at = $1", time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)); err != nil {
 		t.Fatalf("pin updated_at: %v", err)
 	}
 

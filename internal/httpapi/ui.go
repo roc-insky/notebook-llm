@@ -796,7 +796,7 @@ type renderState struct {
 // does not carry them yet, so this is a scoped read of the index table.
 func (s *Server) noteRenderStates(ctx context.Context, userID string) (map[string]renderState, error) {
 	rows, err := s.db.QueryContext(ctx,
-		"SELECT id, revision, render_status, rendered_revision FROM notes WHERE user_id = ?", userID)
+		"SELECT id, revision, render_status, rendered_revision FROM notes WHERE user_id = $1", userID)
 	if err != nil {
 		return nil, err
 	}
@@ -829,7 +829,7 @@ func (s *Server) noteRenderState(ctx context.Context, id string, revision int) r
 		rendered sql.NullInt64
 	)
 	err := s.db.QueryRowContext(ctx,
-		"SELECT render_status, rendered_revision FROM notes WHERE id = ?", id).Scan(&status, &rendered)
+		"SELECT render_status, rendered_revision FROM notes WHERE id = $1", id).Scan(&status, &rendered)
 	if err != nil {
 		return renderState{Status: "queued", Rendered: -1}
 	}

@@ -21,21 +21,23 @@ import (
 	"notebook/internal/note"
 	"notebook/internal/reindex"
 	"notebook/internal/store"
+	"notebook/internal/testpg"
 )
 
 const testUser = "u-0123456789abcdef"
 
 func t0() time.Time { return time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC) }
 
-func openTestDB(t *testing.T, dir string) *store.DB {
+func openTestDB(t *testing.T, dsn string) *store.DB {
 	t.Helper()
-	db, err := store.Open(filepath.Join(dir, "notebook.db"))
+	db, err := store.Open(dsn)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if err := db.Migrate(); err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = db.Close() })
 	return db
 }
 
@@ -66,11 +68,14 @@ func writeTestNote(t *testing.T, dataDir, id string, rev int, deleted *time.Time
 }
 
 // newDataset builds a data directory with one live note (and an asset), one
-// trashed note, and a migrated index, then closes the database.
-func newDataset(t *testing.T) (string, []string) {
+// trashed note, and a migrated database in its own test schema, then closes
+// the database. It returns the data directory, the schema DSN and the live
+// files.
+func newDataset(t *testing.T) (string, string, []string) {
 	t.Helper()
 	dir := t.TempDir()
-	db := openTestDB(t, dir)
+	dsn := testpg.DSN(t)
+	db := openTestDB(t, dsn)
 	liveID := note.NewID()
 	trashID := note.NewID()
 	livePath := writeTestNote(t, dir, liveID, 2, nil, "# 标题\n\n正文 **bold**\n\n```mermaid\ngraph TD;\n```\n")
@@ -88,22 +93,31 @@ func newDataset(t *testing.T) (string, []string) {
 	if err := db.Close(); err != nil {
 		t.Fatal(err)
 	}
-	return dir, []string{livePath, asset}
+	return dir, dsn, []string{livePath, asset}
 }
 
 func ptrTime(t time.Time) *time.Time { return &t }
 
 func TestCreateWritesVerifiedSnapshot(t *testing.T) {
-	dir, _ := newDataset(t)
-	snap, err := Create(context.Background(), config.Config{DataDir: dir})
+	dir, dsn, _ := newDataset(t)
+	snap, err := Create(context.Background(), config.Config{DataDir: dir, DatabaseURL: dsn})
 	if err != nil {
 		t.Fatalf("Create: %v", err)
 	}
 	if !strings.HasPrefix(snap.Path, filepath.Join(dir, "backups")) {
 		t.Fatalf("snapshot path = %q", snap.Path)
 	}
+	if snap.Manifest.FormatVersion != manifestFormatVersion {
+		t.Fatalf("formatVersion = %d, want %d", snap.Manifest.FormatVersion, manifestFormatVersion)
+	}
+	if snap.Manifest.SchemaVersion != store.SchemaVersion {
+		t.Fatalf("schemaVersion = %d, want %d", snap.Manifest.SchemaVersion, store.SchemaVersion)
+	}
 	if snap.Manifest.Counts.Notes != 1 || snap.Manifest.Counts.Trashed != 1 {
 		t.Fatalf("counts = %+v", snap.Manifest.Counts)
+	}
+	if len(snap.Manifest.Members) != 2 {
+		t.Fatalf("members = %v, want exactly %s and %s", snap.Manifest.Members, dbMemberName, notesMemberName)
 	}
 	for _, name := range []string{dbMemberName, notesMemberName} {
 		m, ok := snap.Manifest.Members[name]
@@ -118,14 +132,14 @@ func TestCreateWritesVerifiedSnapshot(t *testing.T) {
 			t.Fatalf("member %s file size mismatch: %v", name, err)
 		}
 	}
-	if raw, err := os.ReadFile(filepath.Join(dir, "..", filepath.Base(dir), dbMemberName)); err == nil && len(raw) == 0 {
-		t.Fatal("empty database")
+	if _, err := os.Stat(filepath.Join(snap.Path, manifestName)); err != nil {
+		t.Fatalf("manifest file: %v", err)
 	}
 }
 
 func TestRestoreRoundTripsNotes(t *testing.T) {
 	ctx := context.Background()
-	dir, originals := newDataset(t)
+	dir, dsn, originals := newDataset(t)
 	liveBytes, err := os.ReadFile(originals[0])
 	if err != nil {
 		t.Fatal(err)
@@ -134,13 +148,13 @@ func TestRestoreRoundTripsNotes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	snap, err := Create(ctx, config.Config{DataDir: dir})
+	snap, err := Create(ctx, config.Config{DataDir: dir, DatabaseURL: dsn})
 	if err != nil {
 		t.Fatalf("Create: %v", err)
 	}
 
 	target := t.TempDir()
-	if err := Restore(ctx, config.Config{DataDir: target}, snap.Path); err != nil {
+	if err := Restore(ctx, config.Config{DataDir: target, DatabaseURL: dsn}, snap.Path); err != nil {
 		t.Fatalf("Restore: %v", err)
 	}
 	restored := filepath.Join(target, "notes", testUser, filepath.Base(filepath.Dir(originals[0])), "note.md")
@@ -156,14 +170,14 @@ func TestRestoreRoundTripsNotes(t *testing.T) {
 		t.Fatalf("restored asset = %q, %v", asset, err)
 	}
 	// The installed tree must look like a live data directory: the snapshot
-	// members and journals are staging artifacts.
-	for _, unwanted := range []string{notesMemberName, dbMemberName + "-wal", dbMemberName + "-shm"} {
+	// members and the restore SQL are staging artifacts.
+	for _, unwanted := range []string{notesMemberName, dbMemberName, "restore.sql"} {
 		if _, err := os.Stat(filepath.Join(target, unwanted)); !os.IsNotExist(err) {
 			t.Fatalf("restored data directory contains %s (stat error %v)", unwanted, err)
 		}
 	}
 
-	db := openTestDB(t, target)
+	db := openTestDB(t, dsn)
 	defer db.Close()
 	id := filepath.Base(filepath.Dir(restored))
 	row, err := db.NoteByID(ctx, id)
@@ -173,21 +187,23 @@ func TestRestoreRoundTripsNotes(t *testing.T) {
 	if row.Revision != 2 || row.DeletedAt != nil || !row.HasMermaid {
 		t.Fatalf("restored row = %+v", row)
 	}
-	// The trash directory is intentionally not in the archive, so reindex
-	// removes the dangling trashed row: the index follows the files.
-	rows, err := db.AllNotes(ctx)
-	if err != nil {
+	// The dump restores the whole database, including the trashed note's row.
+	// The notes archive only carries the live tree, so that row stays trashed
+	// and its directory is absent, as it was before the snapshot.
+	var total, trashed int
+	if err := db.QueryRowContext(ctx,
+		"SELECT count(*), count(*) FILTER (WHERE deleted_at IS NOT NULL) FROM notes").Scan(&total, &trashed); err != nil {
 		t.Fatal(err)
 	}
-	if len(rows) != 1 {
-		t.Fatalf("restored rows = %d, want 1", len(rows))
+	if total != 2 || trashed != 1 {
+		t.Fatalf("restored notes total=%d trashed=%d, want 2 and 1", total, trashed)
 	}
 }
 
 func TestRestoreRefusesTamperedMember(t *testing.T) {
 	ctx := context.Background()
-	dir, _ := newDataset(t)
-	snap, err := Create(ctx, config.Config{DataDir: dir})
+	dir, dsn, _ := newDataset(t)
+	snap, err := Create(ctx, config.Config{DataDir: dir, DatabaseURL: dsn})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -208,7 +224,7 @@ func TestRestoreRefusesTamperedMember(t *testing.T) {
 	}
 
 	target := filepath.Join(t.TempDir(), "fresh")
-	err = Restore(ctx, config.Config{DataDir: target}, tampered)
+	err = Restore(ctx, config.Config{DataDir: target, DatabaseURL: dsn}, tampered)
 	if err == nil || !strings.Contains(err.Error(), "sha256") {
 		t.Fatalf("Restore tampered error = %v, want sha256 mismatch", err)
 	}
@@ -226,14 +242,7 @@ func maliciousSnapshot(t *testing.T) string {
 	if err := os.MkdirAll(snapDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	db, err := store.Open(filepath.Join(snapDir, dbMemberName))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := db.Migrate(); err != nil {
-		t.Fatal(err)
-	}
-	if err := db.Close(); err != nil {
+	if err := os.WriteFile(filepath.Join(snapDir, dbMemberName), []byte("not a dump"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if err := writeMaliciousArchive(filepath.Join(snapDir, notesMemberName)); err != nil {
@@ -248,6 +257,7 @@ func maliciousSnapshot(t *testing.T) string {
 		members[name] = m
 	}
 	if err := writeManifest(filepath.Join(snapDir, manifestName), Manifest{
+		FormatVersion: manifestFormatVersion, SchemaVersion: store.SchemaVersion,
 		CreatedAt: t0(), ToolVersion: "test", Members: members,
 	}); err != nil {
 		t.Fatal(err)
@@ -258,9 +268,10 @@ func maliciousSnapshot(t *testing.T) string {
 func TestRestoreRejectsTraversalMember(t *testing.T) {
 	ctx := context.Background()
 	snapDir := maliciousSnapshot(t)
+	dsn := testpg.DSN(t)
 	parent := t.TempDir()
 	target := filepath.Join(parent, "data")
-	err := Restore(ctx, config.Config{DataDir: target}, snapDir)
+	err := Restore(ctx, config.Config{DataDir: target, DatabaseURL: dsn}, snapDir)
 	if err == nil || !strings.Contains(err.Error(), "unsafe member") {
 		t.Fatalf("Restore traversal error = %v, want unsafe member", err)
 	}
@@ -271,8 +282,8 @@ func TestRestoreRejectsTraversalMember(t *testing.T) {
 
 func TestRestoreRefusesNonEmptyWithoutForce(t *testing.T) {
 	ctx := context.Background()
-	dir, _ := newDataset(t)
-	snap, err := Create(ctx, config.Config{DataDir: dir})
+	dir, dsn, _ := newDataset(t)
+	snap, err := Create(ctx, config.Config{DataDir: dir, DatabaseURL: dsn})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -280,24 +291,25 @@ func TestRestoreRefusesNonEmptyWithoutForce(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(target, "keep.txt"), []byte("keep"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := Restore(ctx, config.Config{DataDir: target}, snap.Path); err == nil || !strings.Contains(err.Error(), "not empty") {
+	if err := Restore(ctx, config.Config{DataDir: target, DatabaseURL: dsn}, snap.Path); err == nil || !strings.Contains(err.Error(), "not empty") {
 		t.Fatalf("Restore non-empty error = %v", err)
 	}
 	if _, err := os.Stat(filepath.Join(target, "keep.txt")); err != nil {
 		t.Fatalf("refused restore touched data: %v", err)
 	}
-	if err := RestoreWithOptions(ctx, config.Config{DataDir: target}, snap.Path, RestoreOptions{Force: true}); err != nil {
+	if err := RestoreWithOptions(ctx, config.Config{DataDir: target, DatabaseURL: dsn}, snap.Path, RestoreOptions{Force: true}); err != nil {
 		t.Fatalf("forced Restore: %v", err)
 	}
-	if _, err := os.Stat(filepath.Join(target, "notebook.db")); err != nil {
-		t.Fatalf("forced restore missing db: %v", err)
+	if _, err := os.Stat(filepath.Join(target, "notes")); err != nil {
+		t.Fatalf("forced restore missing notes: %v", err)
 	}
 }
 
 func TestPurgeRemovesOnlyOldTrash(t *testing.T) {
 	ctx := context.Background()
 	dir := t.TempDir()
-	db := openTestDB(t, dir)
+	dsn := testpg.DSN(t)
+	db := openTestDB(t, dsn)
 	oldID := note.NewID()
 	newID := note.NewID()
 	liveID := note.NewID()
@@ -311,7 +323,7 @@ func TestPurgeRemovesOnlyOldTrash(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	st, err := Purge(ctx, config.Config{DataDir: dir}, 24*time.Hour)
+	st, err := Purge(ctx, config.Config{DataDir: dir, DatabaseURL: dsn}, 24*time.Hour)
 	if err != nil {
 		t.Fatalf("Purge: %v", err)
 	}
@@ -322,15 +334,11 @@ func TestPurgeRemovesOnlyOldTrash(t *testing.T) {
 	if _, err := os.Stat(oldDir); !os.IsNotExist(err) {
 		t.Fatalf("old trash dir survived: %v", err)
 	}
-	for _, id := range []string{newID, liveID} {
-		if id == newID {
-			p, _ := note.TrashDir(dir, testUser, newID)
-			if _, err := os.Stat(filepath.Join(p, "note.md")); err != nil {
-				t.Fatalf("new trash removed: %v", err)
-			}
-		}
+	p, _ := note.TrashDir(dir, testUser, newID)
+	if _, err := os.Stat(filepath.Join(p, "note.md")); err != nil {
+		t.Fatalf("new trash removed: %v", err)
 	}
-	db = openTestDB(t, dir)
+	db = openTestDB(t, dsn)
 	defer db.Close()
 	if _, err := db.NoteByID(ctx, oldID); err == nil {
 		t.Fatal("old trash row survived purge")
@@ -369,7 +377,7 @@ func TestPruneKeepsNewestSnapshots(t *testing.T) {
 // that: seventeen creates in one second free the bare timestamp name (pruning
 // the oldest), the next create reuses it, and prune must not delete it again.
 func TestCreateNeverPrunesTheSnapshotItJustWrote(t *testing.T) {
-	dir, _ := newDataset(t)
+	dir, dsn, _ := newDataset(t)
 	fixed := t0()
 	origNow := nowFunc
 	nowFunc = func() time.Time { return fixed }
@@ -378,7 +386,7 @@ func TestCreateNeverPrunesTheSnapshotItJustWrote(t *testing.T) {
 	backups := filepath.Join(dir, "backups")
 	var snaps []Snapshot
 	for i := 0; i < keepSnapshots+3; i++ {
-		snap, err := Create(context.Background(), config.Config{DataDir: dir})
+		snap, err := Create(context.Background(), config.Config{DataDir: dir, DatabaseURL: dsn})
 		if err != nil {
 			t.Fatalf("Create #%d: %v", i, err)
 		}
@@ -418,7 +426,8 @@ func TestCreateNeverPrunesTheSnapshotItJustWrote(t *testing.T) {
 func TestPurgeSkipsNoteRestoredAfterScan(t *testing.T) {
 	ctx := context.Background()
 	dir := t.TempDir()
-	db := openTestDB(t, dir)
+	dsn := testpg.DSN(t)
+	db := openTestDB(t, dsn)
 	id := note.NewID()
 	trashPath := writeTestNote(t, dir, id, 2, ptrTime(time.Now().UTC().Add(-48*time.Hour)), "trashed")
 	if _, err := reindex.Run(ctx, dir, db); err != nil {
@@ -445,18 +454,18 @@ func TestPurgeSkipsNoteRestoredAfterScan(t *testing.T) {
 			t.Error(err)
 			return
 		}
-		restored, err := store.Open(filepath.Join(dir, "notebook.db"))
+		restored, err := store.Open(dsn)
 		if err != nil {
 			t.Error(err)
 			return
 		}
 		defer restored.Close()
-		if _, err := restored.Exec(ctx, "UPDATE notes SET deleted_at = NULL WHERE id = ?", id); err != nil {
+		if _, err := restored.ExecContext(ctx, "UPDATE notes SET deleted_at = NULL WHERE id = $1", id); err != nil {
 			t.Error(err)
 		}
 	}
 
-	st, err := Purge(ctx, config.Config{DataDir: dir}, 24*time.Hour)
+	st, err := Purge(ctx, config.Config{DataDir: dir, DatabaseURL: dsn}, 24*time.Hour)
 	if err != nil {
 		t.Fatalf("Purge: %v", err)
 	}
@@ -466,7 +475,7 @@ func TestPurgeSkipsNoteRestoredAfterScan(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(liveDir, "note.md")); err != nil {
 		t.Fatalf("restored note directory was removed: %v", err)
 	}
-	db = openTestDB(t, dir)
+	db = openTestDB(t, dsn)
 	defer db.Close()
 	row, err := db.NoteByID(ctx, id)
 	if err != nil {
@@ -483,9 +492,10 @@ func TestPurgeSkipsNoteRestoredAfterScan(t *testing.T) {
 func TestRestoreFailureLeavesTargetRetryable(t *testing.T) {
 	ctx := context.Background()
 	bad := maliciousSnapshot(t)
+	dsn := testpg.DSN(t)
 	parent := t.TempDir()
 	target := filepath.Join(parent, "data")
-	err := Restore(ctx, config.Config{DataDir: target}, bad)
+	err := Restore(ctx, config.Config{DataDir: target, DatabaseURL: dsn}, bad)
 	if err == nil || !strings.Contains(err.Error(), "unsafe member") {
 		t.Fatalf("restore of traversal snapshot = %v, want unsafe member", err)
 	}
@@ -500,16 +510,16 @@ func TestRestoreFailureLeavesTargetRetryable(t *testing.T) {
 		t.Fatalf("failed restore left %s behind", e.Name())
 	}
 
-	goodDir, _ := newDataset(t)
-	good, err := Create(ctx, config.Config{DataDir: goodDir})
+	goodDir, goodDSN, _ := newDataset(t)
+	good, err := Create(ctx, config.Config{DataDir: goodDir, DatabaseURL: goodDSN})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := Restore(ctx, config.Config{DataDir: target}, good.Path); err != nil {
+	if err := Restore(ctx, config.Config{DataDir: target, DatabaseURL: goodDSN}, good.Path); err != nil {
 		t.Fatalf("retry without -force: %v", err)
 	}
-	if _, err := os.Stat(filepath.Join(target, dbMemberName)); err != nil {
-		t.Fatalf("retried restore missing database: %v", err)
+	if _, err := os.Stat(filepath.Join(target, "notes")); err != nil {
+		t.Fatalf("retried restore missing notes: %v", err)
 	}
 }
 
@@ -518,8 +528,8 @@ func TestRestoreFailureLeavesTargetRetryable(t *testing.T) {
 // from under it.
 func TestRestoreRefusesLiveDataDirectory(t *testing.T) {
 	ctx := context.Background()
-	dir, _ := newDataset(t)
-	snap, err := Create(ctx, config.Config{DataDir: dir})
+	dir, dsn, _ := newDataset(t)
+	snap, err := Create(ctx, config.Config{DataDir: dir, DatabaseURL: dsn})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -528,7 +538,7 @@ func TestRestoreRefusesLiveDataDirectory(t *testing.T) {
 		t.Fatalf("Acquire: %v", err)
 	}
 	defer lock.Close()
-	err = RestoreWithOptions(ctx, config.Config{DataDir: dir}, snap.Path, RestoreOptions{Force: true})
+	err = RestoreWithOptions(ctx, config.Config{DataDir: dir, DatabaseURL: dsn}, snap.Path, RestoreOptions{Force: true})
 	if err == nil || !errors.Is(err, datalock.ErrLocked) {
 		t.Fatalf("restore of a locked data dir = %v, want ErrLocked", err)
 	}
@@ -597,7 +607,8 @@ func tagShareHash(raw string) string {
 func TestSnapshotRestoreTagShares(t *testing.T) {
 	ctx := context.Background()
 	dir := t.TempDir()
-	db := openTestDB(t, dir)
+	dsn := testpg.DSN(t)
+	db := openTestDB(t, dsn)
 	if err := db.CreateUser(ctx, store.User{ID: testUser, Username: "testuser", Hash: "x", Role: store.RoleUser}); err != nil {
 		t.Fatalf("CreateUser: %v", err)
 	}
@@ -655,16 +666,16 @@ func TestSnapshotRestoreTagShares(t *testing.T) {
 		t.Fatalf("close source db: %v", err)
 	}
 
-	snap, err := Create(ctx, config.Config{DataDir: dir})
+	snap, err := Create(ctx, config.Config{DataDir: dir, DatabaseURL: dsn})
 	if err != nil {
 		t.Fatalf("Create snapshot: %v", err)
 	}
 	target := t.TempDir()
-	if err := Restore(ctx, config.Config{DataDir: target}, snap.Path); err != nil {
+	if err := Restore(ctx, config.Config{DataDir: target, DatabaseURL: dsn}, snap.Path); err != nil {
 		t.Fatalf("Restore: %v", err)
 	}
 
-	restored := openTestDB(t, target)
+	restored := openTestDB(t, dsn)
 	defer restored.Close()
 
 	// Tag definitions and note relations are preserved.
@@ -707,10 +718,10 @@ func TestSnapshotRestoreTagShares(t *testing.T) {
 	// The single-note share record is unchanged and still resolves.
 	var (
 		tokenHash string
-		revoked   sql.NullString
+		revoked   sql.NullTime
 	)
 	if err := restored.QueryRowContext(ctx,
-		"SELECT token_hash, revoked_at FROM share_links WHERE id = ?", single.ID).Scan(&tokenHash, &revoked); err != nil {
+		"SELECT token_hash, revoked_at FROM share_links WHERE id = $1", single.ID).Scan(&tokenHash, &revoked); err != nil {
 		t.Fatalf("select single-note share: %v", err)
 	}
 	if tokenHash != tagShareHash(rawSingle) || revoked.Valid {
@@ -736,5 +747,271 @@ func TestSnapshotRestoreTagShares(t *testing.T) {
 	}
 	if _, err := restored.ResolveShareLink(ctx, rawSingle); err != nil {
 		t.Fatalf("reindex revoked single-note share: %v", err)
+	}
+}
+
+// TestRestoreRoundTripsAllTables seeds every table, snapshots, wipes the
+// database, restores, and verifies every table and a representative value came
+// back. Collection links are revoked by restore; single-note links are not.
+func TestRestoreRoundTripsAllTables(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	dsn := testpg.DSN(t)
+	db := openTestDB(t, dsn)
+	secondID := note.NewID()
+	if err := db.CreateUser(ctx, store.User{ID: testUser, Username: "testuser", Hash: "x", Role: store.RoleAdmin}); err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+	if err := db.CreateUser(ctx, store.User{ID: secondID, Username: "second", Hash: "y", Role: store.RoleUser}); err != nil {
+		t.Fatalf("CreateUser second: %v", err)
+	}
+	if err := db.SetUserDisabled(ctx, secondID, true); err != nil {
+		t.Fatalf("SetUserDisabled: %v", err)
+	}
+	if err := db.SetSetting(ctx, "site.name", "Notebook"); err != nil {
+		t.Fatalf("SetSetting: %v", err)
+	}
+	rawToken, _, err := db.CreateAPIToken(ctx, testUser, "cli")
+	if err != nil {
+		t.Fatalf("CreateAPIToken: %v", err)
+	}
+	sessionRaw, err := db.CreateSession(ctx, testUser, time.Hour)
+	if err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+	work, err := db.CreateTag(ctx, testUser, "Work")
+	if err != nil {
+		t.Fatalf("CreateTag: %v", err)
+	}
+	liveID := note.NewID()
+	writeTestNote(t, dir, liveID, 1, nil, "live", work.ID)
+	if _, err := reindex.Run(ctx, dir, db); err != nil {
+		t.Fatalf("reindex: %v", err)
+	}
+	rawShare, _, err := db.CreateShareLink(ctx, testUser, liveID, store.ShareTTL)
+	if err != nil {
+		t.Fatalf("CreateShareLink: %v", err)
+	}
+	tagHash := tagShareHash("collection-token")
+	if _, err := db.CreateTagShare(ctx, testUser, work.ID, tagHash, time.Now().UTC(), nil); err != nil {
+		t.Fatalf("CreateTagShare: %v", err)
+	}
+	if _, err := db.ExecContext(ctx,
+		`INSERT INTO audit_log (id, actor_id, action, target_id, at) VALUES ($1, $2, $3, $4, $5)`,
+		"a-1", testUser, "test-action", testUser, t0()); err != nil {
+		t.Fatalf("insert audit row: %v", err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	snap, err := Create(ctx, config.Config{DataDir: dir, DatabaseURL: dsn})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+
+	// Mutate every table: delete rows in foreign-key order.
+	db = openTestDB(t, dsn)
+	for _, table := range []string{
+		"note_tags", "tag_share_links", "share_links", "api_tokens", "sessions",
+		"audit_log", "settings", "notes", "tags", "users",
+	} {
+		if _, err := db.ExecContext(ctx, "DELETE FROM "+table); err != nil {
+			t.Fatalf("delete %s: %v", table, err)
+		}
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	target := t.TempDir()
+	if err := Restore(ctx, config.Config{DataDir: target, DatabaseURL: dsn}, snap.Path); err != nil {
+		t.Fatalf("Restore: %v", err)
+	}
+	restored := openTestDB(t, dsn)
+	defer restored.Close()
+
+	wantCounts := map[string]int{
+		"users": 2, "sessions": 1, "api_tokens": 1, "audit_log": 1, "notes": 1,
+		"share_links": 1, "tags": 1, "note_tags": 1, "tag_share_links": 1, "settings": 1,
+	}
+	for table, want := range wantCounts {
+		var got int
+		if err := restored.QueryRowContext(ctx, "SELECT count(*) FROM "+table).Scan(&got); err != nil {
+			t.Fatalf("count %s: %v", table, err)
+		}
+		if got != want {
+			t.Fatalf("%s rows after restore = %d, want %d", table, got, want)
+		}
+	}
+
+	u, err := restored.UserByID(ctx, secondID)
+	if err != nil {
+		t.Fatalf("UserByID: %v", err)
+	}
+	if !u.Disabled {
+		t.Fatalf("restored user disabled = %v, want true", u.Disabled)
+	}
+	value, ok, err := restored.Setting(ctx, "site.name")
+	if err != nil || !ok || value != "Notebook" {
+		t.Fatalf("Setting = %q, %v, %v", value, ok, err)
+	}
+	if _, err := restored.UserByAPIToken(ctx, rawToken); err != nil {
+		t.Fatalf("UserByAPIToken: %v", err)
+	}
+	if _, err := restored.SessionInfo(ctx, sessionRaw); err != nil {
+		t.Fatalf("SessionInfo: %v", err)
+	}
+	row, err := restored.NoteByID(ctx, liveID)
+	if err != nil {
+		t.Fatalf("NoteByID: %v", err)
+	}
+	if len(row.TagIDs) != 1 || row.TagIDs[0] != work.ID {
+		t.Fatalf("restored note tags = %v, want [%s]", row.TagIDs, work.ID)
+	}
+	if _, err := restored.ResolveShareLink(ctx, rawShare); err != nil {
+		t.Fatalf("single-note share after restore: %v", err)
+	}
+	if _, err := restored.ResolveTagShare(ctx, tagHash, time.Now().UTC()); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("collection share after restore = %v, want ErrNotFound", err)
+	}
+	var action string
+	if err := restored.QueryRowContext(ctx, "SELECT action FROM audit_log WHERE id = $1", "a-1").Scan(&action); err != nil {
+		t.Fatalf("audit row: %v", err)
+	}
+	if action != "test-action" {
+		t.Fatalf("audit action = %q", action)
+	}
+}
+
+func TestRestoreRejectsOldFormatManifest(t *testing.T) {
+	ctx := context.Background()
+	snapDir := filepath.Join(t.TempDir(), "snap")
+	if err := os.MkdirAll(snapDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// The pre-PostgreSQL manifest: no formatVersion, a SQLite notebook.db member.
+	m := Manifest{
+		CreatedAt: t0(), ToolVersion: "old", Members: map[string]Member{
+			"notebook.db":   {Size: 1, SHA256: strings.Repeat("0", 64)},
+			notesMemberName: {Size: 1, SHA256: strings.Repeat("0", 64)},
+		},
+	}
+	if err := writeManifest(filepath.Join(snapDir, manifestName), m); err != nil {
+		t.Fatal(err)
+	}
+	dsn := testpg.DSN(t)
+	target := filepath.Join(t.TempDir(), "data")
+	err := Restore(ctx, config.Config{DataDir: target, DatabaseURL: dsn}, snapDir)
+	if err == nil || !strings.Contains(err.Error(), "old snapshot format; restore with the previous notebook binary") {
+		t.Fatalf("old-format restore error = %v, want old-binary message", err)
+	}
+	if _, statErr := os.Stat(target); !os.IsNotExist(statErr) {
+		t.Fatalf("old-format restore created data: %v", statErr)
+	}
+}
+
+func TestRestoreRejectsNewerSchemaVersion(t *testing.T) {
+	ctx := context.Background()
+	snapDir := filepath.Join(t.TempDir(), "snap")
+	if err := os.MkdirAll(snapDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	m := Manifest{
+		FormatVersion: manifestFormatVersion,
+		SchemaVersion: store.SchemaVersion + 1,
+		CreatedAt:     t0(), ToolVersion: "new", Members: map[string]Member{
+			dbMemberName:    {Size: 1, SHA256: strings.Repeat("0", 64)},
+			notesMemberName: {Size: 1, SHA256: strings.Repeat("0", 64)},
+		},
+	}
+	if err := writeManifest(filepath.Join(snapDir, manifestName), m); err != nil {
+		t.Fatal(err)
+	}
+	dsn := testpg.DSN(t)
+	target := filepath.Join(t.TempDir(), "data")
+	err := Restore(ctx, config.Config{DataDir: target, DatabaseURL: dsn}, snapDir)
+	if err == nil || !strings.Contains(err.Error(), "schema version") {
+		t.Fatalf("newer-schema restore error = %v, want schema-version refusal", err)
+	}
+}
+
+func TestCreateRejectsMissingPgDump(t *testing.T) {
+	ctx := context.Background()
+	dir, dsn, _ := newDataset(t)
+	missing := filepath.Join(t.TempDir(), "no-pg_dump")
+	_, err := Create(ctx, config.Config{DataDir: dir, DatabaseURL: dsn, PGDumpPath: missing})
+	if err == nil || !strings.Contains(err.Error(), "no-pg_dump") {
+		t.Fatalf("Create with missing pg_dump = %v, want path in error", err)
+	}
+	if _, statErr := os.Stat(filepath.Join(dir, "backups")); !os.IsNotExist(statErr) {
+		t.Fatalf("failed create left a snapshot directory: %v", statErr)
+	}
+}
+
+func TestCreateRejectsPgDumpVersionMismatch(t *testing.T) {
+	ctx := context.Background()
+	dir, dsn, _ := newDataset(t)
+	script := filepath.Join(t.TempDir(), "pg_dump")
+	if err := os.WriteFile(script, []byte("#!/bin/sh\necho 'pg_dump (PostgreSQL) 16.0'\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	_, err := Create(ctx, config.Config{DataDir: dir, DatabaseURL: dsn, PGDumpPath: script})
+	if err == nil || !strings.Contains(err.Error(), "major version 16") {
+		t.Fatalf("Create with version-mismatched pg_dump = %v, want major-version refusal", err)
+	}
+}
+
+func TestRestoreRejectsMissingTools(t *testing.T) {
+	ctx := context.Background()
+	dir, dsn, _ := newDataset(t)
+	snap, err := Create(ctx, config.Config{DataDir: dir, DatabaseURL: dsn})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name    string
+		restore string
+		psql    string
+		want    string
+	}{
+		{"pg_restore", filepath.Join(t.TempDir(), "no-pg_restore"), "", "no-pg_restore"},
+		{"psql", "", filepath.Join(t.TempDir(), "no-psql"), "no-psql"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			target := filepath.Join(t.TempDir(), "data")
+			cfg := config.Config{DataDir: target, DatabaseURL: dsn}
+			if tc.restore != "" {
+				cfg.PGRestorePath = tc.restore
+			}
+			if tc.psql != "" {
+				cfg.PSQLPath = tc.psql
+			}
+			err := Restore(ctx, cfg, snap.Path)
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("Restore with missing %s = %v, want %q in error", tc.name, err, tc.want)
+			}
+			if _, statErr := os.Stat(target); !os.IsNotExist(statErr) {
+				t.Fatalf("failed restore created data: %v", statErr)
+			}
+		})
+	}
+}
+
+func TestRestoreRejectsToolVersionMismatch(t *testing.T) {
+	ctx := context.Background()
+	dir, dsn, _ := newDataset(t)
+	snap, err := Create(ctx, config.Config{DataDir: dir, DatabaseURL: dsn})
+	if err != nil {
+		t.Fatal(err)
+	}
+	script := filepath.Join(t.TempDir(), "psql")
+	if err := os.WriteFile(script, []byte("#!/bin/sh\necho 'psql (PostgreSQL) 16.0'\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(t.TempDir(), "data")
+	err = Restore(ctx, config.Config{DataDir: target, DatabaseURL: dsn, PSQLPath: script}, snap.Path)
+	if err == nil || !strings.Contains(err.Error(), "major version 16") {
+		t.Fatalf("Restore with version-mismatched psql = %v, want major-version refusal", err)
 	}
 }

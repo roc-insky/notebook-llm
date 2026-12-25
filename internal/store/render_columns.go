@@ -32,9 +32,9 @@ func (db *DB) SyncRevisionFromFile(ctx context.Context, id string, oldRevision, 
 	}
 
 	res, err := db.Exec(ctx,
-		"UPDATE notes SET revision = ?, updated_at = ?, title = ? "+
-			"WHERE id = ? AND revision = ? AND render_status = 'rendering' AND deleted_at IS NULL",
-		revision, formatTime(updatedAt), title, id, oldRevision)
+		"UPDATE notes SET revision = $1, updated_at = $2, title = $3 "+
+			"WHERE id = $4 AND revision = $5 AND render_status = 'rendering' AND deleted_at IS NULL",
+		revision, timeValue(updatedAt), title, id, oldRevision)
 	if err != nil {
 		return false, fmt.Errorf("store: sync revision %q: %w", id, err)
 	}
@@ -62,7 +62,7 @@ func (db *DB) RenderStateByID(ctx context.Context, id string) (RenderState, erro
 		message  sql.NullString
 	)
 	err := db.QueryRowContext(ctx,
-		"SELECT render_status, rendered_revision, render_error FROM notes WHERE id = ?", id).
+		"SELECT render_status, rendered_revision, render_error FROM notes WHERE id = $1", id).
 		Scan(&status, &rendered, &message)
 	if errors.Is(err, sql.ErrNoRows) {
 		return RenderState{}, ErrNotFound

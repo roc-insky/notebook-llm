@@ -2,7 +2,6 @@ package httpapi_test
 
 import (
 	"context"
-	"database/sql"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -415,8 +414,8 @@ func TestTagExposureConfirmation(t *testing.T) {
 		note3 := e.createNote(alice, "Expire", "e1")
 		payload3 := map[string]any{"revision": 1, "body": "e2", "tagIds": []string{tag3.ID}}
 		conflict3 := requireExposure(t, e.putNote(alice, note3.ID, payload3, ""))
-		if _, err := e.DB.DB.Exec("UPDATE tag_share_links SET expires_at = ? WHERE tag_id = ?",
-			"2000-01-01T00:00:00Z", tag3.ID); err != nil {
+		if _, err := e.DB.DB.Exec("UPDATE tag_share_links SET expires_at = $1 WHERE tag_id = $2",
+			time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC), tag3.ID); err != nil {
 			t.Fatalf("expire link: %v", err)
 		}
 		rec = e.putNote(alice, note3.ID, payload3, conflict3.Confirmation)
@@ -507,25 +506,21 @@ func TestTagExposureConfirmation(t *testing.T) {
 			jsonBody(e.T, map[string]any{"revision": 1, "body": "v2", "tagIds": []string{linkFirstTag.ID}}))
 		addReq.AddCookie(cookie)
 
-		// A second connection holds the SQLite write lock. Session reads still
-		// succeed under WAL, so the link request reaches the account lock and
-		// then blocks on its write; the add request waits on the account lock.
-		dsn := "file:" + filepath.Join(e.Dir, "notebook.db") +
-			"?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)"
-		locker, err := sql.Open("sqlite", dsn)
-		if err != nil {
-			t.Fatalf("open writer lock connection: %v", err)
-		}
-		defer locker.Close()
-		locker.SetMaxOpenConns(1)
+		// A second connection holds an exclusive table lock on tag_share_links.
+		// Session reads still succeed, so the link request reaches the account
+		// lock and then blocks on its insert; the add request waits on the
+		// account lock.
 		ctx := context.Background()
-		conn, err := locker.Conn(ctx)
+		conn, err := e.DB.Conn(ctx)
 		if err != nil {
 			t.Fatalf("acquire writer lock connection: %v", err)
 		}
 		defer conn.Close()
-		if _, err := conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
-			t.Fatalf("begin immediate: %v", err)
+		if _, err := conn.ExecContext(ctx, "BEGIN"); err != nil {
+			t.Fatalf("begin: %v", err)
+		}
+		if _, err := conn.ExecContext(ctx, "LOCK TABLE tag_share_links IN ACCESS EXCLUSIVE MODE"); err != nil {
+			t.Fatalf("lock tag_share_links: %v", err)
 		}
 		defer conn.ExecContext(ctx, "ROLLBACK")
 

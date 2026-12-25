@@ -156,7 +156,7 @@ func TestTagShareHTTPLifecycle(t *testing.T) {
 		t.Fatalf("expiresAt = %s, want ~%s", short.ExpiresAt, before.Add(30*time.Minute))
 	}
 	var stored string
-	if err := e.DB.QueryRow("SELECT token_hash FROM tag_share_links WHERE id = ?", short.ID).Scan(&stored); err != nil {
+	if err := e.DB.QueryRow("SELECT token_hash FROM tag_share_links WHERE id = $1", short.ID).Scan(&stored); err != nil {
 		t.Fatalf("select tag share token_hash: %v", err)
 	}
 	if stored != tagTokenHash(shortToken) || stored == shortToken {

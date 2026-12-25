@@ -16,6 +16,7 @@ import (
 	"notebook/internal/reindex"
 	"notebook/internal/render"
 	"notebook/internal/store"
+	"notebook/internal/testpg"
 )
 
 const testUser = "u-0123456789abcdef"
@@ -24,17 +25,9 @@ func fixedTime() time.Time {
 	return time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
 }
 
-func openDB(t *testing.T, dir string) *store.DB {
+func openDB(t *testing.T, _ string) *store.DB {
 	t.Helper()
-	db, err := store.Open(filepath.Join(dir, "notebook.db"))
-	if err != nil {
-		t.Fatalf("open db: %v", err)
-	}
-	t.Cleanup(func() { _ = db.Close() })
-	if err := db.Migrate(); err != nil {
-		t.Fatalf("migrate: %v", err)
-	}
-	return db
+	return testpg.Open(t)
 }
 
 func writeNote(t *testing.T, dataDir, userID, id string, rev int, deleted *time.Time, body string) string {
@@ -169,7 +162,7 @@ func TestRunQueuesDriftedRenders(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if _, err := db.Exec(ctx, `UPDATE notes SET rendered_revision = 1, render_status = 'ready' WHERE id = ?`, id); err != nil {
+	if _, err := db.Exec(ctx, `UPDATE notes SET rendered_revision = 1, render_status = 'ready' WHERE id = $1`, id); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := reindex.Run(ctx, dir, db); err != nil {
@@ -179,7 +172,7 @@ func TestRunQueuesDriftedRenders(t *testing.T) {
 		t.Fatalf("render_status = %q, want queued", got)
 	}
 
-	if _, err := db.Exec(ctx, `UPDATE notes SET rendered_revision = 2, render_status = 'ready' WHERE id = ?`, id); err != nil {
+	if _, err := db.Exec(ctx, `UPDATE notes SET rendered_revision = 2, render_status = 'ready' WHERE id = $1`, id); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := reindex.Run(ctx, dir, db); err != nil {
@@ -268,7 +261,7 @@ func TestDryRunWritesNothing(t *testing.T) {
 func renderStatus(t *testing.T, db *store.DB, id string) string {
 	t.Helper()
 	var status string
-	if err := db.QueryRow(`SELECT render_status FROM notes WHERE id = ?`, id).Scan(&status); err != nil {
+	if err := db.QueryRow(`SELECT render_status FROM notes WHERE id = $1`, id).Scan(&status); err != nil {
 		t.Fatal(err)
 	}
 	return status
@@ -314,7 +307,7 @@ func TestRunQueuesRenderWhenBodyChangesWithoutRevisionBump(t *testing.T) {
 		t.Fatalf("render_status = %q, want queued after a body edit", got)
 	}
 	var rendered sql.NullInt64
-	if err := db.QueryRow("SELECT rendered_revision FROM notes WHERE id = ?", id).Scan(&rendered); err != nil {
+	if err := db.QueryRow("SELECT rendered_revision FROM notes WHERE id = $1", id).Scan(&rendered); err != nil {
 		t.Fatal(err)
 	}
 	if rendered.Valid {
@@ -389,7 +382,7 @@ func runWorkerUntil(t *testing.T, w *render.Worker, db *store.DB, id string, rev
 	for time.Now().Before(deadline) {
 		var status string
 		var rendered sql.NullInt64
-		if err := db.QueryRow("SELECT render_status, rendered_revision FROM notes WHERE id = ?", id).
+		if err := db.QueryRow("SELECT render_status, rendered_revision FROM notes WHERE id = $1", id).
 			Scan(&status, &rendered); err != nil {
 			t.Fatal(err)
 		}
@@ -538,10 +531,10 @@ func TestReindexTags(t *testing.T) {
 	}
 
 	// Same revision, wrong derived relation: reindex repairs it.
-	if _, err := db.Exec(ctx, "DELETE FROM note_tags WHERE note_id = ?", n1); err != nil {
+	if _, err := db.Exec(ctx, "DELETE FROM note_tags WHERE note_id = $1", n1); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.Exec(ctx, "INSERT INTO note_tags (user_id, note_id, tag_id) VALUES (?, ?, ?)",
+	if _, err := db.Exec(ctx, "INSERT INTO note_tags (user_id, note_id, tag_id) VALUES ($1, $2, $3)",
 		"u-alice", n1, aliceHome.ID); err != nil {
 		t.Fatal(err)
 	}
@@ -557,7 +550,7 @@ func TestReindexTags(t *testing.T) {
 	}
 
 	// Same revision, relation missing entirely: still reported and repaired.
-	if _, err := db.Exec(ctx, "DELETE FROM note_tags WHERE note_id = ?", n1); err != nil {
+	if _, err := db.Exec(ctx, "DELETE FROM note_tags WHERE note_id = $1", n1); err != nil {
 		t.Fatal(err)
 	}
 	st, err = reindex.Run(ctx, dir, db)

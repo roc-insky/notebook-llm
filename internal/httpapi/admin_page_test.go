@@ -104,7 +104,7 @@ func TestAdminPageCreatesUserWithVisibleTempPassword(t *testing.T) {
 	}
 	var n int
 	if err := e.DB.QueryRowContext(context.Background(),
-		"SELECT COUNT(*) FROM audit_log WHERE action = ? AND target_id = ?",
+		"SELECT COUNT(*) FROM audit_log WHERE action = $1 AND target_id = $2",
 		store.AuditCreateUser, alice.ID).Scan(&n); err != nil {
 		t.Fatalf("count audit: %v", err)
 	}
@@ -167,7 +167,7 @@ func TestAdminPageResetHandsOutWorkingPassword(t *testing.T) {
 
 	var live int
 	if err := e.DB.QueryRowContext(context.Background(),
-		"SELECT COUNT(*) FROM sessions WHERE user_id = ?", alice.ID).Scan(&live); err != nil {
+		"SELECT COUNT(*) FROM sessions WHERE user_id = $1", alice.ID).Scan(&live); err != nil {
 		t.Fatalf("count sessions: %v", err)
 	}
 	// login() just created one, so exactly that one remains.

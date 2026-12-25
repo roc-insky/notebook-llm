@@ -12,6 +12,8 @@ import (
 	"testing"
 
 	_ "github.com/jackc/pgx/v5/stdlib"
+
+	"notebook/internal/store"
 )
 
 const envVar = "NOTEBOOK_TEST_DATABASE_URL"
@@ -33,6 +35,25 @@ func DSN(t testing.TB) string {
 		}
 	})
 	return dsn
+}
+
+// Open returns a store connected to a fresh schema and migrated to the current
+// schema version. The connection and schema are cleaned up when t finishes.
+func Open(t testing.TB) *store.DB {
+	t.Helper()
+	db, err := store.Open(DSN(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := db.Close(); err != nil {
+			t.Errorf("testpg: close store: %v", err)
+		}
+	})
+	if err := db.Migrate(); err != nil {
+		t.Fatal(err)
+	}
+	return db
 }
 
 func createSchema(env string) (dsn, schema string, err error) {

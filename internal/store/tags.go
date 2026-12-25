@@ -73,7 +73,7 @@ func (db *DB) CreateTag(ctx context.Context, userID, name string) (Tag, error) {
 	}
 	t := Tag{ID: ulid.Make().String(), UserID: userID, Name: name}
 	if _, err := db.Exec(ctx,
-		"INSERT INTO tags (id, user_id, name, name_key) VALUES (?, ?, ?, ?)",
+		"INSERT INTO tags (id, user_id, name, name_key) VALUES ($1, $2, $3, $4)",
 		t.ID, t.UserID, t.Name, key); err != nil {
 		if isUniqueViolation(err) {
 			return Tag{}, fmt.Errorf("%w: tag %q for user %q", ErrDuplicate, name, userID)
@@ -88,7 +88,7 @@ func (db *DB) CreateTag(ctx context.Context, userID, name string) (Tag, error) {
 func (db *DB) GetTag(ctx context.Context, userID, tagID string) (Tag, error) {
 	var t Tag
 	err := db.QueryRowContext(ctx,
-		"SELECT id, user_id, name FROM tags WHERE id = ? AND user_id = ?", tagID, userID).
+		"SELECT id, user_id, name FROM tags WHERE id = $1 AND user_id = $2", tagID, userID).
 		Scan(&t.ID, &t.UserID, &t.Name)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Tag{}, fmt.Errorf("%w: tag %q for user %q: %w", ErrNotFound, tagID, userID, err)
@@ -107,9 +107,9 @@ func (db *DB) ListTags(ctx context.Context, userID, query string) ([]Tag, error)
 		sqlText strings.Builder
 		args    = []any{userID}
 	)
-	sqlText.WriteString("SELECT id, user_id, name FROM tags WHERE user_id = ?")
+	sqlText.WriteString("SELECT id, user_id, name FROM tags WHERE user_id = $1")
 	if q := strings.TrimSpace(query); q != "" {
-		sqlText.WriteString(" AND name_key LIKE ? ESCAPE '\\'")
+		sqlText.WriteString(" AND name_key LIKE $2 ESCAPE '\\'")
 		args = append(args, "%"+escapeLike(tagNameKey(q))+"%")
 	}
 	sqlText.WriteString(" ORDER BY name_key, id")
@@ -141,7 +141,7 @@ func (db *DB) RenameTag(ctx context.Context, userID, tagID, name string) (Tag, e
 		return Tag{}, err
 	}
 	res, err := db.Exec(ctx,
-		"UPDATE tags SET name = ?, name_key = ? WHERE id = ? AND user_id = ?",
+		"UPDATE tags SET name = $1, name_key = $2 WHERE id = $3 AND user_id = $4",
 		name, key, tagID, userID)
 	if err != nil {
 		if isUniqueViolation(err) {
@@ -170,18 +170,18 @@ func (db *DB) DeleteTag(ctx context.Context, userID, tagID string) error {
 	defer tx.Rollback()
 
 	if _, err := tx.ExecContext(ctx,
-		"DELETE FROM note_tags WHERE tag_id = ? AND user_id = ?", tagID, userID); err != nil {
+		"DELETE FROM note_tags WHERE tag_id = $1 AND user_id = $2", tagID, userID); err != nil {
 		return fmt.Errorf("store: delete tag %q relations: %w", tagID, err)
 	}
 	// Collection links must disappear with the tag; the composite foreign key
 	// also cascades, but deleting explicitly keeps the invariant independent of
 	// foreign-key enforcement settings.
 	if _, err := tx.ExecContext(ctx,
-		"DELETE FROM tag_share_links WHERE tag_id = ? AND user_id = ?", tagID, userID); err != nil {
+		"DELETE FROM tag_share_links WHERE tag_id = $1 AND user_id = $2", tagID, userID); err != nil {
 		return fmt.Errorf("store: delete tag %q shares: %w", tagID, err)
 	}
 	res, err := tx.ExecContext(ctx,
-		"DELETE FROM tags WHERE id = ? AND user_id = ?", tagID, userID)
+		"DELETE FROM tags WHERE id = $1 AND user_id = $2", tagID, userID)
 	if err != nil {
 		return fmt.Errorf("store: delete tag %q: %w", tagID, err)
 	}
@@ -209,7 +209,7 @@ type queryer interface {
 // IDs from another account are ignored rather than rejected, because the
 // Markdown file also carries tags deleted since the file was saved.
 func replaceNoteTags(ctx context.Context, tx *sql.Tx, noteID, userID string, tagIDs []string) error {
-	if _, err := tx.ExecContext(ctx, "DELETE FROM note_tags WHERE note_id = ?", noteID); err != nil {
+	if _, err := tx.ExecContext(ctx, "DELETE FROM note_tags WHERE note_id = $1", noteID); err != nil {
 		return fmt.Errorf("delete old relations: %w", err)
 	}
 	for _, tagID := range tagIDs {
@@ -217,8 +217,9 @@ func replaceNoteTags(ctx context.Context, tx *sql.Tx, noteID, userID string, tag
 			continue
 		}
 		if _, err := tx.ExecContext(ctx,
-			"INSERT OR IGNORE INTO note_tags (user_id, note_id, tag_id) "+
-				"SELECT user_id, ?, id FROM tags WHERE id = ? AND user_id = ?",
+			"INSERT INTO note_tags (user_id, note_id, tag_id) "+
+				"SELECT user_id, $1, id FROM tags WHERE id = $2 AND user_id = $3 "+
+				"ON CONFLICT DO NOTHING",
 			noteID, tagID, userID); err != nil {
 			return fmt.Errorf("insert relation for tag %q: %w", tagID, err)
 		}
@@ -234,8 +235,7 @@ func loadNoteTagIDs(ctx context.Context, q queryer, noteIDs []string) (map[strin
 	if len(noteIDs) == 0 {
 		return out, nil
 	}
-	// Deduplicate and query in chunks: AllNotes can hand this every note ID,
-	// which would exceed SQLite's bind-parameter limit in one statement.
+	// Deduplicate before binding: the whole page travels as one text[] parameter.
 	ids := make([]string, 0, len(noteIDs))
 	seen := make(map[string]struct{}, len(noteIDs))
 	for _, id := range noteIDs {
@@ -245,42 +245,25 @@ func loadNoteTagIDs(ctx context.Context, q queryer, noteIDs []string) (map[strin
 		seen[id] = struct{}{}
 		ids = append(ids, id)
 	}
-	const chunk = 500
-	for start := 0; start < len(ids); start += chunk {
-		end := start + chunk
-		if end > len(ids) {
-			end = len(ids)
+	rows, err := q.QueryContext(ctx,
+		"SELECT nt.note_id, nt.tag_id FROM note_tags nt "+
+			"JOIN tags t ON t.id = nt.tag_id AND t.user_id = nt.user_id "+
+			"JOIN notes n ON n.id = nt.note_id AND n.user_id = nt.user_id "+
+			"WHERE nt.note_id = ANY($1) "+
+			"ORDER BY nt.note_id, nt.tag_id", ids)
+	if err != nil {
+		return nil, fmt.Errorf("store: load note tags: %w", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var noteID, tagID string
+		if err := rows.Scan(&noteID, &tagID); err != nil {
+			return nil, fmt.Errorf("store: scan note tag: %w", err)
 		}
-		part := ids[start:end]
-		args := make([]any, len(part))
-		for i, id := range part {
-			args[i] = id
-		}
-		placeholders := strings.TrimSuffix(strings.Repeat("?,", len(part)), ",")
-		rows, err := q.QueryContext(ctx,
-			"SELECT nt.note_id, nt.tag_id FROM note_tags nt "+
-				"JOIN tags t ON t.id = nt.tag_id AND t.user_id = nt.user_id "+
-				"JOIN notes n ON n.id = nt.note_id AND n.user_id = nt.user_id "+
-				"WHERE nt.note_id IN ("+placeholders+") "+
-				"ORDER BY nt.note_id, nt.tag_id", args...)
-		if err != nil {
-			return nil, fmt.Errorf("store: load note tags: %w", err)
-		}
-		for rows.Next() {
-			var noteID, tagID string
-			if err := rows.Scan(&noteID, &tagID); err != nil {
-				rows.Close()
-				return nil, fmt.Errorf("store: scan note tag: %w", err)
-			}
-			out[noteID] = append(out[noteID], tagID)
-		}
-		if err := rows.Err(); err != nil {
-			rows.Close()
-			return nil, fmt.Errorf("store: load note tags: %w", err)
-		}
-		if err := rows.Close(); err != nil {
-			return nil, fmt.Errorf("store: load note tags: %w", err)
-		}
+		out[noteID] = append(out[noteID], tagID)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("store: load note tags: %w", err)
 	}
 	return out, nil
 }
@@ -321,8 +304,8 @@ func (db *DB) taggedNotesWhere(ctx context.Context, userID, query, tagID string)
 	}
 	where, args := notesWhere(userID, query)
 	if tagID != "" {
-		where += " AND EXISTS (SELECT 1 FROM note_tags nt " +
-			"WHERE nt.note_id = notes.id AND nt.user_id = notes.user_id AND nt.tag_id = ?)"
+		where += fmt.Sprintf(" AND EXISTS (SELECT 1 FROM note_tags nt "+
+			"WHERE nt.note_id = notes.id AND nt.user_id = notes.user_id AND nt.tag_id = $%d)", len(args)+1)
 		args = append(args, tagID)
 	}
 	return where, args, nil
@@ -348,18 +331,18 @@ func (db *DB) CountTaggedNotes(ctx context.Context, userID, query, tagID string)
 // ListTaggedNotesPage returns one page of userID's live notes matching query
 // and carrying tagID, newest first with the same stable ordering as
 // ListNotesPage. BodyText is left empty; TagIDs are populated.
-func (db *DB) ListTaggedNotesPage(ctx context.Context, userID, query, tagID string, limit, offset int) ([]Note, error) {
+func (db *DB) ListTaggedNotesPage(ctx context.Context, userID, q, tagID string, limit, offset int) ([]Note, error) {
 	if limit <= 0 {
 		limit = 50
 	}
-	where, args, err := db.taggedNotesWhere(ctx, userID, query, tagID)
+	where, args, err := db.taggedNotesWhere(ctx, userID, q, tagID)
 	if err != nil {
 		return nil, err
 	}
+	query := fmt.Sprintf("SELECT %s FROM notes WHERE %s ORDER BY updated_at DESC, id DESC LIMIT $%d OFFSET $%d",
+		noteSummaryColumns, where, len(args)+1, len(args)+2)
 	args = append(args, limit, offset)
-	rows, err := db.QueryContext(ctx,
-		"SELECT "+noteSummaryColumns+" FROM notes WHERE "+where+
-			" ORDER BY updated_at DESC, id DESC LIMIT ? OFFSET ?", args...)
+	rows, err := db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("store: list tagged notes for %q: %w", userID, err)
 	}

@@ -61,7 +61,7 @@ func TestSetUserDisabledGuardedWithLargerPool(t *testing.T) {
 
 	var enabledAdmins int
 	if err := db.QueryRowContext(ctx,
-		"SELECT COUNT(*) FROM users WHERE role = ? AND disabled = 0", store.RoleAdmin).Scan(&enabledAdmins); err != nil {
+		"SELECT COUNT(*) FROM users WHERE role = $1 AND disabled = false", store.RoleAdmin).Scan(&enabledAdmins); err != nil {
 		t.Fatalf("count enabled admins: %v", err)
 	}
 	if enabledAdmins != 1 {
@@ -80,7 +80,7 @@ func TestSetUserDisabledGuardedWithLargerPool(t *testing.T) {
 	// Enabling is always legal, including for the one remaining admin.
 	var remaining string
 	if err := db.QueryRowContext(ctx,
-		"SELECT id FROM users WHERE role = ? AND disabled = 0", store.RoleAdmin).Scan(&remaining); err != nil {
+		"SELECT id FROM users WHERE role = $1 AND disabled = false", store.RoleAdmin).Scan(&remaining); err != nil {
 		t.Fatalf("find remaining admin: %v", err)
 	}
 	if err := db.SetUserDisabledGuarded(ctx, remaining, false); err != nil {
@@ -124,7 +124,7 @@ func TestResetUserPasswordIsAtomic(t *testing.T) {
 	}
 	var audits int
 	if err := db.QueryRowContext(ctx,
-		"SELECT COUNT(*) FROM audit_log WHERE action = ? AND target_id = ? AND actor_id = ?",
+		"SELECT COUNT(*) FROM audit_log WHERE action = $1 AND target_id = $2 AND actor_id = $3",
 		store.AuditResetPassword, "u-alice", "u-root").Scan(&audits); err != nil {
 		t.Fatalf("count audit: %v", err)
 	}

@@ -520,8 +520,8 @@ func TestRestoreDBOnlyDeletedNote(t *testing.T) {
 	// Case 2: only the index says deleted; note.md was never touched. Restore
 	// still clears the flag instead of refusing the note as live.
 	dbOnly := e.createNote(alice, "db-only", "body")
-	now := "2020-01-02T03:04:05Z"
-	if _, err := e.DB.Exec(context.Background(), "UPDATE notes SET deleted_at = ? WHERE id = ?", now, dbOnly.ID); err != nil {
+	now := time.Date(2020, 1, 2, 3, 4, 5, 0, time.UTC)
+	if _, err := e.DB.Exec(context.Background(), "UPDATE notes SET deleted_at = $1 WHERE id = $2", now, dbOnly.ID); err != nil {
 		t.Fatalf("mark db-only deleted: %v", err)
 	}
 	rec = serveAs(e, alice, http.MethodPost, "/api/notes/"+dbOnly.ID+"/restore")
@@ -557,12 +557,12 @@ func TestTrashListIsOwnerScoped(t *testing.T) {
 		}
 	}
 	// Make the ordering explicit: older was touched a day earlier.
-	if _, err := e.DB.Exec(context.Background(), "UPDATE notes SET updated_at = ? WHERE id = ?",
-		"2020-01-01T00:00:00Z", older.ID); err != nil {
+	if _, err := e.DB.Exec(context.Background(), "UPDATE notes SET updated_at = $1 WHERE id = $2",
+		time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC), older.ID); err != nil {
 		t.Fatalf("backdate older note: %v", err)
 	}
-	if _, err := e.DB.Exec(context.Background(), "UPDATE notes SET updated_at = ? WHERE id = ?",
-		"2020-01-02T00:00:00Z", newer.ID); err != nil {
+	if _, err := e.DB.Exec(context.Background(), "UPDATE notes SET updated_at = $1 WHERE id = $2",
+		time.Date(2020, 1, 2, 0, 0, 0, 0, time.UTC), newer.ID); err != nil {
 		t.Fatalf("backdate newer note: %v", err)
 	}
 

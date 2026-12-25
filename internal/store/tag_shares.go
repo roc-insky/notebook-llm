@@ -51,7 +51,7 @@ func (db *DB) CreateTagShare(ctx context.Context, userID, tagID, tokenHash strin
 
 	var exists int
 	err = tx.QueryRowContext(ctx,
-		"SELECT 1 FROM tags WHERE id = ? AND user_id = ?", tagID, userID).Scan(&exists)
+		"SELECT 1 FROM tags WHERE id = $1 AND user_id = $2", tagID, userID).Scan(&exists)
 	if errors.Is(err, sql.ErrNoRows) {
 		return TagShare{}, fmt.Errorf("%w: tag %q for user %q", ErrNotFound, tagID, userID)
 	}
@@ -68,12 +68,12 @@ func (db *DB) CreateTagShare(ctx context.Context, userID, tagID, tokenHash strin
 	}
 	var expires any
 	if expiry != nil {
-		expires = formatTime(*expiry)
+		expires = timeValue(*expiry)
 	}
 	if _, err := tx.ExecContext(ctx,
 		`INSERT INTO tag_share_links (id, user_id, tag_id, token_hash, created_at, expires_at)
-		 VALUES (?, ?, ?, ?, ?, ?)`,
-		share.ID, userID, tagID, tokenHash, formatTime(now), expires); err != nil {
+		 VALUES ($1, $2, $3, $4, $5, $6)`,
+		share.ID, userID, tagID, tokenHash, timeValue(now), expires); err != nil {
 		if isUniqueViolation(err) {
 			return TagShare{}, fmt.Errorf("%w: tag share token", ErrDuplicate)
 		}
@@ -90,7 +90,7 @@ func (db *DB) CreateTagShare(ctx context.Context, userID, tagID, tokenHash strin
 func (db *DB) ListTagShares(ctx context.Context, userID, tagID string, now time.Time) ([]TagShare, error) {
 	var exists int
 	err := db.QueryRowContext(ctx,
-		"SELECT 1 FROM tags WHERE id = ? AND user_id = ?", tagID, userID).Scan(&exists)
+		"SELECT 1 FROM tags WHERE id = $1 AND user_id = $2", tagID, userID).Scan(&exists)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, fmt.Errorf("%w: tag %q for user %q", ErrNotFound, tagID, userID)
 	}
@@ -100,7 +100,7 @@ func (db *DB) ListTagShares(ctx context.Context, userID, tagID string, now time.
 	rows, err := db.QueryContext(ctx,
 		`SELECT id, user_id, tag_id, created_at, expires_at
 		 FROM tag_share_links
-		 WHERE user_id = ? AND tag_id = ? AND revoked_at IS NULL
+		 WHERE user_id = $1 AND tag_id = $2 AND revoked_at IS NULL
 		 ORDER BY created_at ASC, id ASC`, userID, tagID)
 	if err != nil {
 		return nil, fmt.Errorf("store: list tag shares: %w", err)
@@ -134,13 +134,13 @@ func (db *DB) ResolveTagShare(ctx context.Context, tokenHash string, now time.Ti
 		 FROM tag_share_links l
 		 JOIN users u ON u.id = l.user_id
 		 JOIN tags t ON t.id = l.tag_id AND t.user_id = l.user_id
-		 WHERE l.token_hash = ?`, tokenHash)
+		 WHERE l.token_hash = $1`, tokenHash)
 	var (
 		share      TagShare
-		created    string
-		expires    sql.NullString
-		revoked    sql.NullString
-		disabled   int
+		created    time.Time
+		expires    sql.NullTime
+		revoked    sql.NullTime
+		disabled   bool
 		scanTarget = []any{&share.ID, &share.UserID, &share.TagID, &created, &expires, &revoked, &disabled}
 	)
 	if err := row.Scan(scanTarget...); err != nil {
@@ -149,19 +149,12 @@ func (db *DB) ResolveTagShare(ctx context.Context, tokenHash string, now time.Ti
 		}
 		return TagShare{}, fmt.Errorf("store: resolve tag share: %w", err)
 	}
-	if revoked.Valid || disabled != 0 {
+	if revoked.Valid || disabled {
 		return TagShare{}, fmt.Errorf("%w: tag share", ErrNotFound)
 	}
-	createdAt, err := parseTime(created)
-	if err != nil {
-		return TagShare{}, fmt.Errorf("store: resolve tag share: %w", err)
-	}
-	share.CreatedAt = createdAt
+	share.CreatedAt = created.UTC()
 	if expires.Valid {
-		expiresAt, err := parseTime(expires.String)
-		if err != nil {
-			return TagShare{}, fmt.Errorf("store: resolve tag share: %w", err)
-		}
+		expiresAt := expires.Time.UTC()
 		if !expiresAt.After(now.UTC()) {
 			return TagShare{}, fmt.Errorf("%w: tag share", ErrNotFound)
 		}
@@ -174,9 +167,9 @@ func (db *DB) ResolveTagShare(ctx context.Context, tokenHash string, now time.Ti
 // foreign or already-revoked link returns ErrNotFound.
 func (db *DB) RevokeTagShare(ctx context.Context, userID, tagID, shareID string, now time.Time) error {
 	res, err := db.ExecContext(ctx,
-		`UPDATE tag_share_links SET revoked_at = ?
-		 WHERE id = ? AND user_id = ? AND tag_id = ? AND revoked_at IS NULL`,
-		formatTime(now), shareID, userID, tagID)
+		`UPDATE tag_share_links SET revoked_at = $1
+		 WHERE id = $2 AND user_id = $3 AND tag_id = $4 AND revoked_at IS NULL`,
+		timeValue(now), shareID, userID, tagID)
 	if err != nil {
 		return fmt.Errorf("store: revoke tag share: %w", err)
 	}
@@ -200,10 +193,10 @@ func (db *DB) ReplaceTagShare(ctx context.Context, userID, tagID, shareID, token
 	}
 	defer tx.Rollback()
 
-	var expires sql.NullString
+	var expires sql.NullTime
 	err = tx.QueryRowContext(ctx,
 		`SELECT expires_at FROM tag_share_links
-		 WHERE id = ? AND user_id = ? AND tag_id = ? AND revoked_at IS NULL`,
+		 WHERE id = $1 AND user_id = $2 AND tag_id = $3 AND revoked_at IS NULL`,
 		shareID, userID, tagID).Scan(&expires)
 	if errors.Is(err, sql.ErrNoRows) {
 		return TagShare{}, fmt.Errorf("%w: tag share %q", ErrNotFound, shareID)
@@ -212,10 +205,7 @@ func (db *DB) ReplaceTagShare(ctx context.Context, userID, tagID, shareID, token
 		return TagShare{}, fmt.Errorf("store: replace tag share: %w", err)
 	}
 	if expires.Valid {
-		expiresAt, err := parseTime(expires.String)
-		if err != nil {
-			return TagShare{}, fmt.Errorf("store: replace tag share: %w", err)
-		}
+		expiresAt := expires.Time.UTC()
 		if !expiresAt.After(now) {
 			return TagShare{}, fmt.Errorf("%w: tag share %q", ErrNotFound, shareID)
 		}
@@ -230,17 +220,17 @@ func (db *DB) ReplaceTagShare(ctx context.Context, userID, tagID, shareID, token
 	}
 	if _, err := tx.ExecContext(ctx,
 		`INSERT INTO tag_share_links (id, user_id, tag_id, token_hash, created_at, expires_at)
-		 VALUES (?, ?, ?, ?, ?, NULL)`,
-		replacement.ID, userID, tagID, tokenHash, formatTime(now)); err != nil {
+		 VALUES ($1, $2, $3, $4, $5, NULL)`,
+		replacement.ID, userID, tagID, tokenHash, timeValue(now)); err != nil {
 		if isUniqueViolation(err) {
 			return TagShare{}, fmt.Errorf("%w: tag share token", ErrDuplicate)
 		}
 		return TagShare{}, fmt.Errorf("store: replace tag share: %w", err)
 	}
 	res, err := tx.ExecContext(ctx,
-		`UPDATE tag_share_links SET revoked_at = ?
-		 WHERE id = ? AND user_id = ? AND tag_id = ? AND revoked_at IS NULL`,
-		formatTime(now), shareID, userID, tagID)
+		`UPDATE tag_share_links SET revoked_at = $1
+		 WHERE id = $2 AND user_id = $3 AND tag_id = $4 AND revoked_at IS NULL`,
+		timeValue(now), shareID, userID, tagID)
 	if err != nil {
 		return TagShare{}, fmt.Errorf("store: replace tag share: %w", err)
 	}
@@ -262,8 +252,8 @@ func (db *DB) ReplaceTagShare(ctx context.Context, userID, tagID, shareID, token
 // capability survives activation. Single-note share links are untouched.
 func (db *DB) RevokeAllTagShares(ctx context.Context, now time.Time) error {
 	if _, err := db.ExecContext(ctx,
-		"UPDATE tag_share_links SET revoked_at = ? WHERE revoked_at IS NULL",
-		formatTime(now)); err != nil {
+		"UPDATE tag_share_links SET revoked_at = $1 WHERE revoked_at IS NULL",
+		timeValue(now)); err != nil {
 		return fmt.Errorf("store: revoke all tag shares: %w", err)
 	}
 	return nil
@@ -276,22 +266,15 @@ type tagShareScanner interface {
 func scanTagShare(row tagShareScanner) (TagShare, error) {
 	var (
 		share   TagShare
-		created string
-		expires sql.NullString
+		created time.Time
+		expires sql.NullTime
 	)
 	if err := row.Scan(&share.ID, &share.UserID, &share.TagID, &created, &expires); err != nil {
 		return TagShare{}, err
 	}
-	createdAt, err := parseTime(created)
-	if err != nil {
-		return TagShare{}, err
-	}
-	share.CreatedAt = createdAt
+	share.CreatedAt = created.UTC()
 	if expires.Valid {
-		expiresAt, err := parseTime(expires.String)
-		if err != nil {
-			return TagShare{}, err
-		}
+		expiresAt := expires.Time.UTC()
 		share.ExpiresAt = &expiresAt
 	}
 	return share, nil

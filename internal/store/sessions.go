@@ -41,8 +41,8 @@ func (db *DB) CreateSession(ctx context.Context, userID string, ttl time.Duratio
 
 	now := time.Now().UTC()
 	if _, err := db.Exec(ctx,
-		"INSERT INTO sessions (id, user_id, created_at, expires_at, ua) VALUES (?, ?, ?, ?, '')",
-		hashSessionToken(token), userID, formatTime(now), formatTime(now.Add(ttl))); err != nil {
+		"INSERT INTO sessions (id, user_id, created_at, expires_at, ua) VALUES ($1, $2, $3, $4, '')",
+		hashSessionToken(token), userID, timeValue(now), timeValue(now.Add(ttl))); err != nil {
 		return "", fmt.Errorf("store: CreateSession: %w", err)
 	}
 	return token, nil
@@ -65,9 +65,9 @@ type Session struct {
 func (db *DB) SessionInfo(ctx context.Context, token string) (Session, error) {
 	var (
 		u        User
-		created  string
-		expires  string
-		disabled int
+		created  time.Time
+		expires  time.Time
+		disabled bool
 	)
 	if token == "" {
 		return Session{}, ErrNotFound
@@ -75,7 +75,7 @@ func (db *DB) SessionInfo(ctx context.Context, token string) (Session, error) {
 	err := db.QueryRowContext(ctx,
 		`SELECT s.created_at, s.expires_at, u.id, u.username, u.role, u.disabled
 		   FROM sessions s JOIN users u ON u.id = s.user_id
-		  WHERE s.id = ?`, hashSessionToken(token)).
+		  WHERE s.id = $1`, hashSessionToken(token)).
 		Scan(&created, &expires, &u.ID, &u.Username, &u.Role, &disabled)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
@@ -85,24 +85,18 @@ func (db *DB) SessionInfo(ctx context.Context, token string) (Session, error) {
 	}
 
 	now := time.Now().UTC()
-	exp, err := parseTime(expires)
-	if err != nil {
-		return Session{}, fmt.Errorf("store: SessionInfo: %w", err)
-	}
-	createdAt, err := parseTime(created)
-	if err != nil {
-		return Session{}, fmt.Errorf("store: SessionInfo: %w", err)
-	}
+	exp := expires.UTC()
+	createdAt := created.UTC()
 	if !exp.After(now) {
 		// Reap the dead row while it is in hand: sessions are otherwise only
 		// deleted by logout or the startup sweep.
-		if _, err := db.Exec(ctx, "DELETE FROM sessions WHERE id = ? AND expires_at <= ?",
-			hashSessionToken(token), formatTime(now)); err != nil {
+		if _, err := db.Exec(ctx, "DELETE FROM sessions WHERE id = $1 AND expires_at <= $2",
+			hashSessionToken(token), timeValue(now)); err != nil {
 			return Session{}, fmt.Errorf("store: SessionInfo: delete expired: %w", err)
 		}
 		return Session{}, ErrNotFound
 	}
-	if disabled != 0 {
+	if disabled {
 		return Session{}, ErrNotFound
 	}
 
@@ -120,8 +114,8 @@ func (db *DB) SessionInfo(ctx context.Context, token string) (Session, error) {
 	// Slide only when the stored expiry is more than an hour behind the ideal
 	// idle deadline; this keeps the common case write-free.
 	if target := now.Add(ttl); target.Sub(exp) > sessionSlideThreshold {
-		if _, err := db.Exec(ctx, "UPDATE sessions SET expires_at = ? WHERE id = ?",
-			formatTime(target), hashSessionToken(token)); err != nil {
+		if _, err := db.Exec(ctx, "UPDATE sessions SET expires_at = $1 WHERE id = $2",
+			timeValue(target), hashSessionToken(token)); err != nil {
 			return Session{}, fmt.Errorf("store: SessionInfo: slide: %w", err)
 		}
 		info.Slid = true
@@ -142,7 +136,7 @@ func (db *DB) SessionUser(ctx context.Context, token string) (User, error) {
 // returning how many rows went away. The server sweeps at startup so rows left
 // behind by a previous process do not accumulate.
 func (db *DB) DeleteExpiredSessions(ctx context.Context, now time.Time) (int64, error) {
-	res, err := db.Exec(ctx, "DELETE FROM sessions WHERE expires_at <= ?", formatTime(now.UTC()))
+	res, err := db.Exec(ctx, "DELETE FROM sessions WHERE expires_at <= $1", timeValue(now))
 	if err != nil {
 		return 0, fmt.Errorf("store: DeleteExpiredSessions: %w", err)
 	}
@@ -159,7 +153,7 @@ func (db *DB) DeleteSession(ctx context.Context, token string) error {
 	if token == "" {
 		return nil
 	}
-	if _, err := db.Exec(ctx, "DELETE FROM sessions WHERE id = ?", hashSessionToken(token)); err != nil {
+	if _, err := db.Exec(ctx, "DELETE FROM sessions WHERE id = $1", hashSessionToken(token)); err != nil {
 		return fmt.Errorf("store: DeleteSession: %w", err)
 	}
 	return nil
@@ -171,7 +165,7 @@ func (db *DB) DeleteUserSessions(ctx context.Context, userID string) error {
 	if userID == "" {
 		return nil
 	}
-	if _, err := db.Exec(ctx, "DELETE FROM sessions WHERE user_id = ?", userID); err != nil {
+	if _, err := db.Exec(ctx, "DELETE FROM sessions WHERE user_id = $1", userID); err != nil {
 		return fmt.Errorf("store: DeleteUserSessions: %w", err)
 	}
 	return nil

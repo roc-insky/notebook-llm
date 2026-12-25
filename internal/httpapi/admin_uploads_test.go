@@ -156,7 +156,7 @@ func TestAdminUploadsAuditsSaveOnly(t *testing.T) {
 	}
 	var n int
 	if err := e.DB.QueryRowContext(context.Background(),
-		"SELECT COUNT(*) FROM audit_log WHERE action = ? AND target_id = ?",
+		"SELECT COUNT(*) FROM audit_log WHERE action = $1 AND target_id = $2",
 		store.AuditUploadPolicy, "upload").Scan(&n); err != nil {
 		t.Fatalf("count audit: %v", err)
 	}
@@ -170,7 +170,7 @@ func TestAdminUploadsAuditsSaveOnly(t *testing.T) {
 		t.Fatalf("save = %d %s", rec.Code, rec.Body.String())
 	}
 	if err := e.DB.QueryRowContext(context.Background(),
-		"SELECT COUNT(*) FROM audit_log WHERE action = ? AND target_id = ? AND actor_id = ?",
+		"SELECT COUNT(*) FROM audit_log WHERE action = $1 AND target_id = $2 AND actor_id = $3",
 		store.AuditUploadPolicy, "upload", admin.ID).Scan(&n); err != nil {
 		t.Fatalf("count audit: %v", err)
 	}

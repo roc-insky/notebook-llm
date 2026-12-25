@@ -60,8 +60,8 @@ func (db *DB) CreateShareLink(ctx context.Context, userID, noteID string, ttl ti
 
 	if _, err := db.Exec(ctx,
 		`INSERT INTO share_links (id, user_id, note_id, token_hash, created_at, expires_at)
-		 VALUES (?, ?, ?, ?, ?, ?)`,
-		id, userID, noteID, hash, formatTime(now), formatTime(expires)); err != nil {
+		 VALUES ($1, $2, $3, $4, $5, $6)`,
+		id, userID, noteID, hash, timeValue(now), timeValue(expires)); err != nil {
 		return "", ShareLink{}, fmt.Errorf("store: CreateShareLink: %w", err)
 	}
 	return token, ShareLink{ID: id, UserID: userID, NoteID: noteID, CreatedAt: now, ExpiresAt: expires}, nil
@@ -78,15 +78,15 @@ func (db *DB) ResolveShareLink(ctx context.Context, raw string) (ShareLink, erro
 
 	var (
 		link      ShareLink
-		created   string
-		expires   string
-		disabled  int
-		revokedAt sql.NullString
+		created   time.Time
+		expires   time.Time
+		disabled  bool
+		revokedAt sql.NullTime
 	)
 	err := db.QueryRowContext(ctx,
 		`SELECT s.id, s.user_id, s.note_id, s.created_at, s.expires_at, u.disabled, s.revoked_at
 		   FROM share_links s JOIN users u ON u.id = s.user_id
-		  WHERE s.token_hash = ?`, hashShareToken(raw)).
+		  WHERE s.token_hash = $1`, hashShareToken(raw)).
 		Scan(&link.ID, &link.UserID, &link.NoteID, &created, &expires, &disabled, &revokedAt)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
@@ -94,21 +94,15 @@ func (db *DB) ResolveShareLink(ctx context.Context, raw string) (ShareLink, erro
 		}
 		return ShareLink{}, fmt.Errorf("store: ResolveShareLink: %w", err)
 	}
-	if disabled != 0 || revokedAt.Valid {
+	if disabled || revokedAt.Valid {
 		return ShareLink{}, ErrNotFound
 	}
-	// Compared as parsed instants rather than text: formatTime has second
-	// precision, and the boundary (expires_at == now) must fail closed.
-	expiresAt, err := parseTime(expires)
-	if err != nil {
-		return ShareLink{}, fmt.Errorf("store: ResolveShareLink: %w", err)
-	}
+	// Compared as instants: the boundary (expires_at == now) must fail closed.
+	expiresAt := expires.UTC()
 	if !expiresAt.After(time.Now().UTC()) {
 		return ShareLink{}, ErrNotFound
 	}
-	if link.CreatedAt, err = parseTime(created); err != nil {
-		return ShareLink{}, fmt.Errorf("store: ResolveShareLink: %w", err)
-	}
+	link.CreatedAt = created.UTC()
 	link.ExpiresAt = expiresAt
 	return link, nil
 }
@@ -120,8 +114,8 @@ func (db *DB) ListShareLinks(ctx context.Context, userID, noteID string) ([]Shar
 	rows, err := db.QueryContext(ctx,
 		`SELECT id, user_id, note_id, created_at, expires_at
 		   FROM share_links
-		  WHERE user_id = ? AND note_id = ? AND revoked_at IS NULL AND expires_at > ?
-		  ORDER BY created_at DESC, id DESC`, userID, noteID, formatTime(time.Now().UTC()))
+		  WHERE user_id = $1 AND note_id = $2 AND revoked_at IS NULL AND expires_at > $3
+		  ORDER BY created_at DESC, id DESC`, userID, noteID, timeValue(time.Now().UTC()))
 	if err != nil {
 		return nil, fmt.Errorf("store: ListShareLinks: %w", err)
 	}
@@ -131,18 +125,14 @@ func (db *DB) ListShareLinks(ctx context.Context, userID, noteID string) ([]Shar
 	for rows.Next() {
 		var (
 			link    ShareLink
-			created string
-			expires string
+			created time.Time
+			expires time.Time
 		)
 		if err := rows.Scan(&link.ID, &link.UserID, &link.NoteID, &created, &expires); err != nil {
 			return nil, fmt.Errorf("store: ListShareLinks: %w", err)
 		}
-		if link.CreatedAt, err = parseTime(created); err != nil {
-			return nil, fmt.Errorf("store: ListShareLinks: %w", err)
-		}
-		if link.ExpiresAt, err = parseTime(expires); err != nil {
-			return nil, fmt.Errorf("store: ListShareLinks: %w", err)
-		}
+		link.CreatedAt = created.UTC()
+		link.ExpiresAt = expires.UTC()
 		links = append(links, link)
 	}
 	if err := rows.Err(); err != nil {
@@ -156,9 +146,9 @@ func (db *DB) ListShareLinks(ctx context.Context, userID, noteID string) ([]Shar
 // cannot probe ids.
 func (db *DB) RevokeShareLink(ctx context.Context, userID, noteID, shareID string) error {
 	res, err := db.Exec(ctx,
-		`UPDATE share_links SET revoked_at = ?
-		  WHERE id = ? AND user_id = ? AND note_id = ? AND revoked_at IS NULL`,
-		formatTime(time.Now().UTC()), shareID, userID, noteID)
+		`UPDATE share_links SET revoked_at = $1
+		  WHERE id = $2 AND user_id = $3 AND note_id = $4 AND revoked_at IS NULL`,
+		time.Now().UTC(), shareID, userID, noteID)
 	if err != nil {
 		return fmt.Errorf("store: RevokeShareLink: %w", err)
 	}
@@ -175,7 +165,7 @@ func (db *DB) RevokeShareLink(ctx context.Context, userID, noteID, shareID strin
 // DeleteExpiredShareLinks drops rows that expired before `before`. Expired rows
 // are already unusable; this only keeps the table from growing forever.
 func (db *DB) DeleteExpiredShareLinks(ctx context.Context, before time.Time) (int64, error) {
-	res, err := db.Exec(ctx, "DELETE FROM share_links WHERE expires_at <= ?", formatTime(before))
+	res, err := db.Exec(ctx, "DELETE FROM share_links WHERE expires_at <= $1", timeValue(before))
 	if err != nil {
 		return 0, fmt.Errorf("store: DeleteExpiredShareLinks: %w", err)
 	}

@@ -8,7 +8,6 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -17,6 +16,7 @@ import (
 	"notebook/internal/config"
 	"notebook/internal/httpapi"
 	"notebook/internal/store"
+	"notebook/internal/testpg"
 )
 
 // testEnv is the fixture the httpapi test suite shares. Later tasks add domain
@@ -30,6 +30,7 @@ type testEnv struct {
 	// Dir is the data directory (cfg.DataDir) the server writes the note tree
 	// under. Tests read note.md from it directly to prove the file is truth.
 	Dir string
+	DSN string
 }
 
 // newTestServer opens a migrated database in a temp dir and builds the full
@@ -38,7 +39,8 @@ type testEnv struct {
 func newTestServer(t *testing.T) *testEnv {
 	t.Helper()
 	dir := t.TempDir()
-	db, err := store.Open(filepath.Join(dir, "notebook.db"))
+	dsn := testpg.DSN(t)
+	db, err := store.Open(dsn)
 	if err != nil {
 		t.Fatalf("store.Open: %v", err)
 	}
@@ -54,7 +56,7 @@ func newTestServer(t *testing.T) *testEnv {
 			t.Errorf("close db: %v", err)
 		}
 	})
-	return &testEnv{T: t, S: srv, HTTP: hs, DB: db, Dir: dir}
+	return &testEnv{T: t, S: srv, HTTP: hs, DB: db, Dir: dir, DSN: dsn}
 }
 
 // newUser inserts an account with a real argon2id hash and returns it.
@@ -138,8 +140,8 @@ func sessionCookieFor(e *testEnv, u store.User) *http.Cookie {
 func (e *testEnv) backdateSession(token string, created, expires time.Time) {
 	e.T.Helper()
 	if _, err := e.DB.Exec(context.Background(),
-		"UPDATE sessions SET created_at = ?, expires_at = ? WHERE id = ?",
-		created.UTC().Format(time.RFC3339), expires.UTC().Format(time.RFC3339), sessionID(token)); err != nil {
+		"UPDATE sessions SET created_at = $1, expires_at = $2 WHERE id = $3",
+		created.UTC(), expires.UTC(), sessionID(token)); err != nil {
 		e.T.Fatalf("backdate session: %v", err)
 	}
 }

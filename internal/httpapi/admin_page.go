@@ -280,7 +280,7 @@ func (s *Server) renderAdmin(w http.ResponseWriter, r *http.Request, actor auth.
 // adminUserRows reads every other account, newest last.
 func (s *Server) adminUserRows(r *http.Request, actor auth.User) ([]adminUser, error) {
 	rows, err := s.db.QueryContext(r.Context(),
-		"SELECT id, username, role, disabled, created_at, last_login_at FROM users WHERE id <> ? "+
+		"SELECT id, username, role, disabled, created_at, last_login_at FROM users WHERE id <> $1 "+
 			"ORDER BY created_at, username", actor.ID)
 	if err != nil {
 		return nil, err
@@ -293,19 +293,21 @@ func (s *Server) adminUserRows(r *http.Request, actor auth.User) ([]adminUser, e
 			id        string
 			username  string
 			role      string
-			disabled  int
-			createdAt string
-			lastLogin sql.NullString
+			disabled  bool
+			createdAt time.Time
+			lastLogin sql.NullTime
 		)
 		if err := rows.Scan(&id, &username, &role, &disabled, &createdAt, &lastLogin); err != nil {
 			return nil, err
 		}
 		item := adminUser{
-			ID:       id,
-			Username: username,
-			Role:     "成员",
-			Status:   "正常",
-			Disabled: disabled != 0,
+			ID:              id,
+			Username:        username,
+			Role:            "成员",
+			Status:          "正常",
+			Disabled:        disabled,
+			Created:         createdAt.Local().Format("2006-01-02"),
+			CreatedDatetime: createdAt.UTC().Format(time.RFC3339),
 		}
 		if role == store.RoleAdmin {
 			item.Role = "管理员"
@@ -313,19 +315,9 @@ func (s *Server) adminUserRows(r *http.Request, actor auth.User) ([]adminUser, e
 		if item.Disabled {
 			item.Status = "已停用"
 		}
-		if t, err := time.Parse(time.RFC3339, createdAt); err == nil {
-			item.Created = t.Local().Format("2006-01-02")
-			item.CreatedDatetime = t.UTC().Format(time.RFC3339)
-		} else {
-			item.Created = createdAt
-		}
-		if lastLogin.Valid && lastLogin.String != "" {
-			if t, err := time.Parse(time.RFC3339, lastLogin.String); err == nil {
-				item.LastLogin = t.Local().Format("2006-01-02 15:04")
-				item.LastLoginDatetime = t.UTC().Format(time.RFC3339)
-			} else {
-				item.LastLogin = lastLogin.String
-			}
+		if lastLogin.Valid {
+			item.LastLogin = lastLogin.Time.Local().Format("2006-01-02 15:04")
+			item.LastLoginDatetime = lastLogin.Time.UTC().Format(time.RFC3339)
 		}
 		out = append(out, item)
 	}

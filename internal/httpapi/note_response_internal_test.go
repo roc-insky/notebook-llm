@@ -5,26 +5,18 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
-	"path/filepath"
 	"testing"
 
 	"notebook/internal/config"
 	"notebook/internal/note"
 	"notebook/internal/store"
+	"notebook/internal/testpg"
 )
 
 func newNoteResponseTestServer(t *testing.T) (*Server, *store.DB) {
 	t.Helper()
 	dir := t.TempDir()
-	db, err := store.Open(filepath.Join(dir, "notebook.db"))
-	if err != nil {
-		t.Fatalf("store.Open: %v", err)
-	}
-	if err := db.Migrate(); err != nil {
-		db.Close()
-		t.Fatalf("store.Migrate: %v", err)
-	}
-	t.Cleanup(func() { _ = db.Close() })
+	db := testpg.Open(t)
 	return New(config.Config{DataDir: dir}, Deps{DB: db}), db
 }
 

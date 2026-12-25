@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"os"
 	"time"
 )
 
@@ -36,21 +35,19 @@ func (db *DB) AllNotes(ctx context.Context) ([]IndexRow, error) {
 	for rows.Next() {
 		var (
 			r        IndexRow
-			created  string
-			updated  string
-			deleted  sql.NullString
-			mermaid  int
+			deleted  sql.NullTime
 			rendered sql.NullInt64
 		)
-		if err := rows.Scan(&r.ID, &r.UserID, &r.Title, &created, &updated, &r.Revision,
-			&r.BodyText, &deleted, &r.SizeBytes, &mermaid, &rendered, &r.RenderStatus); err != nil {
+		if err := rows.Scan(&r.ID, &r.UserID, &r.Title, &r.CreatedAt, &r.UpdatedAt, &r.Revision,
+			&r.BodyText, &deleted, &r.SizeBytes, &r.HasMermaid, &rendered, &r.RenderStatus); err != nil {
 			return nil, fmt.Errorf("scan note row: %w", err)
 		}
-		n, err := finishNoteScan(r.Note, created, updated, deleted, mermaid)
-		if err != nil {
-			return nil, err
+		r.CreatedAt = r.CreatedAt.UTC()
+		r.UpdatedAt = r.UpdatedAt.UTC()
+		if deleted.Valid {
+			t := deleted.Time.UTC()
+			r.DeletedAt = &t
 		}
-		r.Note = n
 		if rendered.Valid {
 			v := int(rendered.Int64)
 			r.RenderedRevision = &v
@@ -104,7 +101,7 @@ func (db *DB) UpsertNoteFromFile(ctx context.Context, n Note) error {
 	_, err = tx.ExecContext(ctx, `
 		INSERT INTO notes (id, user_id, title, created_at, updated_at, revision,
 		                   body_text, deleted_at, size_bytes, has_mermaid)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
 		ON CONFLICT(id) DO UPDATE SET
 			user_id = excluded.user_id,
 			title = excluded.title,
@@ -132,8 +129,8 @@ func (db *DB) UpsertNoteFromFile(ctx context.Context, n Note) error {
 			render_started_at = CASE
 				WHEN notes.body_text = excluded.body_text AND notes.has_mermaid = excluded.has_mermaid
 				THEN notes.render_started_at ELSE NULL END`,
-		n.ID, n.UserID, n.Title, formatTime(n.CreatedAt), formatTime(n.UpdatedAt),
-		n.Revision, n.BodyText, nullableTime(n.DeletedAt), n.SizeBytes, boolInt(n.HasMermaid))
+		n.ID, n.UserID, n.Title, timeValue(n.CreatedAt), timeValue(n.UpdatedAt),
+		n.Revision, n.BodyText, nullableTime(n.DeletedAt), n.SizeBytes, n.HasMermaid)
 	if err != nil {
 		return fmt.Errorf("upsert note %s from file: %w", n.ID, err)
 	}
@@ -146,13 +143,6 @@ func (db *DB) UpsertNoteFromFile(ctx context.Context, n Note) error {
 	return nil
 }
 
-func boolInt(v bool) int {
-	if v {
-		return 1
-	}
-	return 0
-}
-
 // DeleteNoteRow removes one derived row. Reindex calls it once the directory is
 // gone; missing rows are not an error so a retried pass stays idempotent.
 func (db *DB) DeleteNoteRow(ctx context.Context, id string) (bool, error) {
@@ -162,18 +152,18 @@ func (db *DB) DeleteNoteRow(ctx context.Context, id string) (bool, error) {
 	}
 	defer tx.Rollback()
 
-	res, err := tx.ExecContext(ctx, `DELETE FROM notes WHERE id = ?`, id)
+	// note_tags references notes with ON DELETE RESTRICT, so the relations
+	// must go first or the note delete would be refused.
+	if _, err := tx.ExecContext(ctx, `DELETE FROM note_tags WHERE note_id = $1`, id); err != nil {
+		return false, fmt.Errorf("delete note row %s relations: %w", id, err)
+	}
+	res, err := tx.ExecContext(ctx, `DELETE FROM notes WHERE id = $1`, id)
 	if err != nil {
 		return false, fmt.Errorf("delete note row %s: %w", id, err)
 	}
 	n, err := res.RowsAffected()
 	if err != nil {
 		return false, err
-	}
-	// The foreign key cascades when notes is deleted; delete explicitly too so
-	// the derived relations are cleared regardless of the pragma state.
-	if _, err := tx.ExecContext(ctx, `DELETE FROM note_tags WHERE note_id = ?`, id); err != nil {
-		return false, fmt.Errorf("delete note row %s relations: %w", id, err)
 	}
 	if err := tx.Commit(); err != nil {
 		return false, fmt.Errorf("delete note row %s: %w", id, err)
@@ -196,20 +186,28 @@ func (db *DB) DeleteNoteRowIfDeleted(ctx context.Context, id string, deletedAt t
 	}
 	defer tx.Rollback()
 
-	res, err := tx.ExecContext(ctx, `DELETE FROM notes WHERE id = ? AND deleted_at = ?`, id, formatTime(deletedAt))
+	// Lock and confirm the CAS target first: a restored note must keep its tags,
+	// and note_tags must be cleared before the restricted note delete.
+	var one int
+	err = tx.QueryRowContext(ctx,
+		`SELECT 1 FROM notes WHERE id = $1 AND deleted_at = $2 FOR UPDATE`,
+		id, timeValue(deletedAt)).Scan(&one)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("delete note row %s: %w", id, err)
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM note_tags WHERE note_id = $1`, id); err != nil {
+		return false, fmt.Errorf("delete note row %s relations: %w", id, err)
+	}
+	res, err := tx.ExecContext(ctx, `DELETE FROM notes WHERE id = $1 AND deleted_at = $2`, id, timeValue(deletedAt))
 	if err != nil {
 		return false, fmt.Errorf("delete note row %s: %w", id, err)
 	}
 	n, err := res.RowsAffected()
 	if err != nil {
 		return false, err
-	}
-	// Only clear relations when the CAS actually removed the row. A restored
-	// note must keep its tags.
-	if n > 0 {
-		if _, err := tx.ExecContext(ctx, `DELETE FROM note_tags WHERE note_id = ?`, id); err != nil {
-			return false, fmt.Errorf("delete note row %s relations: %w", id, err)
-		}
 	}
 	if err := tx.Commit(); err != nil {
 		return false, fmt.Errorf("delete note row %s: %w", id, err)
@@ -257,33 +255,18 @@ func (db *DB) CountNoteRows(ctx context.Context) (live, trashed int, err error) 
 	}
 	defer rows.Close()
 	for rows.Next() {
-		var trashedFlag int
+		var trashedFlag bool
 		var n int
 		if err := rows.Scan(&trashedFlag, &n); err != nil {
 			return 0, 0, err
 		}
-		if trashedFlag != 0 {
+		if trashedFlag {
 			trashed = n
 		} else {
 			live = n
 		}
 	}
 	return live, trashed, rows.Err()
-}
-
-// VacuumInto writes a consistent copy of the database with SQLite's own
-// VACUUM INTO. A file copy of a live WAL database would miss committed frames
-// still sitting in the -wal file; this cannot.
-func (db *DB) VacuumInto(ctx context.Context, path string) error {
-	if _, err := os.Stat(path); err == nil {
-		return fmt.Errorf("vacuum into %s: destination exists", path)
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return err
-	}
-	if _, err := db.ExecContext(ctx, `VACUUM INTO ?`, path); err != nil {
-		return fmt.Errorf("vacuum into %s: %w", path, err)
-	}
-	return nil
 }
 
 // Close is idempotent enough for CLI paths that hand the DB to a restore.
