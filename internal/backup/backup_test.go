@@ -41,7 +41,7 @@ func openTestDB(t *testing.T, dsn string) *store.DB {
 	return db
 }
 
-func writeTestNote(t *testing.T, dataDir, id string, rev int, deleted *time.Time, body string, tagIDs ...string) string {
+func writeTestNote(t *testing.T, dataDir, id string, rev int, deleted *time.Time, body string) string {
 	t.Helper()
 	var (
 		dir string
@@ -59,7 +59,7 @@ func writeTestNote(t *testing.T, dataDir, id string, rev int, deleted *time.Time
 	doc := note.Doc{Front: note.Front{
 		ID: id, Title: "标题", Owner: testUser,
 		CreatedAt: t0(), UpdatedAt: t0().Add(time.Duration(rev) * time.Minute),
-		Revision: rev, DeletedAt: deleted, TagIDs: tagIDs,
+		Revision: rev, DeletedAt: deleted,
 	}, Body: body}
 	if _, err := note.WriteAtomic(path, doc); err != nil {
 		t.Fatal(err)
@@ -319,6 +319,16 @@ func TestPurgeRemovesOnlyOldTrash(t *testing.T) {
 	if _, err := reindex.Run(ctx, dir, db); err != nil {
 		t.Fatal(err)
 	}
+	if err := db.CreateUser(ctx, store.User{ID: testUser, Username: "testuser", Hash: "x", Role: store.RoleUser}); err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+	oldTag, err := db.CreateTag(ctx, testUser, "Old")
+	if err != nil {
+		t.Fatalf("CreateTag: %v", err)
+	}
+	if err := db.ReplaceNoteTags(ctx, testUser, oldID, []string{oldTag.ID}); err != nil {
+		t.Fatalf("ReplaceNoteTags: %v", err)
+	}
 	if err := db.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -342,6 +352,12 @@ func TestPurgeRemovesOnlyOldTrash(t *testing.T) {
 	defer db.Close()
 	if _, err := db.NoteByID(ctx, oldID); err == nil {
 		t.Fatal("old trash row survived purge")
+	}
+	if got, err := db.NoteTagIDs(ctx, testUser, oldID); err != nil || len(got) != 0 {
+		t.Fatalf("purged note links = %v, %v; want empty", got, err)
+	}
+	if got, err := db.NoteTagIDs(ctx, testUser, newID); err != nil || len(got) != 0 {
+		t.Fatalf("other note links = %v, %v; want empty", got, err)
 	}
 	for _, id := range []string{newID, liveID} {
 		if _, err := db.NoteByID(ctx, id); err != nil {
@@ -621,11 +637,17 @@ func TestSnapshotRestoreTagShares(t *testing.T) {
 		t.Fatalf("CreateTag Home: %v", err)
 	}
 	liveID := note.NewID()
-	writeTestNote(t, dir, liveID, 1, nil, "live", work.ID)
+	writeTestNote(t, dir, liveID, 1, nil, "live")
 	otherID := note.NewID()
-	writeTestNote(t, dir, otherID, 1, nil, "other", home.ID)
+	writeTestNote(t, dir, otherID, 1, nil, "other")
 	if _, err := reindex.Run(ctx, dir, db); err != nil {
 		t.Fatalf("reindex: %v", err)
+	}
+	if err := db.ReplaceNoteTags(ctx, testUser, liveID, []string{work.ID}); err != nil {
+		t.Fatalf("ReplaceNoteTags live: %v", err)
+	}
+	if err := db.ReplaceNoteTags(ctx, testUser, otherID, []string{home.ID}); err != nil {
+		t.Fatalf("ReplaceNoteTags other: %v", err)
 	}
 	row, err := db.NoteByID(ctx, liveID)
 	if err != nil {
@@ -784,9 +806,12 @@ func TestRestoreRoundTripsAllTables(t *testing.T) {
 		t.Fatalf("CreateTag: %v", err)
 	}
 	liveID := note.NewID()
-	writeTestNote(t, dir, liveID, 1, nil, "live", work.ID)
+	writeTestNote(t, dir, liveID, 1, nil, "live")
 	if _, err := reindex.Run(ctx, dir, db); err != nil {
 		t.Fatalf("reindex: %v", err)
+	}
+	if err := db.ReplaceNoteTags(ctx, testUser, liveID, []string{work.ID}); err != nil {
+		t.Fatalf("ReplaceNoteTags live: %v", err)
 	}
 	rawShare, _, err := db.CreateShareLink(ctx, testUser, liveID, store.ShareTTL)
 	if err != nil {

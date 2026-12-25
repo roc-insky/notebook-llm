@@ -65,24 +65,15 @@ func (s *Server) tagCollectionLink(w http.ResponseWriter, r *http.Request) (stor
 	return link, true
 }
 
-func hasTagID(ids []string, want string) bool {
-	for _, id := range ids {
-		if id == want {
-			return true
-		}
-	}
-	return false
-}
-
 func canonicalNoteID(id string) bool {
 	return note.ValidULID(id) && id == strings.ToUpper(id)
 }
 
-// collectionLiveNote validates one index candidate against the note file that
-// is the source of truth. Index rows may lag behind tag edits, deletions, or
-// manual file changes, so only a live file that still belongs to ownerID and
-// the collection tag is eligible. Stale candidates are skipped, not errors.
-func (s *Server) collectionLiveNote(ownerID, tagID string, row store.Note) (collectionNoteView, bool, error) {
+// collectionLiveNote validates one index candidate against the note file.
+// Membership comes from the index query over note_tags; the file must still
+// exist, belong to ownerID, and be live. Stale candidates are skipped, not
+// errors.
+func (s *Server) collectionLiveNote(ownerID string, row store.Note) (collectionNoteView, bool, error) {
 	if row.UserID != ownerID || !canonicalNoteID(row.ID) {
 		return collectionNoteView{}, false, nil
 	}
@@ -113,8 +104,7 @@ func (s *Server) collectionLiveNote(ownerID, tagID string, row store.Note) (coll
 		return collectionNoteView{}, false, err
 	}
 	if !canonicalNoteID(doc.Front.ID) || doc.Front.ID != row.ID ||
-		doc.Front.Owner != ownerID || doc.Front.DeletedAt != nil ||
-		!hasTagID(doc.Front.TagIDs, tagID) {
+		doc.Front.Owner != ownerID || doc.Front.DeletedAt != nil {
 		return collectionNoteView{}, false, nil
 	}
 	return collectionNoteView{ID: row.ID, Title: doc.Front.Title}, true, nil
@@ -152,7 +142,7 @@ func (s *Server) collectionNotes(ctx context.Context, ownerID, tagID string, sta
 			candidateOffset := offset
 			offset++
 			scanned++
-			view, ok, err := s.collectionLiveNote(ownerID, tagID, row)
+			view, ok, err := s.collectionLiveNote(ownerID, row)
 			if err != nil {
 				return nil, 0, false, err
 			}
@@ -214,13 +204,23 @@ func writeTagCollectionUnavailable(w http.ResponseWriter, r *http.Request) {
 // collectionArtifactNote performs the shared live-note and membership check
 // for detail, asset, and note redirect routes. Index membership alone never
 // grants access: the note file must exist, belong to the link owner, not be in
-// the trash, and still carry the collection's tag.
+// the trash, and still carry the collection's tag in note_tags.
 func (s *Server) collectionArtifactNote(w http.ResponseWriter, r *http.Request, link store.TagShare) (note.Doc, string, bool) {
 	doc, notePath, ok := s.loadArtifactNote(w, r, link.UserID, r.PathValue("id"))
 	if !ok {
 		return note.Doc{}, "", false
 	}
-	if !hasTagID(doc.Front.TagIDs, link.TagID) {
+	if s.db == nil {
+		writeError(w, http.StatusInternalServerError, "internal_error", "internal error")
+		return note.Doc{}, "", false
+	}
+	member, err := s.db.NoteHasTag(r.Context(), link.UserID, doc.Front.ID, link.TagID)
+	if err != nil {
+		slog.Error("httpapi: check collection membership", "note", doc.Front.ID, "tag", link.TagID, "error", err)
+		writeError(w, http.StatusInternalServerError, "internal_error", "internal error")
+		return note.Doc{}, "", false
+	}
+	if !member {
 		writeError(w, http.StatusNotFound, "not_found", "not found")
 		return note.Doc{}, "", false
 	}

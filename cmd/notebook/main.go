@@ -524,8 +524,8 @@ func reindexCmd(args []string, stdout, stderr io.Writer) int {
 	if *dryRun {
 		prefix = "dry-run "
 	}
-	fmt.Fprintf(stdout, "%sscanned=%d inserted=%d updated=%d deleted=%d skipped=%d trashed=%d misplaced=%d\n",
-		prefix, st.Scanned, st.Inserted, st.Updated, st.Deleted, st.SkippedInvalid, st.Trashed, st.Misplaced)
+	fmt.Fprintf(stdout, "%sscanned=%d inserted=%d updated=%d deleted=%d skipped=%d trashed=%d misplaced=%d kept-tagged=%d\n",
+		prefix, st.Scanned, st.Inserted, st.Updated, st.Deleted, st.SkippedInvalid, st.Trashed, st.Misplaced, st.KeptTagged)
 	return 0
 }
 

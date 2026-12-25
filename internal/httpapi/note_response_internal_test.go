@@ -41,7 +41,6 @@ func TestNoteMutationResponseTagLookupFailure(t *testing.T) {
 				Title:    "Note",
 				Owner:    "u1",
 				Revision: 2,
-				TagIDs:   []string{"tag-orphan-a", "tag-orphan-b"},
 			},
 			Body: "committed body",
 		}
@@ -85,9 +84,13 @@ func TestNoteMutationResponseTagLookupFailure(t *testing.T) {
 				Title:    "Note",
 				Owner:    u.ID,
 				Revision: 1,
-				TagIDs:   []string{tag.ID, "tag-orphan"},
 			},
 			Body: "body",
+		}
+		if err := db.UpsertNoteWithTags(context.Background(), store.Note{
+			ID: "n1", UserID: u.ID, Title: "Note", Revision: 1,
+		}, []string{tag.ID}); err != nil {
+			t.Fatalf("UpsertNoteWithTags: %v", err)
 		}
 		if _, err := db.Exec(context.Background(), "DROP TABLE tag_share_links"); err != nil {
 			t.Fatalf("drop tag_share_links: %v", err)

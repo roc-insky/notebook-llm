@@ -134,9 +134,6 @@ func (db *DB) UpsertNoteFromFile(ctx context.Context, n Note) error {
 	if err != nil {
 		return fmt.Errorf("upsert note %s from file: %w", n.ID, err)
 	}
-	if err := replaceNoteTags(ctx, tx, n.ID, n.UserID, n.TagIDs); err != nil {
-		return fmt.Errorf("upsert note %s from file tags: %w", n.ID, err)
-	}
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("upsert note %s from file: %w", n.ID, err)
 	}
@@ -144,7 +141,10 @@ func (db *DB) UpsertNoteFromFile(ctx context.Context, n Note) error {
 }
 
 // DeleteNoteRow removes one derived row. Reindex calls it once the directory is
-// gone; missing rows are not an error so a retried pass stays idempotent.
+// gone; missing rows are not an error so a retried pass stays idempotent. A
+// row that still has note_tags links is never deleted: it returns ErrNoteHasTags
+// and leaves the row and its links intact, because links live in PostgreSQL and
+// a missing directory must not silently erase them.
 func (db *DB) DeleteNoteRow(ctx context.Context, id string) (bool, error) {
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
@@ -152,10 +152,13 @@ func (db *DB) DeleteNoteRow(ctx context.Context, id string) (bool, error) {
 	}
 	defer tx.Rollback()
 
-	// note_tags references notes with ON DELETE RESTRICT, so the relations
-	// must go first or the note delete would be refused.
-	if _, err := tx.ExecContext(ctx, `DELETE FROM note_tags WHERE note_id = $1`, id); err != nil {
-		return false, fmt.Errorf("delete note row %s relations: %w", id, err)
+	var hasLinks bool
+	if err := tx.QueryRowContext(ctx,
+		`SELECT EXISTS (SELECT 1 FROM note_tags WHERE note_id = $1)`, id).Scan(&hasLinks); err != nil {
+		return false, fmt.Errorf("delete note row %s: %w", id, err)
+	}
+	if hasLinks {
+		return false, fmt.Errorf("%w: note %q", ErrNoteHasTags, id)
 	}
 	res, err := tx.ExecContext(ctx, `DELETE FROM notes WHERE id = $1`, id)
 	if err != nil {
@@ -198,7 +201,12 @@ func (db *DB) DeleteNoteRowIfDeleted(ctx context.Context, id string, deletedAt t
 	if err != nil {
 		return false, fmt.Errorf("delete note row %s: %w", id, err)
 	}
-	if _, err := tx.ExecContext(ctx, `DELETE FROM note_tags WHERE note_id = $1`, id); err != nil {
+	// Clear the links only for the same CAS condition, so a lost race can
+	// never strip the links of a note that has been restored.
+	if _, err := tx.ExecContext(ctx,
+		`DELETE FROM note_tags nt USING notes n
+		 WHERE nt.note_id = n.id AND n.id = $1 AND n.deleted_at = $2`,
+		id, timeValue(deletedAt)); err != nil {
 		return false, fmt.Errorf("delete note row %s relations: %w", id, err)
 	}
 	res, err := tx.ExecContext(ctx, `DELETE FROM notes WHERE id = $1 AND deleted_at = $2`, id, timeValue(deletedAt))

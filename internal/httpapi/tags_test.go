@@ -223,9 +223,15 @@ func TestNoteTagAPI(t *testing.T) {
 		if !slices.Equal(sortedIDs(created.TagIDs), wantTags) {
 			t.Fatalf("created tagIds = %v, want %v", created.TagIDs, wantTags)
 		}
-		doc := readNoteDoc(e, alice, created.ID)
-		if !slices.Equal(sortedIDs(doc.Front.TagIDs), wantTags) {
-			t.Fatalf("file tagIds = %v, want %v", doc.Front.TagIDs, wantTags)
+		if stored := noteTagIDsOf(t, e, alice, created.ID); !slices.Equal(sortedIDs(stored), wantTags) {
+			t.Fatalf("stored tagIds = %v, want %v", stored, wantTags)
+		}
+		raw, err := os.ReadFile(notePathOf(e, alice, created.ID))
+		if err != nil {
+			t.Fatalf("read created note: %v", err)
+		}
+		if bytes.Contains(raw, []byte("tagIds")) {
+			t.Fatalf("created note file still carries tagIds:\n%s", raw)
 		}
 
 		rec = serveAs(e, alice, http.MethodGet, "/api/notes/"+created.ID)
@@ -329,12 +335,37 @@ func TestNoteTagAPI(t *testing.T) {
 			t.Fatalf("omitted update = tagIds %v body %q", updated.TagIDs, updated.Body)
 		}
 		doc := readNoteDoc(e, alice, created.ID)
-		if !slices.Equal(sortedIDs(doc.Front.TagIDs), wantTags) || doc.Body != "alpha2" {
-			t.Fatalf("file after omitted update = tagIds %v body %q", doc.Front.TagIDs, doc.Body)
+		stored := noteTagIDsOf(t, e, alice, created.ID)
+		if !slices.Equal(sortedIDs(stored), wantTags) || doc.Body != "alpha2" {
+			t.Fatalf("after omitted update = tagIds %v body %q", stored, doc.Body)
 		}
 		if got := listIDs(e.listNotesAPI(alice, "/api/notes?tag="+work.ID)); !slices.Equal(got, []string{created.ID}) {
 			t.Fatalf("filter after omitted update = %v, want [%s]", got, created.ID)
 		}
+		if updated.Revision != created.Revision+1 {
+			t.Fatalf("body save revision = %d, want %d", updated.Revision, created.Revision+1)
+		}
+
+		// A title-only save keeps the stored links and bumps the revision.
+		rec = serveAs(e, alice, http.MethodPut, "/api/notes/"+created.ID, jsonBody(t, map[string]any{
+			"revision": updated.Revision, "title": "retitled",
+		}))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("title update = %d %s, want 200", rec.Code, rec.Body.String())
+		}
+		retitled := decodeJSON[noteJSON](t, rec)
+		if retitled.Title != "retitled" || retitled.Revision != updated.Revision+1 ||
+			!slices.Equal(sortedIDs(retitled.TagIDs), wantTags) {
+			t.Fatalf("title update = title %q revision %d tagIds %v", retitled.Title, retitled.Revision, retitled.TagIDs)
+		}
+		if stored := noteTagIDsOf(t, e, alice, created.ID); !slices.Equal(sortedIDs(stored), wantTags) {
+			t.Fatalf("stored tagIds after title update = %v, want %v", stored, wantTags)
+		}
+		doc = readNoteDoc(e, alice, created.ID)
+		if doc.Front.Title != "retitled" {
+			t.Fatalf("title update file title = %q", doc.Front.Title)
+		}
+		updated = retitled
 
 		// Legacy file without tagIds stays untagged through an omitted update.
 		legacy := e.createNote(alice, "legacy", "old")
@@ -353,6 +384,48 @@ func TestNoteTagAPI(t *testing.T) {
 		}
 		if bytes.Contains(raw, []byte("tagIds")) {
 			t.Fatalf("legacy update gained tagIds:\n%s", raw)
+		}
+
+		// A legacy note.md that still carries tagIds parses, ignores the key,
+		// and drops it on the next save while keeping only stored links.
+		legacyPath := notePathOf(e, alice, legacy.ID)
+		raw, err = os.ReadFile(legacyPath)
+		if err != nil {
+			t.Fatalf("read legacy note: %v", err)
+		}
+		delim := bytes.Index(raw, []byte("\n---\n"))
+		if delim < 0 {
+			t.Fatalf("legacy note has no front matter delimiter:\n%s", raw)
+		}
+		withLegacy := append([]byte{}, raw[:delim]...)
+		withLegacy = append(withLegacy, []byte("\ntagIds:\n  - "+work.ID+"\n")...)
+		withLegacy = append(withLegacy, raw[delim:]...)
+		if err := os.WriteFile(legacyPath, withLegacy, 0o600); err != nil {
+			t.Fatalf("write legacy note: %v", err)
+		}
+		if ids, present, err := note.LegacyTagIDs(withLegacy); err != nil || !present || !slices.Equal(ids, []string{work.ID}) {
+			t.Fatalf("LegacyTagIDs = %v, %v, %v; want [%s] present", ids, present, err, work.ID)
+		}
+		rec = serveAs(e, alice, http.MethodGet, "/api/notes/"+legacy.ID)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("read legacy tagged note = %d %s", rec.Code, rec.Body.String())
+		}
+		legacyRead := decodeJSON[noteJSON](t, rec)
+		if len(legacyRead.TagIDs) != 0 {
+			t.Fatalf("legacy file tagIds leaked into API = %v, want empty", legacyRead.TagIDs)
+		}
+		rec = serveAs(e, alice, http.MethodPut, "/api/notes/"+legacy.ID, jsonBody(t, map[string]any{
+			"revision": legacyRead.Revision, "body": "newer",
+		}))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("save legacy tagged note = %d %s", rec.Code, rec.Body.String())
+		}
+		raw, err = os.ReadFile(legacyPath)
+		if err != nil {
+			t.Fatalf("read legacy note after save: %v", err)
+		}
+		if bytes.Contains(raw, []byte("tagIds")) {
+			t.Fatalf("legacy tagged note kept tagIds after save:\n%s", raw)
 		}
 
 		// Invalid, other-account and null tagIds are rejected without touching the file.
@@ -387,8 +460,11 @@ func TestNoteTagAPI(t *testing.T) {
 		if len(cleared.TagIDs) != 0 {
 			t.Fatalf("cleared tagIds = %v, want empty", cleared.TagIDs)
 		}
-		if doc := readNoteDoc(e, alice, created.ID); len(doc.Front.TagIDs) != 0 {
-			t.Fatalf("file tagIds after clear = %v, want empty", doc.Front.TagIDs)
+		if cleared.Revision != updated.Revision+1 {
+			t.Fatalf("clear revision = %d, want %d", cleared.Revision, updated.Revision+1)
+		}
+		if stored := noteTagIDsOf(t, e, alice, created.ID); len(stored) != 0 {
+			t.Fatalf("stored tagIds after clear = %v, want empty", stored)
 		}
 		if got := e.listNotesAPI(alice, "/api/notes?tag="+work.ID); len(got) != 0 {
 			t.Fatalf("filter after clear = %+v, want empty", got)
@@ -403,6 +479,20 @@ func TestNoteTagAPI(t *testing.T) {
 			t.Fatalf("re-add tags = %d %s", rec.Code, rec.Body.String())
 		}
 		readded := decodeJSON[noteJSON](t, rec)
+		if readded.Revision != cleared.Revision+1 {
+			t.Fatalf("tag change revision = %d, want %d", readded.Revision, cleared.Revision+1)
+		}
+		if stored := noteTagIDsOf(t, e, alice, created.ID); !slices.Equal(sortedIDs(stored), wantTags) {
+			t.Fatalf("stored tagIds after re-add = %v, want %v", stored, wantTags)
+		}
+		onlyWorkRec := serveAs(e, alice, http.MethodPost, "/api/notes", jsonBody(t, map[string]any{
+			"title": "only-work", "body": "body", "tagIds": []string{work.ID},
+		}))
+		if onlyWorkRec.Code != http.StatusCreated {
+			t.Fatalf("create only-work note = %d %s", onlyWorkRec.Code, onlyWorkRec.Body.String())
+		}
+		onlyWork := decodeJSON[noteJSON](t, onlyWorkRec)
+		share := e.createTagShare(alice, work.ID, "long")
 		rec = serveAs(e, alice, http.MethodDelete, "/api/tags/"+work.ID)
 		if rec.Code != http.StatusNoContent {
 			t.Fatalf("delete tag = %d %s", rec.Code, rec.Body.String())
@@ -412,12 +502,30 @@ func TestNoteTagAPI(t *testing.T) {
 		if !slices.Equal(sortedIDs(got.TagIDs), []string{home.ID}) {
 			t.Fatalf("read after tag delete = %v, want only home", got.TagIDs)
 		}
-		if doc := readNoteDoc(e, alice, created.ID); !slices.Contains(doc.Front.TagIDs, work.ID) {
-			t.Fatalf("tag delete rewrote file tagIds = %v, want orphan %s kept", doc.Front.TagIDs, work.ID)
+		if stored := noteTagIDsOf(t, e, alice, created.ID); !slices.Equal(sortedIDs(stored), []string{home.ID}) {
+			t.Fatalf("stored links after tag delete = %v, want only home", stored)
+		}
+		rec = serveAs(e, alice, http.MethodGet, "/api/notes/"+onlyWork.ID)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("read only-work note = %d %s", rec.Code, rec.Body.String())
+		}
+		if got := decodeJSON[noteJSON](t, rec); len(got.TagIDs) != 0 {
+			t.Fatalf("only-work tagIds after tag delete = %v, want empty", got.TagIDs)
+		}
+		raw, err = os.ReadFile(notePathOf(e, alice, created.ID))
+		if err != nil {
+			t.Fatalf("read note after tag delete: %v", err)
+		}
+		if strings.Contains(string(raw), "tagIds") {
+			t.Fatalf("note file still carries legacy tagIds:\n%s", raw)
 		}
 		rec = serveAs(e, alice, http.MethodGet, "/api/notes?tag="+work.ID)
 		if rec.Code != http.StatusNotFound {
 			t.Fatalf("filter deleted tag = %d %s, want 404", rec.Code, rec.Body.String())
+		}
+		rec = serve(e, newRequest(e, http.MethodGet, share.Path))
+		if rec.Code != http.StatusNotFound {
+			t.Fatalf("collection after tag delete = %d %s, want 404", rec.Code, rec.Body.String())
 		}
 		rec = serveAs(e, alice, http.MethodPost, "/api/notes", jsonBody(t, map[string]any{
 			"title": "reuse-deleted", "body": "body", "tagIds": []string{work.ID},
@@ -452,11 +560,39 @@ func TestNoteTagAPI(t *testing.T) {
 		if !slices.Equal(sortedIDs(saved.TagIDs), []string{home.ID}) || saved.Body != "alpha3" {
 			t.Fatalf("orphan save = tagIds %v body %q, want only home", saved.TagIDs, saved.Body)
 		}
-		if doc := readNoteDoc(e, alice, created.ID); !slices.Equal(sortedIDs(doc.Front.TagIDs), []string{home.ID}) {
-			t.Fatalf("file after orphan save = %v, want only home", doc.Front.TagIDs)
+		if stored := noteTagIDsOf(t, e, alice, created.ID); !slices.Equal(sortedIDs(stored), []string{home.ID}) {
+			t.Fatalf("stored links after orphan save = %v, want only home", stored)
 		}
 		if got := listIDs(e.listNotesAPI(alice, "/api/notes?tag="+home.ID)); !slices.Equal(got, []string{created.ID}) {
 			t.Fatalf("filter home after orphan save = %v", got)
+		}
+	})
+
+	t.Run("rename keeps links", func(t *testing.T) {
+		e, alice, _, work, _, _ := tagFixture(t)
+		rec := serveAs(e, alice, http.MethodPost, "/api/notes", jsonBody(t, map[string]any{
+			"title": "tagged", "body": "alpha", "tagIds": []string{work.ID},
+		}))
+		if rec.Code != http.StatusCreated {
+			t.Fatalf("create = %d %s", rec.Code, rec.Body.String())
+		}
+		created := decodeJSON[noteJSON](t, rec)
+		rec = serveAs(e, alice, http.MethodPatch, "/api/tags/"+work.ID, jsonBody(t, map[string]any{"name": "Job"}))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("rename tag = %d %s", rec.Code, rec.Body.String())
+		}
+		rec = serveAs(e, alice, http.MethodGet, "/api/notes/"+created.ID)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("read tagged note = %d %s", rec.Code, rec.Body.String())
+		}
+		if got := decodeJSON[noteJSON](t, rec); !slices.Equal(got.TagIDs, []string{work.ID}) {
+			t.Fatalf("rename dropped links: %v", got.TagIDs)
+		}
+		if stored := noteTagIDsOf(t, e, alice, created.ID); !slices.Equal(stored, []string{work.ID}) {
+			t.Fatalf("stored links after rename = %v", stored)
+		}
+		if got := listIDs(e.listNotesAPI(alice, "/api/notes?tag="+work.ID)); !slices.Equal(got, []string{created.ID}) {
+			t.Fatalf("filter after rename = %v", got)
 		}
 	})
 
@@ -532,8 +668,8 @@ func TestNoteTagAPI(t *testing.T) {
 		if len(fork.TagIDs) != 0 {
 			t.Fatalf("fork tagIds = %v, want empty", fork.TagIDs)
 		}
-		if doc := readNoteDoc(e, alice, fork.ID); len(doc.Front.TagIDs) != 0 {
-			t.Fatalf("fork file tagIds = %v, want empty", doc.Front.TagIDs)
+		if stored := noteTagIDsOf(t, e, alice, fork.ID); len(stored) != 0 {
+			t.Fatalf("fork stored tagIds = %v, want empty", stored)
 		}
 		if got := listIDs(e.listNotesAPI(alice, "/api/notes?tag="+work.ID)); !slices.Equal(got, []string{source.ID}) {
 			t.Fatalf("filter work with fork = %v, want only source", got)
@@ -545,6 +681,9 @@ func TestNoteTagAPI(t *testing.T) {
 		}
 		if got := e.listNotesAPI(alice, "/api/notes?tag="+work.ID); len(got) != 0 {
 			t.Fatalf("filter work after delete = %+v, want empty", got)
+		}
+		if stored := noteTagIDsOf(t, e, alice, source.ID); !slices.Equal(sortedIDs(stored), sortedIDs([]string{work.ID, home.ID})) {
+			t.Fatalf("trash dropped links = %v, want work+home", stored)
 		}
 		rec = serveAs(e, alice, http.MethodPost, "/api/notes/"+source.ID+"/restore")
 		if rec.Code != http.StatusCreated {

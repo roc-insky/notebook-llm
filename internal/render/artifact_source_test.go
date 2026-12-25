@@ -23,7 +23,6 @@ func artifactTestDoc() note.Doc {
 			Title:    "Current title",
 			Owner:    "u1",
 			Revision: 3,
-			TagIDs:   []string{"tag-a"},
 		},
 		Body: "Current **body** for the artifact.",
 	}
@@ -62,14 +61,13 @@ func TestArtifactSource(t *testing.T) {
 		t.Fatalf("opened artifact = %q, want marked page %q", got, marked)
 	}
 
-	// Revision and tag changes do not change the rendered title or body, so the
+	// A revision change does not change the rendered title or body, so the
 	// already-published artifact remains valid.
-	tagsOnly := doc
-	tagsOnly.Front.Revision = 99
-	tagsOnly.Front.TagIDs = []string{"tag-b", "tag-c"}
-	f, err = render.OpenCurrentArtifact(path, tagsOnly)
+	newer := doc
+	newer.Front.Revision = 99
+	f, err = render.OpenCurrentArtifact(path, newer)
 	if err != nil {
-		t.Fatalf("OpenCurrentArtifact after revision/tag change: %v", err)
+		t.Fatalf("OpenCurrentArtifact after revision change: %v", err)
 	}
 	f.Close()
 

@@ -211,6 +211,72 @@ func TestReindexCommandBuildsIndex(t *testing.T) {
 	}
 }
 
+func TestReindexCommandKeepsTaggedRows(t *testing.T) {
+	dir := t.TempDir()
+	dsn := testpg.DSN(t)
+	doc := note.Doc{Front: note.Front{
+		ID: note.NewID(), Title: "tagged", Owner: "u-test", Revision: 1,
+		CreatedAt: time.Now().UTC(), UpdatedAt: time.Now().UTC(),
+	}, Body: "body"}
+	writeNoteFile(t, dir, "u-test", doc)
+
+	var stdout, stderr bytes.Buffer
+	if code := run([]string{"reindex", "-data", dir, "-db", dsn}, &stdout, &stderr); code != 0 {
+		t.Fatalf("initial reindex exit %d: %s", code, stderr.String())
+	}
+
+	ctx := context.Background()
+	db, err := openStore(config.Config{DataDir: dir, DatabaseURL: dsn})
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	if err := db.CreateUser(ctx, store.User{ID: "u-test", Username: "testuser", Hash: "x", Role: store.RoleUser}); err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+	tag, err := db.CreateTag(ctx, "u-test", "Keep")
+	if err != nil {
+		t.Fatalf("CreateTag: %v", err)
+	}
+	if err := db.ReplaceNoteTags(ctx, "u-test", doc.Front.ID, []string{tag.ID}); err != nil {
+		t.Fatalf("ReplaceNoteTags: %v", err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatalf("close store: %v", err)
+	}
+
+	// The source file disappears; the linked row must survive reindex.
+	if err := os.RemoveAll(filepath.Join(dir, "notes", "u-test", doc.Front.ID)); err != nil {
+		t.Fatalf("remove note dir: %v", err)
+	}
+
+	for _, args := range [][]string{
+		{"reindex", "-data", dir, "-db", dsn, "-dry-run"},
+		{"reindex", "-data", dir, "-db", dsn},
+	} {
+		stdout.Reset()
+		stderr.Reset()
+		if code := run(args, &stdout, &stderr); code != 0 {
+			t.Fatalf("%v exit %d: %s", args, code, stderr.String())
+		}
+		if !strings.Contains(stdout.String(), "kept-tagged=1") || !strings.Contains(stdout.String(), "deleted=0") {
+			t.Fatalf("%v stdout = %q, want kept-tagged=1 and deleted=0", args, stdout.String())
+		}
+	}
+
+	db, err = openStore(config.Config{DataDir: dir, DatabaseURL: dsn})
+	if err != nil {
+		t.Fatalf("reopen store: %v", err)
+	}
+	defer db.Close()
+	row, err := db.NoteByID(ctx, doc.Front.ID)
+	if err != nil {
+		t.Fatalf("NoteByID after reindex: %v", err)
+	}
+	if len(row.TagIDs) != 1 || row.TagIDs[0] != tag.ID {
+		t.Fatalf("kept row tags = %v, want [%s]", row.TagIDs, tag.ID)
+	}
+}
+
 func TestRenderCommandsQueue(t *testing.T) {
 	dir := t.TempDir()
 	dsn := testpg.DSN(t)

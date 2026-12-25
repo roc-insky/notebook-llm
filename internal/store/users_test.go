@@ -535,9 +535,9 @@ func TestNoteTagsForeignKeys(t *testing.T) {
 	now := time.Date(2026, 12, 14, 9, 0, 0, 0, time.UTC)
 	note := store.Note{
 		ID: "n1", UserID: "u1", Title: "t", CreatedAt: now, UpdatedAt: now,
-		Revision: 1, BodyText: "b", TagIDs: []string{work.ID, life.ID},
+		Revision: 1, BodyText: "b",
 	}
-	if err := db.UpsertNote(ctx, note); err != nil {
+	if err := db.UpsertNoteWithTags(ctx, note, []string{work.ID, life.ID}); err != nil {
 		t.Fatal(err)
 	}
 	share, err := db.CreateTagShare(ctx, "u1", work.ID, "hash-work", now, nil)

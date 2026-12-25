@@ -10,8 +10,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"slices"
-	"sort"
 	"time"
 
 	"notebook/internal/mdtext"
@@ -25,7 +23,9 @@ import (
 // Trashed counts the notes indexed from the trash tree; Misplaced counts live
 // directories whose note.md claims deletedAt (a deleted note belongs under
 // data/trash), which are reported and skipped instead of being indexed as
-// deleted from the live tree.
+// deleted from the live tree. KeptTagged counts index rows whose directory and
+// note.md are gone but which still have note_tags links: those rows are kept
+// (not deleted) and reported so an operator can decide what to do with them.
 type Stats struct {
 	Scanned        int
 	Inserted       int
@@ -34,6 +34,7 @@ type Stats struct {
 	SkippedInvalid int
 	Trashed        int
 	Misplaced      int
+	KeptTagged     int
 }
 
 // Options controls a pass. DryRun performs the scan and the comparison but
@@ -99,12 +100,29 @@ func RunWithOptions(ctx context.Context, dataDir string, db *store.DB, opt Optio
 		if err := ctx.Err(); err != nil {
 			return st, err
 		}
-		if !opt.DryRun {
-			if _, err := db.DeleteNoteRow(ctx, row.ID); err != nil {
-				return st, err
+		if opt.DryRun {
+			// A dry run writes nothing, so read the links AllNotes already
+			// loaded and report what a real pass would keep.
+			if len(row.TagIDs) > 0 {
+				st.KeptTagged++
+			} else {
+				st.Deleted++
 			}
+			continue
 		}
-		st.Deleted++
+		deleted, err := db.DeleteNoteRow(ctx, row.ID)
+		if err != nil {
+			if errors.Is(err, store.ErrNoteHasTags) {
+				// Tag links live in PostgreSQL: a missing directory must not
+				// silently erase them. Keep the row and report it.
+				st.KeptTagged++
+				continue
+			}
+			return st, err
+		}
+		if deleted {
+			st.Deleted++
+		}
 	}
 
 	if !opt.DryRun {
@@ -135,22 +153,6 @@ func scanRoot(ctx context.Context, db *store.DB, st *Stats, root string, trash b
 		notes, err := os.ReadDir(userDir)
 		if err != nil {
 			return fmt.Errorf("reindex: read %s: %w", userDir, err)
-		}
-		// The file owns tag IDs, but only the durable catalog owns which IDs
-		// exist for this owner. Read it once per user and never write it: a
-		// tag deleted from the catalog stays deleted even if a note.md still
-		// mentions it. A nil database (dry-run only) has no catalog to consult,
-		// so no file tag can be indexed.
-		var validTagIDs map[string]struct{}
-		if db != nil {
-			tags, err := db.ListTags(ctx, userEntry.Name(), "")
-			if err != nil {
-				return fmt.Errorf("reindex: list tags for %s: %w", userEntry.Name(), err)
-			}
-			validTagIDs = make(map[string]struct{}, len(tags))
-			for _, tag := range tags {
-				validTagIDs[tag.ID] = struct{}{}
-			}
 		}
 		for _, noteEntry := range notes {
 			if !noteEntry.IsDir() {
@@ -228,7 +230,6 @@ func scanRoot(ctx context.Context, db *store.DB, st *Stats, root string, trash b
 				DeletedAt:  truncateDeleted(doc.Front.DeletedAt),
 				SizeBytes:  int64(len(doc.Body)),
 				HasMermaid: mdtext.HasMermaid(doc.Body),
-				TagIDs:     effectiveTagIDs(doc.Front.TagIDs, validTagIDs),
 			}
 
 			old, ok := byID[id]
@@ -264,37 +265,11 @@ func truncateDeleted(t *time.Time) *time.Time {
 	return &v
 }
 
-// effectiveTagIDs returns the sorted, unique tag IDs from the file that exist
-// in the owner's catalog. Dangling IDs, duplicate IDs and IDs from another
-// account are dropped; dropping them is what makes reindex idempotent when a
-// note.md still mentions a deleted tag.
-func effectiveTagIDs(fileIDs []string, valid map[string]struct{}) []string {
-	var out []string
-	seen := make(map[string]struct{}, len(fileIDs))
-	for _, id := range fileIDs {
-		if id == "" {
-			continue
-		}
-		if _, ok := valid[id]; !ok {
-			continue
-		}
-		if _, dup := seen[id]; dup {
-			continue
-		}
-		seen[id] = struct{}{}
-		out = append(out, id)
-	}
-	sort.Strings(out)
-	return out
-}
-
-// noteDiffers compares every derived column the file owns, including the
-// effective tag links. Render columns are absent on purpose: they are not
-// derived from note.md.
+// noteDiffers compares every derived column the file owns. Tag links and render
+// columns are absent on purpose: neither is derived from note.md.
 func noteDiffers(old, n store.Note) bool {
 	if old.UserID != n.UserID || old.Title != n.Title || old.Revision != n.Revision ||
-		old.BodyText != n.BodyText || old.SizeBytes != n.SizeBytes || old.HasMermaid != n.HasMermaid ||
-		!slices.Equal(old.TagIDs, n.TagIDs) {
+		old.BodyText != n.BodyText || old.SizeBytes != n.SizeBytes || old.HasMermaid != n.HasMermaid {
 		return true
 	}
 	if !old.CreatedAt.Equal(n.CreatedAt) || !old.UpdatedAt.Equal(n.UpdatedAt) {

@@ -1,9 +1,11 @@
 package reindex_test
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"database/sql"
+	"errors"
 	"os"
 	"path/filepath"
 	"slices"
@@ -400,21 +402,35 @@ func runWorkerUntil(t *testing.T, w *render.Worker, db *store.DB, id string, rev
 	t.Fatalf("worker never reached ready at revision %d", rev)
 }
 
-func writeTaggedNote(t *testing.T, dataDir, userID, id string, rev int, tagIDs []string, body string) string {
+// writeLegacyTaggedNote writes a note.md whose front matter still carries the
+// retired tagIds key, mimicking a file written by an older server.
+func writeLegacyTaggedNote(t *testing.T, dataDir, userID, id string, rev int, tagIDs []string, body string) string {
 	t.Helper()
-	dir, err := note.NoteDir(dataDir, userID, id)
+	path := writeNote(t, dataDir, userID, id, rev, nil, body)
+	data, err := os.ReadFile(path)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("read note: %v", err)
 	}
-	path := filepath.Join(dir, "note.md")
-	now := fixedTime()
-	doc := note.Doc{Front: note.Front{
-		ID: id, Title: "标题", Owner: userID,
-		CreatedAt: now, UpdatedAt: now.Add(time.Duration(rev) * time.Minute),
-		Revision: rev, TagIDs: tagIDs,
-	}, Body: body}
-	if _, err := note.WriteAtomic(path, doc); err != nil {
-		t.Fatalf("write note: %v", err)
+	const opening = "---\n"
+	if !strings.HasPrefix(string(data), opening) {
+		t.Fatalf("note %s has no opening front-matter delimiter", path)
+	}
+	rel := data[len(opening):]
+	closeAt := bytes.Index(rel, []byte("\n---\n"))
+	if closeAt < 0 {
+		t.Fatalf("note %s has no closing front-matter delimiter", path)
+	}
+	end := len(opening) + closeAt
+	var b strings.Builder
+	b.Write(data[:end])
+	b.WriteString("\ntagIds:")
+	for _, tagID := range tagIDs {
+		b.WriteString("\n  - ")
+		b.WriteString(tagID)
+	}
+	b.Write(data[end:])
+	if err := os.WriteFile(path, []byte(b.String()), 0o600); err != nil {
+		t.Fatalf("rewrite legacy note: %v", err)
 	}
 	return path
 }
@@ -427,7 +443,11 @@ func sameTagSet(got, want []string) bool {
 	return slices.Equal(a, b)
 }
 
-func TestReindexTags(t *testing.T) {
+// TestReindexIgnoresFileTagsAndKeepsStoredLinks proves note_tags is
+// authoritative: reindex never reads tagIds from files, never creates or
+// clears links, and keeps stored links across inserts, updates, and tag-only
+// file edits.
+func TestReindexIgnoresFileTagsAndKeepsStoredLinks(t *testing.T) {
 	ctx := context.Background()
 	dir := t.TempDir()
 	db := openDB(t, dir)
@@ -458,19 +478,18 @@ func TestReindexTags(t *testing.T) {
 
 	n1 := note.NewID()
 	n2 := note.NewID()
-	n3 := note.NewID()
 	b1 := note.NewID()
-	// n1 has a dangling ID and bob's tag ID: both must be ignored, while the
-	// owner's tag is indexed. b1 carries alice's tag ID, which bob cannot index.
-	writeTaggedNote(t, dir, "u-alice", n1, 1, []string{aliceWork.ID, "01JUNK", bobWork.ID}, "alpha body")
-	writeTaggedNote(t, dir, "u-alice", n2, 1, []string{aliceHome.ID}, "beta body")
-	writeTaggedNote(t, dir, "u-bob", b1, 1, []string{bobWork.ID, aliceWork.ID}, "bob body")
+	// Files carry legacy tag IDs, including a dangling ID and another
+	// account's tag; none of them may become links.
+	writeLegacyTaggedNote(t, dir, "u-alice", n1, 1, []string{aliceWork.ID, "01JUNK", bobWork.ID}, "alpha body")
+	writeLegacyTaggedNote(t, dir, "u-alice", n2, 1, []string{aliceHome.ID}, "beta body")
+	writeLegacyTaggedNote(t, dir, "u-bob", b1, 1, []string{bobWork.ID, aliceWork.ID}, "bob body")
 
 	st, err := reindex.Run(ctx, dir, db)
 	if err != nil {
 		t.Fatalf("Run: %v", err)
 	}
-	if st.Scanned != 3 || st.Inserted != 3 || st.Updated != 0 || st.Deleted != 0 {
+	if st.Scanned != 3 || st.Inserted != 3 || st.Updated != 0 || st.Deleted != 0 || st.KeptTagged != 0 {
 		t.Fatalf("first stats = %+v", st)
 	}
 
@@ -490,18 +509,13 @@ func TestReindexTags(t *testing.T) {
 	if len(rows) != 3 {
 		t.Fatalf("rows = %d, want 3", len(rows))
 	}
-	if !sameTagSet(rows[n1].TagIDs, []string{aliceWork.ID}) {
-		t.Fatalf("n1 TagIDs = %v, want only aliceWork", rows[n1].TagIDs)
-	}
-	if !sameTagSet(rows[n2].TagIDs, []string{aliceHome.ID}) {
-		t.Fatalf("n2 TagIDs = %v, want aliceHome", rows[n2].TagIDs)
-	}
-	if !sameTagSet(rows[b1].TagIDs, []string{bobWork.ID}) {
-		t.Fatalf("b1 TagIDs = %v, want only bobWork (alice's tag must not index)", rows[b1].TagIDs)
+	for _, id := range []string{n1, n2, b1} {
+		if len(rows[id].TagIDs) != 0 {
+			t.Fatalf("reindex created links for %s from legacy file tags: %v", id, rows[id].TagIDs)
+		}
 	}
 
-	// Reindex never touches the durable tag catalog: unused tags stay, names
-	// stay, and IDs stay.
+	// Reindex never touches the durable tag catalog.
 	aliceTags, err := db.ListTags(ctx, "u-alice", "")
 	if err != nil {
 		t.Fatal(err)
@@ -520,108 +534,180 @@ func TestReindexTags(t *testing.T) {
 		t.Fatalf("bob catalog = %+v", bobTags)
 	}
 
-	// A second pass sees the same effective links despite the junk IDs in the
-	// file, so it is idempotent.
+	// Store authoritative links directly.
+	for id, ids := range map[string][]string{
+		n1: {aliceWork.ID},
+		n2: {aliceHome.ID},
+	} {
+		if err := db.ReplaceNoteTags(ctx, "u-alice", id, ids); err != nil {
+			t.Fatalf("ReplaceNoteTags %s: %v", id, err)
+		}
+	}
+	if err := db.ReplaceNoteTags(ctx, "u-bob", b1, []string{bobWork.ID}); err != nil {
+		t.Fatalf("ReplaceNoteTags b1: %v", err)
+	}
+
+	// A second pass with unchanged files writes nothing and keeps the links.
 	st, err = reindex.Run(ctx, dir, db)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if st.Scanned != 3 || st.Inserted != 0 || st.Updated != 0 || st.Deleted != 0 {
+	if st.Scanned != 3 || st.Inserted != 0 || st.Updated != 0 || st.Deleted != 0 || st.KeptTagged != 0 {
 		t.Fatalf("second stats = %+v", st)
 	}
+	rows = rowsByID()
+	if !sameTagSet(rows[n1].TagIDs, []string{aliceWork.ID}) ||
+		!sameTagSet(rows[n2].TagIDs, []string{aliceHome.ID}) ||
+		!sameTagSet(rows[b1].TagIDs, []string{bobWork.ID}) {
+		t.Fatalf("links after idempotent pass: n1=%v n2=%v b1=%v", rows[n1].TagIDs, rows[n2].TagIDs, rows[b1].TagIDs)
+	}
 
-	// Same revision, wrong derived relation: reindex repairs it.
-	if _, err := db.Exec(ctx, "DELETE FROM note_tags WHERE note_id = $1", n1); err != nil {
+	// A tag-only edit in the file (same revision, same body) is invisible to
+	// reindex and must not change the stored links.
+	writeLegacyTaggedNote(t, dir, "u-alice", n1, 1, []string{aliceHome.ID}, "alpha body")
+	st, err = reindex.Run(ctx, dir, db)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.Exec(ctx, "INSERT INTO note_tags (user_id, note_id, tag_id) VALUES ($1, $2, $3)",
-		"u-alice", n1, aliceHome.ID); err != nil {
-		t.Fatal(err)
+	if st.Updated != 0 || st.Deleted != 0 || st.Inserted != 0 {
+		t.Fatalf("tag-only edit stats = %+v, want no writes", st)
 	}
+	if got := rowsByID()[n1].TagIDs; !sameTagSet(got, []string{aliceWork.ID}) {
+		t.Fatalf("tag-only file edit changed links: %v", got)
+	}
+
+	// A body edit updates the row (and still reads no tags): the stored links
+	// survive even though the file names another tag.
+	writeLegacyTaggedNote(t, dir, "u-alice", n1, 1, []string{aliceHome.ID}, "alpha body changed")
 	st, err = reindex.Run(ctx, dir, db)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if st.Updated != 1 {
-		t.Fatalf("wrong relation stats = %+v, want Updated 1", st)
-	}
-	if got := rowsByID()[n1].TagIDs; !sameTagSet(got, []string{aliceWork.ID}) {
-		t.Fatalf("n1 TagIDs after repairing wrong relation = %v", got)
-	}
-
-	// Same revision, relation missing entirely: still reported and repaired.
-	if _, err := db.Exec(ctx, "DELETE FROM note_tags WHERE note_id = $1", n1); err != nil {
-		t.Fatal(err)
-	}
-	st, err = reindex.Run(ctx, dir, db)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if st.Updated != 1 {
-		t.Fatalf("missing relation stats = %+v, want Updated 1", st)
-	}
-	if got := rowsByID()[n1].TagIDs; !sameTagSet(got, []string{aliceWork.ID}) {
-		t.Fatalf("n1 TagIDs after repairing missing relation = %v", got)
-	}
-
-	// A tag-only edit at the same revision: n1 now points at aliceHome, and a
-	// new note n3 points at aliceWork. Dry-run reports both but writes nothing.
-	writeTaggedNote(t, dir, "u-alice", n1, 1, []string{aliceHome.ID}, "alpha body")
-	writeTaggedNote(t, dir, "u-alice", n3, 1, []string{aliceWork.ID}, "gamma body")
-	st, err = reindex.RunWithOptions(ctx, dir, db, reindex.Options{DryRun: true})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if st.Scanned != 4 || st.Updated != 1 || st.Inserted != 1 {
-		t.Fatalf("dry-run stats = %+v, want Updated 1 Inserted 1", st)
+		t.Fatalf("body edit stats = %+v, want Updated 1", st)
 	}
 	rows = rowsByID()
 	if !sameTagSet(rows[n1].TagIDs, []string{aliceWork.ID}) {
-		t.Fatalf("dry run changed n1 TagIDs = %v", rows[n1].TagIDs)
-	}
-	if _, ok := rows[n3]; ok {
-		t.Fatal("dry run inserted n3")
-	}
-	if got, err := db.GetTag(ctx, "u-alice", aliceUnused.ID); err != nil || got.Name != "Unused" {
-		t.Fatalf("dry run changed catalog: %+v, %v", got, err)
+		t.Fatalf("body reindex changed links: %v", rows[n1].TagIDs)
 	}
 
-	// Real run applies the tag-only update and the insert, still preserving
-	// the catalog.
+	// A brand-new file is inserted without links even when it carries legacy
+	// tagIds.
+	n3 := note.NewID()
+	writeLegacyTaggedNote(t, dir, "u-alice", n3, 1, []string{aliceWork.ID}, "gamma body")
 	st, err = reindex.Run(ctx, dir, db)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if st.Scanned != 4 || st.Updated != 1 || st.Inserted != 1 || st.Deleted != 0 {
-		t.Fatalf("real run stats = %+v, want Updated 1 Inserted 1", st)
+	if st.Scanned != 4 || st.Inserted != 1 {
+		t.Fatalf("insert stats = %+v", st)
 	}
 	rows = rowsByID()
-	if !sameTagSet(rows[n1].TagIDs, []string{aliceHome.ID}) {
-		t.Fatalf("n1 TagIDs after tag-only edit = %v, want aliceHome", rows[n1].TagIDs)
+	if len(rows[n3].TagIDs) != 0 {
+		t.Fatalf("new note got links from legacy file tags: %v", rows[n3].TagIDs)
 	}
-	if !sameTagSet(rows[n3].TagIDs, []string{aliceWork.ID}) {
-		t.Fatalf("n3 TagIDs = %v, want aliceWork", rows[n3].TagIDs)
+}
+
+// TestReindexKeepsTaggedRowsWhoseFilesVanished proves reindex does not delete
+// a note row that still owns note_tags links: it counts it as kept-tagged, and
+// dry-run predicts the same count without writing. Only unlinked vanished rows
+// are deleted.
+func TestReindexKeepsTaggedRowsWhoseFilesVanished(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	db := openDB(t, dir)
+	if err := db.CreateUser(ctx, store.User{ID: "u-alice", Username: "alice", Hash: "hash", Role: store.RoleUser}); err != nil {
+		t.Fatalf("CreateUser: %v", err)
 	}
-	aliceTags, err = db.ListTags(ctx, "u-alice", "")
+	work, err := db.CreateTag(ctx, "u-alice", "Work")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(aliceTags) != 3 {
-		t.Fatalf("alice catalog after real run = %+v, want 3 tags", aliceTags)
+	n1 := note.NewID()
+	n2 := note.NewID()
+	n3 := note.NewID()
+	writeNote(t, dir, "u-alice", n1, 1, nil, "linked, file removed")
+	writeNote(t, dir, "u-alice", n2, 1, nil, "unlinked, file removed")
+	writeNote(t, dir, "u-alice", n3, 1, nil, "still on disk")
+	if _, err := reindex.Run(ctx, dir, db); err != nil {
+		t.Fatal(err)
 	}
-	for _, want := range []store.Tag{aliceWork, aliceHome, aliceUnused} {
-		got, err := db.GetTag(ctx, "u-alice", want.ID)
-		if err != nil || got.Name != want.Name {
-			t.Fatalf("catalog tag %s after reindex = %+v, %v", want.ID, got, err)
+	if err := db.ReplaceNoteTags(ctx, "u-alice", n1, []string{work.ID}); err != nil {
+		t.Fatalf("ReplaceNoteTags n1: %v", err)
+	}
+	if err := db.ReplaceNoteTags(ctx, "u-alice", n3, []string{work.ID}); err != nil {
+		t.Fatalf("ReplaceNoteTags n3: %v", err)
+	}
+	for _, id := range []string{n1, n2} {
+		parent, err := note.NoteDir(dir, "u-alice", id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.RemoveAll(parent); err != nil {
+			t.Fatal(err)
 		}
 	}
 
-	// The third pass is idempotent again.
+	st, err := reindex.RunWithOptions(ctx, dir, db, reindex.Options{DryRun: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Scanned != 1 || st.Deleted != 1 || st.KeptTagged != 1 {
+		t.Fatalf("dry-run stats = %+v, want Scanned 1 Deleted 1 KeptTagged 1", st)
+	}
+	if _, err := db.NoteByID(ctx, n1); err != nil {
+		t.Fatalf("dry run removed linked row n1: %v", err)
+	}
+	if _, err := db.NoteByID(ctx, n2); err != nil {
+		t.Fatalf("dry run removed unlinked row n2: %v", err)
+	}
+
 	st, err = reindex.Run(ctx, dir, db)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if st.Scanned != 4 || st.Inserted != 0 || st.Updated != 0 || st.Deleted != 0 {
-		t.Fatalf("post-edit idempotent stats = %+v", st)
+	if st.Scanned != 1 || st.Deleted != 1 || st.KeptTagged != 1 {
+		t.Fatalf("real run stats = %+v, want Scanned 1 Deleted 1 KeptTagged 1", st)
+	}
+	row, err := db.NoteByID(ctx, n1)
+	if err != nil {
+		t.Fatalf("real run removed linked row n1: %v", err)
+	}
+	if !sameTagSet(row.TagIDs, []string{work.ID}) {
+		t.Fatalf("n1 links after kept pass = %v", row.TagIDs)
+	}
+	if _, err := db.NoteByID(ctx, n2); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("unlinked vanished row survived: %v", err)
+	}
+	id3, err := db.NoteByID(ctx, n3)
+	if err != nil || !sameTagSet(id3.TagIDs, []string{work.ID}) {
+		t.Fatalf("n3 after reindex = %+v, %v", id3, err)
+	}
+
+	// The kept row stays kept on every later pass until its links go away.
+	st, err = reindex.Run(ctx, dir, db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Deleted != 0 || st.KeptTagged != 1 || st.Inserted != 0 || st.Updated != 0 {
+		t.Fatalf("second pass stats = %+v", st)
+	}
+	if _, err := db.NoteByID(ctx, n1); err != nil {
+		t.Fatalf("n1 missing after second pass: %v", err)
+	}
+
+	// Once the links are cleared the vanished row is ordinary and deleted.
+	if err := db.ReplaceNoteTags(ctx, "u-alice", n1, nil); err != nil {
+		t.Fatalf("clear links: %v", err)
+	}
+	st, err = reindex.Run(ctx, dir, db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Deleted != 1 || st.KeptTagged != 0 {
+		t.Fatalf("after clearing links stats = %+v, want Deleted 1 KeptTagged 0", st)
+	}
+	if _, err := db.NoteByID(ctx, n1); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("unlinked vanished row survived: %v", err)
 	}
 }

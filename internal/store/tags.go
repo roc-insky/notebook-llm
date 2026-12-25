@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -204,18 +205,58 @@ type queryer interface {
 	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
 }
 
-// replaceNoteTags makes noteID's derived relations exactly tagIDs for userID.
-// Only tag IDs present in that user's catalog are indexed: dangling IDs and
-// IDs from another account are ignored rather than rejected, because the
-// Markdown file also carries tags deleted since the file was saved.
-func replaceNoteTags(ctx context.Context, tx *sql.Tx, noteID, userID string, tagIDs []string) error {
-	if _, err := tx.ExecContext(ctx, "DELETE FROM note_tags WHERE note_id = $1", noteID); err != nil {
-		return fmt.Errorf("delete old relations: %w", err)
-	}
-	for _, tagID := range tagIDs {
-		if tagID == "" {
+// normalizeTagIDs dedupes, sorts and drops empty tag IDs, always returning a
+// non-nil slice so an empty set binds as an empty array rather than NULL.
+func normalizeTagIDs(tagIDs []string) []string {
+	out := make([]string, 0, len(tagIDs))
+	seen := make(map[string]struct{}, len(tagIDs))
+	for _, id := range tagIDs {
+		if id == "" {
 			continue
 		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		out = append(out, id)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// ReplaceNoteTags makes noteID's note_tags links exactly tagIDs for userID.
+// The set is deduped and sorted; links not in the set are deleted, and only
+// IDs present in userID's catalog are inserted: unknown IDs and IDs belonging
+// to another account are ignored rather than rejected.
+func (db *DB) ReplaceNoteTags(ctx context.Context, userID, noteID string, tagIDs []string) error {
+	if userID == "" || noteID == "" {
+		return errors.New("store: replace note tags: user id and note id are required")
+	}
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("store: replace note tags for %q: %w", noteID, err)
+	}
+	defer tx.Rollback()
+	if err := replaceNoteTags(ctx, tx, noteID, userID, tagIDs); err != nil {
+		return fmt.Errorf("store: replace note tags for %q: %w", noteID, err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("store: replace note tags for %q: %w", noteID, err)
+	}
+	return nil
+}
+
+// replaceNoteTags makes noteID's relations exactly tagIDs for userID inside an
+// existing transaction. Only tag IDs present in that user's catalog are
+// indexed; unknown and foreign IDs are ignored.
+func replaceNoteTags(ctx context.Context, tx *sql.Tx, noteID, userID string, tagIDs []string) error {
+	ids := normalizeTagIDs(tagIDs)
+	if _, err := tx.ExecContext(ctx,
+		"DELETE FROM note_tags WHERE note_id = $1 AND user_id = $2 AND NOT (tag_id = ANY($3))",
+		noteID, userID, ids); err != nil {
+		return fmt.Errorf("delete old relations: %w", err)
+	}
+	for _, tagID := range ids {
 		if _, err := tx.ExecContext(ctx,
 			"INSERT INTO note_tags (user_id, note_id, tag_id) "+
 				"SELECT user_id, $1, id FROM tags WHERE id = $2 AND user_id = $3 "+
@@ -225,6 +266,48 @@ func replaceNoteTags(ctx context.Context, tx *sql.Tx, noteID, userID string, tag
 		}
 	}
 	return nil
+}
+
+// NoteTagIDs returns the sorted tag IDs linked to noteID for userID. A note
+// with no links returns an empty non-nil slice.
+func (db *DB) NoteTagIDs(ctx context.Context, userID, noteID string) ([]string, error) {
+	rows, err := db.QueryContext(ctx,
+		"SELECT nt.tag_id FROM note_tags nt "+
+			"JOIN tags t ON t.id = nt.tag_id AND t.user_id = nt.user_id "+
+			"JOIN notes n ON n.id = nt.note_id AND n.user_id = nt.user_id "+
+			"WHERE nt.user_id = $1 AND nt.note_id = $2 "+
+			"ORDER BY nt.tag_id", userID, noteID)
+	if err != nil {
+		return nil, fmt.Errorf("store: note tags for %q: %w", noteID, err)
+	}
+	defer rows.Close()
+	ids := make([]string, 0)
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, fmt.Errorf("store: scan note tag: %w", err)
+		}
+		ids = append(ids, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("store: note tags for %q: %w", noteID, err)
+	}
+	return ids, nil
+}
+
+// NoteHasTag reports whether noteID is linked to tagID for userID, checking
+// ownership on all three rows.
+func (db *DB) NoteHasTag(ctx context.Context, userID, noteID, tagID string) (bool, error) {
+	var ok bool
+	if err := db.QueryRowContext(ctx,
+		"SELECT EXISTS (SELECT 1 FROM note_tags nt "+
+			"JOIN tags t ON t.id = nt.tag_id AND t.user_id = nt.user_id "+
+			"JOIN notes n ON n.id = nt.note_id AND n.user_id = nt.user_id "+
+			"WHERE nt.user_id = $1 AND nt.note_id = $2 AND nt.tag_id = $3)",
+		userID, noteID, tagID).Scan(&ok); err != nil {
+		return false, fmt.Errorf("store: note %q has tag %q: %w", noteID, tagID, err)
+	}
+	return ok, nil
 }
 
 // loadNoteTagIDs returns note_id -> sorted tag IDs for the given notes. The

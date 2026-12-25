@@ -14,6 +14,11 @@ import (
 // file is still the truth, so callers log this and let reindex repair the row.
 var ErrStaleIndex = errors.New("store: stale note index")
 
+// ErrNoteHasTags reports that a note row still has note_tags links. Reindex
+// must keep such a row (and report it) instead of silently dropping the links;
+// purge removes links and row together through DeleteNoteRowIfDeleted.
+var ErrNoteHasTags = errors.New("store: note still has tag links")
+
 // Note is the derived index row for one note.md. BodyText is the body as
 // stored and is only loaded by NoteByID; list queries leave it empty so a long
 // note does not cost 2 MiB per row.
@@ -28,8 +33,9 @@ type Note struct {
 	DeletedAt  *time.Time
 	SizeBytes  int64
 	HasMermaid bool
-	// TagIDs are the derived note-tag relations, sorted by tag ID. They are
-	// read from note_tags and written by UpsertNote/UpsertNoteFromFile.
+	// TagIDs are the note-tag relations read from note_tags, sorted by tag
+	// ID. UpsertNote/UpsertNoteFromFile ignore this field: links are written
+	// only through UpsertNoteWithTags or ReplaceNoteTags.
 	TagIDs []string
 }
 
@@ -50,6 +56,17 @@ const noteSummaryColumns = "id, user_id, title, created_at, updated_at, revision
 // write can never roll the index back to an older revision; that refusal
 // returns ErrStaleIndex. Reindex (which reads the files) is the repair path.
 func (db *DB) UpsertNote(ctx context.Context, n Note) error {
+	return db.upsertNote(ctx, n, nil, false)
+}
+
+// UpsertNoteWithTags writes n and replaces its note_tags links with tagIDs in
+// one transaction. The revision guard is the same as UpsertNote: a stale
+// upsert returns ErrStaleIndex and rolls the link replacement back with it.
+func (db *DB) UpsertNoteWithTags(ctx context.Context, n Note, tagIDs []string) error {
+	return db.upsertNote(ctx, n, tagIDs, true)
+}
+
+func (db *DB) upsertNote(ctx context.Context, n Note, tagIDs []string, replaceTags bool) error {
 	if n.ID == "" {
 		return errors.New("store: upsert note: empty id")
 	}
@@ -101,11 +118,13 @@ func (db *DB) UpsertNote(ctx context.Context, n Note) error {
 	if affected == 0 {
 		return fmt.Errorf("%w: note %q revision %d", ErrStaleIndex, n.ID, n.Revision)
 	}
-	// The note row and its derived tag relations are one transaction: a stale
-	// upsert must not clear relations, and a failed relation write must not
-	// leave a half-saved note.
-	if err := replaceNoteTags(ctx, tx, n.ID, n.UserID, n.TagIDs); err != nil {
-		return fmt.Errorf("store: upsert note %q tags: %w", n.ID, err)
+	if replaceTags {
+		// The note row and its tag relations are one transaction: a stale
+		// upsert must not clear relations, and a failed relation write must not
+		// leave a half-saved note.
+		if err := replaceNoteTags(ctx, tx, n.ID, n.UserID, tagIDs); err != nil {
+			return fmt.Errorf("store: upsert note %q tags: %w", n.ID, err)
+		}
 	}
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("store: upsert note %q: %w", n.ID, err)
