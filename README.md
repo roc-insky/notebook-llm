@@ -24,7 +24,7 @@ go build -o notebook ./cmd/notebook
 
 浏览器打开 <http://127.0.0.1:8087>，用上面的账号登录，第一件事去「账号」页改密码。
 
-`-db` 优先于 `NOTEBOOK_DATABASE_URL`；连接池上限用 `-db-max-conns`（默认 10）。`backup`/`restore` 还需要 `pg_dump`、`pg_restore`、`psql`（主版本必须与服务器一致，当前为 17），路径可用 `NOTEBOOK_PG_DUMP`、`NOTEBOOK_PG_RESTORE`、`NOTEBOOK_PSQL` 覆盖，详见下文。
+`-db` 优先于 `NOTEBOOK_DATABASE_URL`；连接池上限用 `-db-max-conns`（默认 10）。`backup` 还需要 `pg_dump`，`restore` 还需要 `pg_restore` 和 `psql`（主版本必须与服务器一致，当前为 17），路径可用 `NOTEBOOK_PG_DUMP`、`NOTEBOOK_PG_RESTORE`、`NOTEBOOK_PSQL` 覆盖，详见下文。
 
 Mermaid 渲染需要一个 `chrome-headless-shell` 可执行文件，用 `-chromium PATH` 指定。找不到时服务照常启动：不含 Mermaid 的笔记照常渲染；含图的页面里图会退化成占位，正文照常出页。渲染器本身起不来（路径错、启动失败）时整页渲染失败、旧成品保留，编辑器显示「图表失败」并给出「重试生成」。
 
@@ -43,7 +43,7 @@ data/
 
 运行时数据目录里不再有 `notebook.db`；SQLite 只在一次性的 `migrate-sqlite` 命令里读取旧库。关系数据全部在 PostgreSQL 的 10 张业务表里（另有一张 `schema_migrations` 记录 schema 版本）：`users`、`sessions`、`api_tokens`、`audit_log`、`notes`、`share_links`、`tags`、`note_tags`、`tag_share_links`、`settings`。
 
-`note.md` 的 front-matter 携带 `id`、`title`、`owner`、`createdAt`、`updatedAt`、`revision`、`deletedAt`（不再有 `tagIds`；旧文件里的该字段读取时忽略，`migrate-sqlite` 会主动清掉）。改标题、恢复、删除都会写这里，数据库的 `notes` 行和 `index.html` 都从它派生——所以数据库丢了，笔记正文本身不受影响；但 `users`、`sessions`、`api_tokens`、`audit_log`、`tags`、`note_tags`、`tag_share_links`、`settings` 只存在 PostgreSQL 里，只能靠备份（`reindex` 只重建 `notes` 索引，不重建账号、标签或关联）。
+`note.md` 的 front-matter 携带 `id`、`title`、`owner`、`createdAt`、`updatedAt`、`revision`、`deletedAt`（不再有 `tagIds`；旧文件里的该字段读取时忽略，`migrate-sqlite` 会主动清掉）。改标题、恢复、删除都会写这里，数据库的 `notes` 行和 `index.html` 都从它派生——所以数据库丢了，笔记正文本身不受影响；但 `users`、`sessions`、`api_tokens`、`audit_log`、`share_links`、`tags`、`note_tags`、`tag_share_links`、`settings` 只存在 PostgreSQL 里，只能靠备份（`reindex` 只重建 `notes` 索引，不重建账号、标签或关联）。
 
 ## 命令行
 
@@ -166,12 +166,12 @@ curl -sS -b /tmp/nb.cookies -X POST \
   manifest.json    # 格式版本、schema 版本、时间、工具版本、笔记计数、每个成员的 size + sha256
 ```
 
-保留最近 14 份（按 mtime 清理，`keepSnapshots = 14`）。备份和恢复都必须独占数据目录，所以先停 `serve`。备份直接在 `<data>/backups/<时间戳>/` 下写成员文件，中途失败会删除本次未完成的目录；manifest 最后写入并 fsync 目录，旧快照只在新快照完整后才清理。
+保留最近 14 份旧快照，加上刚生成的快照（稳定状态共 15 份；`keepSnapshots = 14` 是旧快照数，按 mtime 清理）。备份和恢复都必须独占数据目录，所以先停 `serve`。备份直接在 `<data>/backups/<时间戳>/` 下写成员文件，中途失败会删除本次未完成的目录；manifest 最后写入并 fsync 目录，旧快照只在新快照完整后才清理。
 
-- **工具**：备份用 `pg_dump`；恢复用 `pg_restore` 和 `psql`。三者主版本必须与 PostgreSQL 服务器一致（当前 17），找不到或版本不符时命令在动数据前明确失败。恢复先用 `pg_restore --clean --if-exists` 生成 SQL，再用 `psql --single-transaction` 在单个事务里执行，并在同一事务末尾把所有合集链接标记为已撤销（单篇 `/s/` 链接保持原样）——所以 `psql` 是硬依赖，只装 `pg_restore` 不够。
+- **工具**：备份用 `pg_dump`；恢复用 `pg_restore` 和 `psql`。三者主版本必须与 PostgreSQL 服务器一致（当前 17），找不到或版本不符时，备份在写快照前失败（打开数据库时仍可能先升级旧 schema），恢复在暂存笔记树或改动数据库前失败。恢复先用 `pg_restore --clean --if-exists` 生成 SQL，再用 `psql --single-transaction` 在单个事务里执行，并在同一事务末尾把所有合集链接标记为已撤销（单篇 `/s/` 链接保持原样）——所以 `psql` 是硬依赖，只装 `pg_restore` 不够。
 - **一次性的备份（`notebook backup`）同时包含数据库和笔记树**；只备份笔记目录不再足够：标签目录、笔记-标签关联、账号、分享链接等关系数据只在 PostgreSQL 里。旧格式（v1，含 `notebook.db`）的快照被新二进制拒绝（`old snapshot format; restore with the previous notebook binary`），必须用旧版二进制恢复。
 - **schema 版本兼容**：`restore` 接受 `schemaVersion` 不高于当前二进制支持的版本，恢复后、替换笔记树前会把库迁到当前版本；`schemaVersion` 比当前二进制新的快照被拒绝（`snapshot schema version N is newer than this binary supports (M)`）。
-- **恢复日志**：`restore` 先校验 manifest 里每个成员的 size/sha256，把笔记树解到数据目录旁的暂存目录，在 `psql` 单事务里恢复数据库（提交前作废 `tag_share_links`），需要时升级 schema，最后才用目录改名替换笔记树。数据库提交与目录改名无法构成一个原子事务，所以恢复期间会在数据目录旁写日志 `<dataDir>.restore.json`（生产为 `/home/ubuntu/notebook-data.restore.json`）：提交前失败就回滚数据库、旧目录不动，并清理暂存目录和日志；提交后、目录替换完成前进程中断，日志会保留，下一次 `serve` 或任何访问数据目录的命令都会先自动完成这次恢复，再继续干活。恢复失败不会留下静默的半套状态；恢复完成前不要手工删除日志或数据目录旁的暂存目录。旧数据目录在成功替换后保留为同级的 `data.bak-<时间戳>`，确认无误后手工删除。
+- **恢复日志**：`restore` 先校验 manifest 里每个成员的 size/sha256，把笔记树解到数据目录旁的暂存目录，在 `psql` 单事务里恢复数据库（提交前作废 `tag_share_links`），需要时升级 schema，最后才用目录改名替换笔记树。数据库提交与目录改名无法构成一个原子事务，所以恢复期间会在数据目录旁写日志 `<dataDir>.restore.json`（生产为 `/home/ubuntu/notebook-data.restore.json`）：提交前失败就回滚数据库、旧目录不动，并清理暂存目录和日志；提交后、目录替换完成前进程中断，日志会保留，下一次 `serve` 或任何访问数据目录的命令都会先自动完成这次恢复，再继续干活。恢复失败不会留下静默的半套状态；恢复完成前不要手工删除日志或数据目录旁的暂存目录。原数据目录非空时，成功替换后保留为同级的 `<dataDir>.bak-<时间戳>`（生产为 `/home/ubuntu/notebook-data.bak-<时间戳>`），确认无误后手工删除；空目录或不存在的数据目录不会留下 `.bak-*`。
 - `restore` 会让恢复出的数据库里所有合集链接失效（单篇分享保持原有行为）；恢复后需要在「标签」页重新生成合集链接。
 
 ## 测试
@@ -196,7 +196,7 @@ cd web && node build.mjs
 
 ## 部署
 
-生产实例跑在一台 VPS 上，以非特权用户运行、只监听 `127.0.0.1:8087`，通过 SSH 隧道访问，每天由 systemd timer 备份。服务需要 PostgreSQL 17（同一台机器的 Docker 容器，监听 `127.0.0.1:5432`），systemd 单元通过数据目录之外的 `/home/ubuntu/.config/notebook/env` 读取 `NOTEBOOK_DATABASE_URL`，主机上还必须安装主版本为 17 的 `pg_dump`/`pg_restore`/`psql`。`scripts/deploy.sh` 只部署二进制、systemd 单元和备份脚本，不会创建数据库角色、数据库、环境文件，也不会安装 PostgreSQL 客户端工具。完整步骤、迁移、日志查看、备份与恢复演练见 [deploy/README.md](deploy/README.md)。
+生产实例跑在一台 VPS 上，以非特权用户运行、只监听 `127.0.0.1:8087`，通过 SSH 隧道访问，每天由 systemd timer 备份。服务需要 PostgreSQL 17（同一台机器的 Docker 容器，监听 `127.0.0.1:5432`），systemd 单元通过数据目录之外的 `/home/ubuntu/.config/notebook/env` 读取 `NOTEBOOK_DATABASE_URL`，主机上还必须安装主版本为 17 的 `pg_dump`/`pg_restore`/`psql`。`scripts/deploy.sh` 只部署二进制、chrome-headless-shell、systemd 单元和备份脚本，不会创建数据库角色、数据库、环境文件，也不会安装 PostgreSQL 客户端工具。完整步骤、迁移、日志查看、备份与恢复演练见 [deploy/README.md](deploy/README.md)。
 
 ## 设计文档
 
@@ -210,7 +210,7 @@ cd web && node build.mjs
 ## 已知边界
 
 - 单实例：一个数据目录同一时刻只有一个进程（flock）。多个数据目录不能共享同一个 PostgreSQL 数据库，flock 只保护数据目录；需要隔离时用不同数据库或 schema。
-- PostgreSQL 是外部依赖：启动服务或运行命令打开数据库时，会按 `schema_migrations` 自动升级 schema，遇到比当前二进制更新的版本会拒绝启动；数据库不可达时任何读写索引的命令都失败。`backup`/`restore` 依赖 `pg_dump`/`pg_restore`/`psql`，主版本必须与服务器一致（当前 17），`psql` 是恢复的硬依赖。
+- PostgreSQL 是外部依赖：启动服务或运行命令打开数据库时，会按 `schema_migrations` 自动升级 schema（`reindex -dry-run` 只读，不升级）；迁移遇到比当前二进制更新的版本会拒绝。数据库不可达时任何读写索引的命令都失败。`backup` 依赖 `pg_dump`，`restore` 依赖 `pg_restore` 和 `psql`，主版本必须与服务器一致（当前 17），`psql` 是恢复的硬依赖。
 - 快照格式为 v2，同时包含数据库 dump 和 `notes/`；旧 v1 快照必须用旧二进制恢复。`restore` 拒绝 schema 版本比当前二进制新的快照，接受更旧的快照并在替换笔记树前升级。
 - 恢复会让所有合集分享链接失效（单篇 `/s/` 链接保持原样）；恢复期间的日志与暂存目录自动恢复，不要在恢复完成前手工清理。
 - 资产只接受 PNG/JPEG/WebP/GIF，且扩展名取自嗅探出的真实类型；SVG/HTML/PDF 一律拒绝，避免同源执行脚本。

@@ -22,8 +22,9 @@ unit 拉起的 Web 服务，以及同一台机器上的 PostgreSQL 17（Docker �
 chrome 和环境文件。PostgreSQL 的数据放在 Docker 管理的 volume 里，不从 notebook
 的数据目录里直接访问。
 
-**环境文件放在数据目录之外**，原因是 `restore` 会重命名并替换整个数据目录（旧目录
-保留为 `data.bak-<时间戳>`），放在里面的 `NOTEBOOK_DATABASE_URL` 会和被替换的树一起
+**环境文件放在数据目录之外**，原因是 `restore` 会重命名并替换整个数据目录（原目录
+非空时保留为同级的 `<dataDir>.bak-<时间戳>`，生产为
+`/home/ubuntu/notebook-data.bak-<时间戳>`），放在里面的 `NOTEBOOK_DATABASE_URL` 会和被替换的树一起
 被搬走。`notebook.service` 和 `notebook-backup.service` 都通过
 `EnvironmentFile=/home/ubuntu/.config/notebook/env` 读取它。目录 0700、文件 0600，
 属主 ubuntu。
@@ -99,8 +100,9 @@ psql --version        # 必须是 17.x
 
 - 备份只需要 `pg_dump`；**恢复需要 `pg_restore` 和 `psql`，`psql` 是硬依赖**，只装
   `pg_restore` 不够。
-- 三者的主版本必须等于服务器主版本（当前 17）；版本不符或找不到时，`backup`/`restore`
-  在改动任何数据前就会失败。
+- 三者的主版本必须等于服务器主版本（当前 17）。版本不符或找不到时，`backup` 在写快照
+  前失败（打开数据库时仍可能先升级旧 schema），`restore` 在暂存笔记树或改动数据库前
+  失败。
 - 二进制不在 `PATH`、或机器上有多个版本时，在环境文件里设置
   `NOTEBOOK_PG_DUMP`、`NOTEBOOK_PG_RESTORE`、`NOTEBOOK_PSQL`（只有环境变量，没有对应
   的 `-pg-*` 命令行开关）。
@@ -131,8 +133,9 @@ scripts/deploy.sh --skip-chrome   # 只升级二进制和 units
 还需要数据库 URL）：
 
 ```sh
-# root 在服务器上。所有 user / reindex / backup / restore 命令都要对数据目录加
-# 排它 flock，所以必须先停服务；这也是部署脚本启动服务后 user add 会报
+# root 在服务器上。user / reindex / render / backup / restore / purge /
+# migrate-sqlite 等命令都要对数据目录加排它 flock（reindex -dry-run 只读例外），
+# 所以必须先停服务；这也是部署脚本启动服务后 user add 会报
 # "another notebook process holds the data directory" 的原因。
 uid=$(id -u ubuntu)
 svc() { runuser -u ubuntu -- env XDG_RUNTIME_DIR="/run/user/$uid" \
@@ -178,7 +181,7 @@ notebook migrate-sqlite -data /home/ubuntu/notebook-data -db "$NOTEBOOK_DATABASE
    `/opt/notebook/notebook`（可以用和 `scripts/deploy.sh` 相同的方式交叉编译后
    `scp` 到 `/opt/notebook/notebook-pg`，再 `chmod 0755`；SSH 主机/端口/密钥按
    `SSH_HOST`/`SSH_PORT`/`SSH_KEY` 的实际值调整）。
-3. 迁移期间服务必须停止；先把旧数据和新数据都留一份可回滚的副本。
+3. 迁移期间服务和备份定时器必须停止/停用；先把旧数据和新数据都留一份可回滚的副本。
 
 ### 步骤
 
@@ -188,7 +191,8 @@ uid=$(id -u ubuntu)
 svc() { runuser -u ubuntu -- env XDG_RUNTIME_DIR="/run/user/$uid" \
   DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus" systemctl --user "$@"; }
 
-# 1. 停服务
+# 1. 停用备份定时器（防止迁移期间触发备份脚本并重启服务），再停服务
+svc disable --now notebook-backup.timer
 svc stop notebook.service
 
 # 2. 保留旧二进制（回滚用），再让旧二进制做一份迁移前完整快照。
@@ -196,7 +200,7 @@ svc stop notebook.service
 cp -a /opt/notebook/notebook /opt/notebook/notebook-pre-pg
 runuser -u ubuntu -- /opt/notebook/notebook backup -data /home/ubuntu/notebook-data
 
-# 3. 把这份快照拷出 backups/，避免以后被 14 份的保留策略清掉。
+# 3. 把这份快照拷出 backups/，避免以后被保留策略（14 份旧快照 + 新快照）清掉。
 ts=$(ls -1t /home/ubuntu/notebook-data/backups | head -n 1)
 install -d -o ubuntu -g ubuntu -m 0700 /home/ubuntu/notebook-pre-pg
 cp -a "/home/ubuntu/notebook-data/backups/$ts" /home/ubuntu/notebook-pre-pg/
@@ -212,14 +216,15 @@ runuser -u ubuntu -- bash -c \
 迁移会打印一份摘要，逐项核对后再继续：
 
 - `tables: ...`：每张表的行数，应和迁移前的量级一致；
-- `associations=...`：按笔记文件重建的标签关联数；`ignored_unknown`/`ignored_foreign`
-  是旧库里无法对应到当前账号/标签的关联；`file_only` 是文件里有、旧库没有的关联；
-  `dropped_db_only`/`dropped:` 是旧库有而文件里没有、因此被丢弃的关联；
-- `missing_note_files`：旧库里有 `notes` 行但数据目录里找不到 `note.md` 的笔记；
+- `associations=...`：按笔记文件重建的标签关联数；`ignored_unknown` 是文件里的 `tagIds`
+  引用了旧库里不存在的标签，`ignored_foreign` 是引用了属于其他账号的标签；`file_only`
+  是文件里有、旧库没有的关联；`dropped_db_only`/`dropped:` 是旧库有而文件里没有、因此
+  被丢弃的关联；
+- `missing_note_files`：旧库里有 `notes` 行、且至少有一条旧 `note_tags` 关联，但数据目录里找不到 `note.md` 的笔记；没有旧关联的缺失笔记不会出现在摘要里；
 - `stripped_files`：清掉了 `tagIds` 的笔记文件数；
 - `archive:`：旧库被改名后的路径（没有可归档的库时可能显示 `-`）。
 
-**不要忽略 `dropped:` 或 `missing_note:` 行。** 迁移失败时先不要启动新服务，也不要
+**不要忽略 `dropped:` 或 `missing_note:` 行。** 摘要不会列出没有旧关联的缺失笔记，迁移前应另行核对旧库 `notes` 行与数据目录里的 `note.md`。迁移失败时先不要启动新服务，也不要
 删除旧二进制和迁移前快照。如果失败发生在数据库提交之前，PostgreSQL 事务回滚，SQLite
 库和笔记文件保持原样；修正目标库/环境后可以重新运行（目标库仍需为空）。如果摘要已经
 打印、但命令仍因提交后的去 `tagIds` 或归档旧库失败而返回非零，那么数据库其实已经提交，
@@ -233,6 +238,8 @@ runuser -u ubuntu -- bash -c \
 # 在仓库根目录（本机）
 scripts/deploy.sh --skip-chrome
 ```
+
+`scripts/deploy.sh` 末尾会执行 `systemctl --user enable --now notebook-backup.timer`，把定时器重新启用；为了不让备份在验证期间停/重启服务，部署完成后先再次执行 `svc stop notebook-backup.timer`，全部验证通过后再 `svc enable --now notebook-backup.timer`（等价于 `systemctl --user enable --now notebook-backup.timer`）。
 
 ### 验证清单
 
@@ -248,8 +255,10 @@ scripts/deploy.sh --skip-chrome
 - [ ] 上传图片、渲染含 mermaid 的笔记、`force=1` 保存（412 冲突）正常。
 - [ ] 手动触发一次备份，确认新快照是 v2 格式（见下文「备份」），并能用 `pg_restore`
       读取 `notebook.dump`。
-- [ ] 测试一次恢复流程（可在非生产库/副本上），确认恢复日志和 `data.bak-*` 行为符合
+- [ ] 测试一次恢复流程（可在非生产库/副本上），确认恢复日志和 `<dataDir>.bak-*` 行为符合
       预期。
+- [ ] 全部验证通过后重新启用备份定时器：`svc enable --now notebook-backup.timer`；
+      `systemctl --user list-timers` 能看到下一次触发时间。
 
 全部验证通过后再删除多余的 staging 文件，但**保留 `/opt/notebook/notebook-pre-pg`
 和 `/home/ubuntu/notebook-pre-pg/` 下的 v1 快照**，直到确定不再需要回滚。
@@ -264,9 +273,15 @@ uid=$(id -u ubuntu)
 svc() { runuser -u ubuntu -- env XDG_RUNTIME_DIR="/run/user/$uid" \
   DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus" systemctl --user "$@"; }
 
+# 迁移时已停用备份定时器；回滚期间保持停用
+svc disable --now notebook-backup.timer
 svc stop notebook.service
+
+# 用步骤 3 打印的时间戳；不要留空
+ts=<步骤 3 打印的时间戳>
+snap="/home/ubuntu/notebook-pre-pg/$ts"
 runuser -u ubuntu -- /opt/notebook/notebook-pre-pg restore \
-  "/home/ubuntu/notebook-pre-pg/$ts" -data /home/ubuntu/notebook-data -force
+  "$snap" -data /home/ubuntu/notebook-data -force
 ```
 
 然后换回旧二进制和旧 unit：最简单是在迁移前的 commit 上重新运行
@@ -274,6 +289,8 @@ runuser -u ubuntu -- /opt/notebook/notebook-pre-pg restore \
 `/opt/notebook/notebook-pre-pg` 安装回 `/opt/notebook/notebook` 并恢复旧 unit 后
 `svc start notebook.service`。旧 unit 没有 `EnvironmentFile`；即使新 unit 还在，
 多出来的环境变量对旧二进制也无影响，但建议一起换回以免混淆。
+
+回滚完成、旧服务确认正常后，重新启用备份定时器：`svc enable --now notebook-backup.timer`（等价于 `systemctl --user enable --now notebook-backup.timer`）。
 
 回滚**不会**清理已经写进 PostgreSQL 的数据。下次重试迁移时，目标库必须重新变空：
 删掉并重建数据库（`DROP DATABASE notebook; CREATE DATABASE notebook OWNER notebook;`），
@@ -360,7 +377,7 @@ flock，所以包装脚本 `/opt/notebook/notebook-backup.sh` 的做法仍然是
   manifest.json   # 格式版本、schema 版本、时间、版本、计数、每个成员的 size + sha256
 ```
 
-保留最近 14 份（按 mtime 清理，`keepSnapshots = 14`）。备份需要 `pg_dump`，主版本必须
+保留最近 14 份旧快照，加上刚生成的快照（稳定状态共 15 份；`keepSnapshots = 14` 是旧快照数，按 mtime 清理）。备份需要 `pg_dump`，主版本必须
 和服务器一致；缺失或版本不符时备份在写快照前失败，写到一半失败会清理本次快照目录。
 **只备份笔记目录（或只拷
 `notes/`、`trash/`）不再足够**：账号、会话、API token、审计、标签目录、笔记-标签关联、
@@ -382,8 +399,9 @@ ls -lt /home/ubuntu/notebook-data/backups | head
 
 ## 从备份恢复
 
-恢复要求服务停止（数据目录锁，以及 `restore` 会把旧目录改名）。新二进制可以恢复
-v2 快照；v1 快照（含 `notebook.db`）只能由旧二进制恢复。
+恢复要求服务停止（数据目录锁，以及 `restore` 会把旧目录改名），并先停用备份定时器
+（否则定时任务可能在恢复窗口启动/停止服务）。新二进制可以恢复 v2 快照；v1 快照（含
+`notebook.db`）只能由旧二进制恢复。
 
 ```sh
 # root 在服务器上
@@ -393,6 +411,7 @@ svc() { runuser -u ubuntu -- env XDG_RUNTIME_DIR="/run/user/$uid" \
 nb() { runuser -u ubuntu -- bash -c \
   'set -a; . /home/ubuntu/.config/notebook/env; set +a; exec /opt/notebook/notebook "$@"' _ "$@"; }
 
+svc disable --now notebook-backup.timer
 svc stop notebook.service
 
 snap=/home/ubuntu/notebook-data/backups/20261224T030000Z
@@ -409,8 +428,9 @@ nb restore "$snap" -data /home/ubuntu/notebook-data -force
    必须等于服务器主版本（17）；只装 `pg_restore` 不够。**
 4. 如果快照的 schema 版本比当前支持的旧，在激活新笔记树前把数据库迁移到当前版本；
    如果比当前二进制支持的版本新，直接拒绝；
-5. 最后用目录改名替换 `/home/ubuntu/notebook-data`，旧目录保留为同级的
-   `data.bak-<时间戳>`（确认无误后手工删除）。
+5. 最后用目录改名替换 `/home/ubuntu/notebook-data`；原目录非空时保留为同级的
+   `<dataDir>.bak-<时间戳>`（生产为 `/home/ubuntu/notebook-data.bak-<时间戳>`，确认无误后
+   手工删除）。空目录或不存在的数据目录不会留下 `.bak-*`。
 
 数据库提交和目录改名不是一个原子事务。`restore` 会在数据目录旁写恢复日志
 `/home/ubuntu/notebook-data.restore.json`：
@@ -426,6 +446,9 @@ nb restore "$snap" -data /home/ubuntu/notebook-data -force
 ```sh
 nb reindex -data /home/ubuntu/notebook-data
 svc start notebook.service
+
+# 恢复完成、服务确认正常后重新启用备份定时器
+svc enable --now notebook-backup.timer
 ```
 
 `reindex` 只重建 `notes` 索引，不重建账号、标签目录、关联、分享链接或设置；这些来自
