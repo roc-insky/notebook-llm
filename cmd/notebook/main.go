@@ -111,12 +111,36 @@ func serve(args []string, stdout, stderr io.Writer) int {
 	if cfg.ChromiumPath == "" {
 		cfg.ChromiumPath = defaultChromium()
 	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
 	// Hold the data-directory lock for the whole process: a second serve would
 	// otherwise share the store, and its startup render reset would steal the
-	// first one's in-flight render.
-	lock, err := datalock.Acquire(cfg.DataDir)
-	if err != nil {
-		return failf(stderr, "%v", err)
+	// first one's in-flight render. A pending restore journal is completed
+	// before the lock is held, because recovery takes its own lock and may be
+	// resuming a swap that left the data directory missing.
+	var lock *datalock.Lock
+	for {
+		if err := ensureNoPendingRestore(ctx, cfg); err != nil {
+			return failf(stderr, "%v", err)
+		}
+		lock, err = datalock.Acquire(cfg.DataDir)
+		if err != nil {
+			return failf(stderr, "%v", err)
+		}
+		pending, err := backup.PendingRestore(cfg.DataDir)
+		if err != nil {
+			_ = lock.Close()
+			return failf(stderr, "%v", err)
+		}
+		if !pending {
+			break
+		}
+		// A restore started between the journal check and taking the lock won
+		// the race; release the lock and recover before trying again.
+		if err := lock.Close(); err != nil {
+			return failf(stderr, "release data lock: %v", err)
+		}
 	}
 	defer lock.Close()
 	db, err := store.OpenWithOptions(cfg.DatabaseURL, store.Options{MaxOpenConns: cfg.DBMaxConns})
@@ -129,9 +153,6 @@ func serve(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "notebook: migrate database: %v\n", err)
 		return 1
 	}
-
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
 
 	worker := render.NewWorker(db, render.NewChromedpRenderer(cfg.ChromiumPath), cfg.DataDir)
 	workerDone := make(chan struct{})
@@ -242,6 +263,34 @@ func (h *storeHandle) Close() error {
 	return err
 }
 
+// ensureNoPendingRestore completes an interrupted restore before the caller
+// takes the data-directory lock. Recovery takes its own lock on the directory
+// it operates on, so callers must not already hold the data lock.
+func ensureNoPendingRestore(ctx context.Context, cfg config.Config) error {
+	pending, err := backup.PendingRestore(cfg.DataDir)
+	if err != nil {
+		return err
+	}
+	if !pending {
+		return nil
+	}
+	// Commands that build their config from flags alone have no tool paths;
+	// recovery needs the same env-configured client binaries as backup does.
+	if cfg.PGRestorePath == "" || cfg.PSQLPath == "" {
+		_, restoreTool, psqlTool := config.ToolPaths()
+		if cfg.PGRestorePath == "" {
+			cfg.PGRestorePath = restoreTool
+		}
+		if cfg.PSQLPath == "" {
+			cfg.PSQLPath = psqlTool
+		}
+	}
+	if err := backup.RecoverPending(ctx, cfg); err != nil {
+		return fmt.Errorf("recover pending restore: %w", err)
+	}
+	return nil
+}
+
 // openStore locks cfg.DataDir and opens the PostgreSQL store, migrating it to
 // the current schema. Callers own the handle and must Close it.
 func openStore(cfg config.Config) (*storeHandle, error) {
@@ -250,6 +299,11 @@ func openStore(cfg config.Config) (*storeHandle, error) {
 	}
 	if strings.TrimSpace(cfg.DatabaseURL) == "" {
 		return nil, errors.New("database URL required: pass -db or set NOTEBOOK_DATABASE_URL")
+	}
+	// Finish any interrupted restore before taking the lock: its journal owns
+	// the data directory until the database and the tree agree again.
+	if err := ensureNoPendingRestore(context.Background(), cfg); err != nil {
+		return nil, err
 	}
 	lock, err := datalock.Acquire(cfg.DataDir)
 	if err != nil {
@@ -497,6 +551,11 @@ func reindexCmd(args []string, stdout, stderr io.Writer) int {
 		return parseExit(err)
 	}
 	ctx := context.Background()
+	// A pending restore is an interrupted write to the data directory and the
+	// database; finish it before either dry-run or a real reindex reads them.
+	if err := ensureNoPendingRestore(ctx, config.Config{DataDir: *data, DatabaseURL: *dsn}); err != nil {
+		return failf(stderr, "%v", err)
+	}
 	var db *store.DB
 	if *dryRun {
 		// A dry run must not write anything to the database or the data
@@ -544,14 +603,6 @@ func backupCmd(args []string, stdout, stderr io.Writer) int {
 		return parseExit(err)
 	}
 	_ = now // an immediate snapshot is the only mode v1 has
-	// pg_dump reads a consistent snapshot of the live database; holding the
-	// data-directory lock keeps a serve from writing notes into the tree at the
-	// same time.
-	lock, err := datalock.Acquire(*data)
-	if err != nil {
-		return failf(stderr, "%v", err)
-	}
-	defer lock.Close()
 	dumpTool, restoreTool, psqlTool := config.ToolPaths()
 	cfg := config.Config{
 		DataDir:       *data,
@@ -560,6 +611,17 @@ func backupCmd(args []string, stdout, stderr io.Writer) int {
 		PGRestorePath: restoreTool,
 		PSQLPath:      psqlTool,
 	}
+	if err := ensureNoPendingRestore(context.Background(), cfg); err != nil {
+		return failf(stderr, "%v", err)
+	}
+	// pg_dump reads a consistent snapshot of the live database; holding the
+	// data-directory lock keeps a serve from writing notes into the tree at the
+	// same time.
+	lock, err := datalock.Acquire(*data)
+	if err != nil {
+		return failf(stderr, "%v", err)
+	}
+	defer lock.Close()
 	snap, err := backup.Create(context.Background(), cfg)
 	if err != nil {
 		return failf(stderr, "%v", err)
@@ -615,6 +677,9 @@ func restoreCmd(args []string, stdout, stderr io.Writer) int {
 		PGRestorePath: restoreTool,
 		PSQLPath:      psqlTool,
 	}
+	if err := ensureNoPendingRestore(context.Background(), cfg); err != nil {
+		return failf(stderr, "%v", err)
+	}
 	if err := backup.RestoreWithOptions(context.Background(), cfg, snap, backup.RestoreOptions{Force: *force}); err != nil {
 		return failf(stderr, "%v", err)
 	}
@@ -635,12 +700,16 @@ func purgeCmd(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "notebook: -older-than must be zero or more")
 		return 2
 	}
+	cfg := config.Config{DataDir: *data, DatabaseURL: *dsn}
+	if err := ensureNoPendingRestore(context.Background(), cfg); err != nil {
+		return failf(stderr, "%v", err)
+	}
 	lock, err := datalock.Acquire(*data)
 	if err != nil {
 		return failf(stderr, "%v", err)
 	}
 	defer lock.Close()
-	st, err := backup.Purge(context.Background(), config.Config{DataDir: *data, DatabaseURL: *dsn}, time.Duration(*days)*24*time.Hour)
+	st, err := backup.Purge(context.Background(), cfg, time.Duration(*days)*24*time.Hour)
 	if err != nil {
 		return failf(stderr, "%v", err)
 	}
@@ -692,12 +761,16 @@ func migrateSQLiteCmd(args []string, stdout, stderr io.Writer) int {
 	if strings.TrimSpace(*dsn) == "" {
 		return failf(stderr, "database URL required: pass -db or set NOTEBOOK_DATABASE_URL")
 	}
+	cfg := config.Config{DataDir: *data, DatabaseURL: *dsn}
+	if err := ensureNoPendingRestore(context.Background(), cfg); err != nil {
+		return failf(stderr, "%v", err)
+	}
 	lock, err := datalock.Acquire(*data)
 	if err != nil {
 		return failf(stderr, "%v", err)
 	}
 	defer lock.Close()
-	summary, err := migrate.Run(context.Background(), config.Config{DataDir: *data, DatabaseURL: *dsn})
+	summary, err := migrate.Run(context.Background(), cfg)
 	if summary.Tables != nil {
 		printMigrateSummary(stdout, summary)
 	}

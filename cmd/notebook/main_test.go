@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"notebook/internal/auth"
+	"notebook/internal/backup"
 	"notebook/internal/config"
 	"notebook/internal/datalock"
 	"notebook/internal/httpapi"
@@ -355,6 +356,92 @@ func TestBackupAndRestoreCommands(t *testing.T) {
 
 	if code := run([]string{"restore"}, &stdout, &stderr); code != 2 {
 		t.Fatalf("restore without path exit = %d, want 2", code)
+	}
+}
+
+// writePendingDBReadyRestore builds the directory state left by a restore
+// that crashed after the database commit but before the swap: the old tree is
+// already at the backup path, the data directory is missing, the stage holds
+// the restored tree, and the journal is db_ready.
+func writePendingDBReadyRestore(t *testing.T, parent string) (dataDir, backupDir, stageDir, noteRel string) {
+	t.Helper()
+	dataDir = filepath.Join(parent, "data")
+	backupDir = filepath.Join(parent, "data.bak-20260101T000000Z")
+	stageDir = filepath.Join(parent, ".notebook-restore-manual")
+	if err := os.MkdirAll(backupDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(backupDir, "old.txt"), []byte("old"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	doc := note.Doc{Front: note.Front{
+		ID: note.NewID(), Title: "恢复", Owner: "u-test", Revision: 1,
+		CreatedAt: time.Now().UTC(), UpdatedAt: time.Now().UTC(),
+	}, Body: "body\n"}
+	writeNoteFile(t, stageDir, "u-test", doc)
+	noteRel = filepath.Join("notes", "u-test", doc.Front.ID, "note.md")
+	b, err := json.Marshal(backup.RestoreLog{
+		Phase:     backup.RestorePhaseDBReady,
+		DataDir:   dataDir,
+		Snapshot:  filepath.Join(parent, "snapshot"),
+		StageDir:  stageDir,
+		BackupDir: backupDir,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(dataDir+".restore.json", b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return dataDir, backupDir, stageDir, noteRel
+}
+
+// TestBackupCommandCompletesPendingRestore is the CLI-level check that a
+// command touching the data directory finishes an interrupted restore before
+// using it: backup recovers the swap, then snapshots the recovered tree.
+func TestBackupCommandCompletesPendingRestore(t *testing.T) {
+	dsn := testpg.DSN(t)
+	parent := t.TempDir()
+	dataDir, backupDir, _, noteRel := writePendingDBReadyRestore(t, parent)
+
+	var stdout, stderr bytes.Buffer
+	if code := run([]string{"backup", "-data", dataDir, "-db", dsn}, &stdout, &stderr); code != 0 {
+		t.Fatalf("backup exit %d: %s", code, stderr.String())
+	}
+	if _, err := os.Stat(filepath.Join(dataDir, noteRel)); err != nil {
+		t.Fatalf("pending restore not completed before backup: %v", err)
+	}
+	if b, err := os.ReadFile(filepath.Join(backupDir, "old.txt")); err != nil || string(b) != "old" {
+		t.Fatalf("old tree not preserved: %q, %v", b, err)
+	}
+	if _, err := os.Stat(dataDir + ".restore.json"); !os.IsNotExist(err) {
+		t.Fatalf("restore log still present: %v", err)
+	}
+	snap := strings.Fields(stdout.String())[0]
+	if _, err := os.Stat(filepath.Join(snap, "notebook.dump")); err != nil {
+		t.Fatalf("backup snapshot after recovery: %v", err)
+	}
+}
+
+// TestOpenStoreRecoversPendingRestore covers the openStore path shared by the
+// user, render, and reindex verbs.
+func TestOpenStoreRecoversPendingRestore(t *testing.T) {
+	dsn := testpg.DSN(t)
+	parent := t.TempDir()
+	dataDir, backupDir, _, noteRel := writePendingDBReadyRestore(t, parent)
+
+	var stdout, stderr bytes.Buffer
+	if code := run([]string{"user", "list", "-data", dataDir, "-db", dsn}, &stdout, &stderr); code != 0 {
+		t.Fatalf("user list exit %d: %s", code, stderr.String())
+	}
+	if _, err := os.Stat(filepath.Join(dataDir, noteRel)); err != nil {
+		t.Fatalf("pending restore not completed by openStore: %v", err)
+	}
+	if b, err := os.ReadFile(filepath.Join(backupDir, "old.txt")); err != nil || string(b) != "old" {
+		t.Fatalf("old tree not preserved: %q, %v", b, err)
+	}
+	if _, err := os.Stat(dataDir + ".restore.json"); !os.IsNotExist(err) {
+		t.Fatalf("restore log still present: %v", err)
 	}
 }
 

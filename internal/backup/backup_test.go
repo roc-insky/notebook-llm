@@ -1040,3 +1040,381 @@ func TestRestoreRejectsToolVersionMismatch(t *testing.T) {
 		t.Fatalf("Restore with version-mismatched psql = %v, want major-version refusal", err)
 	}
 }
+
+func setRestoreHook(t *testing.T, fn func(phase string) error) {
+	t.Helper()
+	orig := restorePhaseHook
+	restorePhaseHook = fn
+	t.Cleanup(func() { restorePhaseHook = orig })
+}
+
+func updateNoteTitle(t *testing.T, dsn, id, title string) {
+	t.Helper()
+	db := openTestDB(t, dsn)
+	if _, err := db.ExecContext(context.Background(), "UPDATE notes SET title = $1 WHERE id = $2", title, id); err != nil {
+		t.Fatalf("update note title: %v", err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatalf("close db: %v", err)
+	}
+}
+
+func noteTitle(t *testing.T, dsn, id string) string {
+	t.Helper()
+	db := openTestDB(t, dsn)
+	var title string
+	if err := db.QueryRowContext(context.Background(), "SELECT title FROM notes WHERE id = $1", id).Scan(&title); err != nil {
+		t.Fatalf("select note title: %v", err)
+	}
+	return title
+}
+
+func activeTagShares(t *testing.T, dsn string) int {
+	t.Helper()
+	db := openTestDB(t, dsn)
+	var n int
+	if err := db.QueryRowContext(context.Background(),
+		"SELECT COUNT(*) FROM tag_share_links WHERE revoked_at IS NULL").Scan(&n); err != nil {
+		t.Fatalf("count active tag shares: %v", err)
+	}
+	return n
+}
+
+// TestRestoreFailureBeforeCommitCleansUp simulates a failure after the journal
+// is written but before the database is committed (the db_restoring hook). The
+// restore must report the failure, leave the database and the old tree
+// untouched, and remove both the journal and the staging directory.
+func TestRestoreFailureBeforeCommitCleansUp(t *testing.T) {
+	ctx := context.Background()
+	dir, dsn, liveFiles := newDataset(t)
+	snap, err := Create(ctx, config.Config{DataDir: dir, DatabaseURL: dsn})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	liveID := filepath.Base(filepath.Dir(liveFiles[0]))
+	updateNoteTitle(t, dsn, liveID, "changed after snapshot")
+
+	parent := t.TempDir()
+	target := filepath.Join(parent, "data")
+	if err := os.MkdirAll(target, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	marker := filepath.Join(target, "old.txt")
+	if err := os.WriteFile(marker, []byte("old"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	sentinel := errors.New("simulated failure before commit")
+	setRestoreHook(t, func(phase string) error {
+		if phase == RestorePhaseDBRestoring {
+			return sentinel
+		}
+		return nil
+	})
+	err = RestoreWithOptions(ctx, config.Config{DataDir: target, DatabaseURL: dsn}, snap.Path, RestoreOptions{Force: true})
+	if !errors.Is(err, sentinel) {
+		t.Fatalf("RestoreWithOptions = %v, want sentinel", err)
+	}
+	if got := noteTitle(t, dsn, liveID); got != "changed after snapshot" {
+		t.Fatalf("database changed by failed restore: title = %q", got)
+	}
+	if b, err := os.ReadFile(marker); err != nil || string(b) != "old" {
+		t.Fatalf("old data dir disturbed: %q, %v", b, err)
+	}
+	if _, err := os.Stat(restoreLogPath(target)); !os.IsNotExist(err) {
+		t.Fatalf("restore log left behind: %v", err)
+	}
+	entries, err := os.ReadDir(parent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 || entries[0].Name() != "data" {
+		t.Fatalf("parent entries after failed restore = %v, want only data", entries)
+	}
+}
+
+// TestRestoreCrashAfterCommitRecovers simulates a process death after the
+// database commit but before the directory swap (the db_ready hook). The
+// journal and stage stay, the old tree stays, and RecoverPending finishes the
+// swap.
+func TestRestoreCrashAfterCommitRecovers(t *testing.T) {
+	ctx := context.Background()
+	dir, dsn, liveFiles := newDataset(t)
+	db := openTestDB(t, dsn)
+	if err := db.CreateUser(ctx, store.User{ID: testUser, Username: "testuser", Hash: "x", Role: store.RoleUser}); err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+	work, err := db.CreateTag(ctx, testUser, "Work")
+	if err != nil {
+		t.Fatalf("CreateTag: %v", err)
+	}
+	if _, err := db.CreateTagShare(ctx, testUser, work.ID, tagShareHash("collection-token"), time.Now().UTC(), nil); err != nil {
+		t.Fatalf("CreateTagShare: %v", err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	snap, err := Create(ctx, config.Config{DataDir: dir, DatabaseURL: dsn})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	liveID := filepath.Base(filepath.Dir(liveFiles[0]))
+	updateNoteTitle(t, dsn, liveID, "mutated after snapshot")
+
+	parent := t.TempDir()
+	target := filepath.Join(parent, "data")
+	if err := os.MkdirAll(target, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	marker := filepath.Join(target, "old.txt")
+	if err := os.WriteFile(marker, []byte("old"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	sentinel := errors.New("simulated crash after db commit")
+	setRestoreHook(t, func(phase string) error {
+		if phase == RestorePhaseDBReady {
+			return sentinel
+		}
+		return nil
+	})
+	err = RestoreWithOptions(ctx, config.Config{DataDir: target, DatabaseURL: dsn}, snap.Path, RestoreOptions{Force: true})
+	if !errors.Is(err, sentinel) {
+		t.Fatalf("RestoreWithOptions = %v, want sentinel", err)
+	}
+	// The database is restored and collection links are revoked, but the old
+	// tree is still active and the journal keeps the unfinished swap.
+	if got := noteTitle(t, dsn, liveID); got != "标题" {
+		t.Fatalf("restored database title = %q, want 标题", got)
+	}
+	if n := activeTagShares(t, dsn); n != 0 {
+		t.Fatalf("active tag shares after crash = %d, want 0", n)
+	}
+	if b, err := os.ReadFile(marker); err != nil || string(b) != "old" {
+		t.Fatalf("old data dir disturbed before recovery: %q, %v", b, err)
+	}
+	entry, err := readRestoreLog(target)
+	if err != nil {
+		t.Fatalf("read restore log: %v", err)
+	}
+	if entry == nil || entry.Phase != RestorePhaseDBReady {
+		t.Fatalf("restore log = %+v, want db_ready", entry)
+	}
+	if _, err := os.Stat(entry.StageDir); err != nil {
+		t.Fatalf("stage missing after crash: %v", err)
+	}
+	if entry.BackupDir == "" {
+		t.Fatal("restore log has no backup dir")
+	}
+
+	// Reset the hook and let the next start finish the swap.
+	restorePhaseHook = nil
+	if err := RecoverPending(ctx, config.Config{DataDir: target, DatabaseURL: dsn}); err != nil {
+		t.Fatalf("RecoverPending: %v", err)
+	}
+	restoredNote, err := note.NoteDir(target, testUser, liveID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(restoredNote, "note.md")); err != nil {
+		t.Fatalf("restored tree not active after recovery: %v", err)
+	}
+	if b, err := os.ReadFile(filepath.Join(entry.BackupDir, "old.txt")); err != nil || string(b) != "old" {
+		t.Fatalf("old tree not kept at %s: %q, %v", entry.BackupDir, b, err)
+	}
+	if _, err := os.Stat(entry.StageDir); !os.IsNotExist(err) {
+		t.Fatalf("stage still present after recovery: %v", err)
+	}
+	if _, err := os.Stat(restoreLogPath(target)); !os.IsNotExist(err) {
+		t.Fatalf("restore log still present after recovery: %v", err)
+	}
+	if pending, err := PendingRestore(target); err != nil || pending {
+		t.Fatalf("PendingRestore after recovery = %v, %v", pending, err)
+	}
+	if got := noteTitle(t, dsn, liveID); got != "标题" {
+		t.Fatalf("database title after recovery = %q, want 标题", got)
+	}
+	if n := activeTagShares(t, dsn); n != 0 {
+		t.Fatalf("active tag shares after recovery = %d, want 0", n)
+	}
+}
+
+// TestRecoverPendingCompletesInterruptedSwap builds the state left by a crash
+// between the two directory renames: the old tree is already at the backup
+// path, the data directory is missing, and the stage is present with a
+// db_ready journal.
+func TestRecoverPendingCompletesInterruptedSwap(t *testing.T) {
+	ctx := context.Background()
+	dsn := testpg.DSN(t)
+	parent := t.TempDir()
+	target := filepath.Join(parent, "data")
+	backupDir := filepath.Join(parent, "data.bak-20260101T000000Z")
+	stageDir := filepath.Join(parent, ".notebook-restore-manual")
+	if err := os.MkdirAll(backupDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(backupDir, "old.txt"), []byte("old"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	docID := note.NewID()
+	writeTestNote(t, stageDir, docID, 1, nil, "restored body")
+	if err := writeRestoreLog(target, RestoreLog{
+		Phase:     RestorePhaseDBReady,
+		DataDir:   target,
+		Snapshot:  filepath.Join(parent, "snapshot"),
+		StageDir:  stageDir,
+		BackupDir: backupDir,
+	}); err != nil {
+		t.Fatalf("write restore log: %v", err)
+	}
+	if pending, err := PendingRestore(target); err != nil || !pending {
+		t.Fatalf("PendingRestore = %v, %v, want pending", pending, err)
+	}
+	if err := RecoverPending(ctx, config.Config{DataDir: target, DatabaseURL: dsn}); err != nil {
+		t.Fatalf("RecoverPending: %v", err)
+	}
+	notePath := filepath.Join(target, "notes", testUser, docID, "note.md")
+	if _, err := os.Stat(notePath); err != nil {
+		t.Fatalf("recovered note.md: %v", err)
+	}
+	if b, err := os.ReadFile(filepath.Join(backupDir, "old.txt")); err != nil || string(b) != "old" {
+		t.Fatalf("backup tree disturbed: %q, %v", b, err)
+	}
+	if _, err := os.Stat(restoreLogPath(target)); !os.IsNotExist(err) {
+		t.Fatalf("restore log still present: %v", err)
+	}
+	if _, err := os.Stat(stageDir); !os.IsNotExist(err) {
+		t.Fatalf("stage still present: %v", err)
+	}
+}
+
+// TestRecoverPendingRemovesStaleLog covers a journal whose swap already
+// happened: the stage is gone and the data directory is present.
+func TestRecoverPendingRemovesStaleLog(t *testing.T) {
+	ctx := context.Background()
+	dsn := testpg.DSN(t)
+	parent := t.TempDir()
+	target := filepath.Join(parent, "data")
+	if err := os.MkdirAll(target, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	marker := filepath.Join(target, "marker.txt")
+	if err := os.WriteFile(marker, []byte("live"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeRestoreLog(target, RestoreLog{
+		Phase:    RestorePhaseDBReady,
+		DataDir:  target,
+		Snapshot: filepath.Join(parent, "snapshot"),
+		StageDir: filepath.Join(parent, ".notebook-restore-gone"),
+	}); err != nil {
+		t.Fatalf("write restore log: %v", err)
+	}
+	if err := RecoverPending(ctx, config.Config{DataDir: target, DatabaseURL: dsn}); err != nil {
+		t.Fatalf("RecoverPending: %v", err)
+	}
+	if _, err := os.Stat(restoreLogPath(target)); !os.IsNotExist(err) {
+		t.Fatalf("stale restore log still present: %v", err)
+	}
+	if b, err := os.ReadFile(marker); err != nil || string(b) != "live" {
+		t.Fatalf("data dir disturbed: %q, %v", b, err)
+	}
+}
+
+// TestRecoverPendingResumesDBRestoring builds the state left by a crash while
+// the database was still being restored (data directory missing, stage present,
+// journal db_restoring). Recovery redoes the database restore and installs the
+// stage.
+func TestRecoverPendingResumesDBRestoring(t *testing.T) {
+	ctx := context.Background()
+	dir, dsn, liveFiles := newDataset(t)
+	snap, err := Create(ctx, config.Config{DataDir: dir, DatabaseURL: dsn})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	liveID := filepath.Base(filepath.Dir(liveFiles[0]))
+	manifest, err := readManifest(filepath.Join(snap.Path, manifestName))
+	if err != nil {
+		t.Fatalf("readManifest: %v", err)
+	}
+	parent := t.TempDir()
+	target := filepath.Join(parent, "data")
+	stageDir := filepath.Join(parent, ".notebook-restore-manual")
+	if err := os.MkdirAll(stageDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{dbMemberName, notesMemberName} {
+		member, ok := manifest.Members[name]
+		if !ok {
+			t.Fatalf("manifest missing %s", name)
+		}
+		if err := stageMember(filepath.Join(snap.Path, name), filepath.Join(stageDir, name), member); err != nil {
+			t.Fatalf("stageMember %s: %v", name, err)
+		}
+	}
+	if err := extractNotesArchive(ctx, stageDir, filepath.Join(stageDir, notesMemberName)); err != nil {
+		t.Fatalf("extractNotesArchive: %v", err)
+	}
+	if err := os.Remove(filepath.Join(stageDir, notesMemberName)); err != nil {
+		t.Fatal(err)
+	}
+	updateNoteTitle(t, dsn, liveID, "mutated before recovery")
+	if err := writeRestoreLog(target, RestoreLog{
+		Phase:    RestorePhaseDBRestoring,
+		DataDir:  target,
+		Snapshot: snap.Path,
+		StageDir: stageDir,
+	}); err != nil {
+		t.Fatalf("write restore log: %v", err)
+	}
+	if err := RecoverPending(ctx, config.Config{DataDir: target, DatabaseURL: dsn}); err != nil {
+		t.Fatalf("RecoverPending: %v", err)
+	}
+	if got := noteTitle(t, dsn, liveID); got != "标题" {
+		t.Fatalf("database title after recovery = %q, want 标题", got)
+	}
+	notePath := filepath.Join(target, "notes", testUser, liveID, "note.md")
+	if _, err := os.Stat(notePath); err != nil {
+		t.Fatalf("recovered note.md: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(target, dbMemberName)); !os.IsNotExist(err) {
+		t.Fatalf("staged dump leaked into recovered data dir: %v", err)
+	}
+	if _, err := os.Stat(restoreLogPath(target)); !os.IsNotExist(err) {
+		t.Fatalf("restore log still present: %v", err)
+	}
+}
+
+// TestRestoreSQLBuilderRevokesInSingleTransaction pins the restore script
+// construction: the collection-link revocation is appended to the dump SQL and
+// psql is told to run the script in one transaction.
+func TestRestoreSQLBuilderRevokesInSingleTransaction(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "restore.sql")
+	if err := os.WriteFile(path, []byte("-- dump\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := appendRevokeSQL(path); err != nil {
+		t.Fatalf("appendRevokeSQL: %v", err)
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := string(b)
+	for _, want := range []string{
+		"RESET search_path;",
+		"UPDATE tag_share_links SET revoked_at = now() WHERE revoked_at IS NULL;",
+	} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("restore SQL missing %q:\n%s", want, got)
+		}
+	}
+	args := psqlRestoreArgs(path)
+	wantArgs := []string{"--single-transaction", "--set", "ON_ERROR_STOP=1", "--file=" + path}
+	if len(args) != len(wantArgs) {
+		t.Fatalf("psql args = %v, want %v", args, wantArgs)
+	}
+	for i := range wantArgs {
+		if args[i] != wantArgs[i] {
+			t.Fatalf("psql args = %v, want %v", args, wantArgs)
+		}
+	}
+}
