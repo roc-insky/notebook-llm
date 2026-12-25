@@ -8,6 +8,9 @@ Type=simple
 # The data directory is also the unit's working directory: relative arguments
 # (and anything the future may add) stay inside the tree ubuntu owns.
 WorkingDirectory=/home/ubuntu/notebook-data
+# NOTEBOOK_DATABASE_URL (and optional NOTEBOOK_PG_* tool paths) live outside the
+# data directory because restore replaces that tree. 0600, owned by ubuntu.
+EnvironmentFile=/home/ubuntu/.config/notebook/env
 ExecStart=/opt/notebook/notebook serve -addr 127.0.0.1:8087 -data /home/ubuntu/notebook-data -chromium /opt/notebook/chrome/chrome-headless-shell
 Restart=on-failure
 RestartSec=2

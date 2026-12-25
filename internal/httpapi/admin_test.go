@@ -27,7 +27,7 @@ func countAudit(t *testing.T, e *testEnv, action string) int {
 	t.Helper()
 	var n int
 	if err := e.DB.QueryRowContext(context.Background(),
-		"SELECT COUNT(*) FROM audit_log WHERE action = ?", action).Scan(&n); err != nil {
+		"SELECT COUNT(*) FROM audit_log WHERE action = $1", action).Scan(&n); err != nil {
 		t.Fatalf("count audit %q: %v", action, err)
 	}
 	return n
@@ -39,7 +39,7 @@ func countUserSessions(t *testing.T, e *testEnv, userID string) int {
 	t.Helper()
 	var n int
 	if err := e.DB.QueryRowContext(context.Background(),
-		"SELECT COUNT(*) FROM sessions WHERE user_id = ?", userID).Scan(&n); err != nil {
+		"SELECT COUNT(*) FROM sessions WHERE user_id = $1", userID).Scan(&n); err != nil {
 		t.Fatalf("count sessions of %q: %v", userID, err)
 	}
 	return n
@@ -283,12 +283,12 @@ func TestAdminRefusesLastEnabledAdminLockout(t *testing.T) {
 	if code, _ := decodeErrorBody(t, rec); code != "last_admin" {
 		t.Fatalf("last-admin code = %q, want last_admin", code)
 	}
-	var stillEnabled int
+	var stillEnabled bool
 	if err := e.DB.QueryRowContext(context.Background(),
-		"SELECT disabled FROM users WHERE id = ?", root.ID).Scan(&stillEnabled); err != nil {
+		"SELECT disabled FROM users WHERE id = $1", root.ID).Scan(&stillEnabled); err != nil {
 		t.Fatalf("read root disabled flag: %v", err)
 	}
-	if stillEnabled != 0 {
+	if stillEnabled {
 		t.Fatal("the refused disable still changed the row")
 	}
 

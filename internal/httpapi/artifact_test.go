@@ -243,7 +243,7 @@ func TestArtifactFailedRenderIsStated(t *testing.T) {
 	alice := e.newUser("alice", "pw", "")
 	n := e.createNote(alice, "坏掉的图表", "body")
 	if _, err := e.DB.Exec(context.Background(),
-		"UPDATE notes SET render_status = 'failed', render_error = ? WHERE id = ?",
+		"UPDATE notes SET render_status = 'failed', render_error = $1 WHERE id = $2",
 		"chromium <missing>", n.ID); err != nil {
 		t.Fatalf("mark failed: %v", err)
 	}

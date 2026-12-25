@@ -5,10 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"strings"
 	"time"
-
-	sqlite3 "modernc.org/sqlite"
 )
 
 // Roles accepted by the users.role CHECK constraint.
@@ -50,8 +47,8 @@ func (db *DB) CreateUser(ctx context.Context, u User) error {
 
 	_, err := db.Exec(ctx,
 		"INSERT INTO users (id, username, pass_hash, role, disabled, created_at, last_login_at) "+
-			"VALUES (?, ?, ?, ?, ?, ?, ?)",
-		u.ID, u.Username, u.Hash, role, boolToInt(u.Disabled), formatTime(createdAt), formatNullableTime(u.LastLoginAt))
+			"VALUES ($1, $2, $3, $4, $5, $6, $7)",
+		u.ID, u.Username, u.Hash, role, u.Disabled, timeValue(createdAt), nullableTime(&u.LastLoginAt))
 	if err != nil {
 		if isUniqueViolation(err) {
 			return fmt.Errorf("%w: user %q", ErrDuplicate, u.Username)
@@ -66,7 +63,7 @@ func (db *DB) CreateUser(ctx context.Context, u User) error {
 // errors.Is(err, sql.ErrNoRows).
 func (db *DB) UserByName(ctx context.Context, name string) (User, error) {
 	row := db.QueryRowContext(ctx,
-		"SELECT id, username, pass_hash, role, disabled, created_at, last_login_at FROM users WHERE username = ?", name)
+		"SELECT id, username, pass_hash, role, disabled, created_at, last_login_at FROM users WHERE username = $1", name)
 	u, err := scanUser(row)
 	if errors.Is(err, sql.ErrNoRows) {
 		return User{}, fmt.Errorf("%w: user %q: %w", ErrNotFound, name, err)
@@ -79,7 +76,7 @@ func (db *DB) UserByName(ctx context.Context, name string) (User, error) {
 
 // SetUserDisabled flips the disabled flag. A missing user returns ErrNotFound.
 func (db *DB) SetUserDisabled(ctx context.Context, id string, v bool) error {
-	res, err := db.Exec(ctx, "UPDATE users SET disabled = ? WHERE id = ?", boolToInt(v), id)
+	res, err := db.Exec(ctx, "UPDATE users SET disabled = $1 WHERE id = $2", v, id)
 	if err != nil {
 		return fmt.Errorf("store: set disabled for user %q: %w", id, err)
 	}
@@ -101,52 +98,14 @@ type rowScanner interface {
 func scanUser(row rowScanner) (User, error) {
 	var (
 		u         User
-		disabled  int
-		createdAt string
-		lastLogin sql.NullString
+		lastLogin sql.NullTime
 	)
-	if err := row.Scan(&u.ID, &u.Username, &u.Hash, &u.Role, &disabled, &createdAt, &lastLogin); err != nil {
+	if err := row.Scan(&u.ID, &u.Username, &u.Hash, &u.Role, &u.Disabled, &u.CreatedAt, &lastLogin); err != nil {
 		return User{}, err
 	}
-	u.Disabled = disabled != 0
-
-	t, err := parseTime(createdAt)
-	if err != nil {
-		return User{}, fmt.Errorf("bad created_at %q: %w", createdAt, err)
-	}
-	u.CreatedAt = t
-
+	u.CreatedAt = u.CreatedAt.UTC()
 	if lastLogin.Valid {
-		t, err := parseTime(lastLogin.String)
-		if err != nil {
-			return User{}, fmt.Errorf("bad last_login_at %q: %w", lastLogin.String, err)
-		}
-		u.LastLoginAt = t
+		u.LastLoginAt = lastLogin.Time.UTC()
 	}
 	return u, nil
-}
-
-// SQLite result codes for the duplicate cases this package maps to
-// ErrDuplicate. modernc.org/sqlite exposes Code() but not the lib constants.
-const (
-	sqliteConstraintPrimaryKey = 1555 // SQLITE_CONSTRAINT_PRIMARYKEY
-	sqliteConstraintUnique     = 2067 // SQLITE_CONSTRAINT_UNIQUE
-)
-
-func isUniqueViolation(err error) bool {
-	var se *sqlite3.Error
-	if errors.As(err, &se) {
-		if code := se.Code(); code == sqliteConstraintUnique || code == sqliteConstraintPrimaryKey {
-			return true
-		}
-	}
-	// Belt and braces: a wrapped driver error may only leave the message.
-	return strings.Contains(err.Error(), "UNIQUE constraint failed")
-}
-
-func boolToInt(v bool) int {
-	if v {
-		return 1
-	}
-	return 0
 }

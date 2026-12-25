@@ -63,6 +63,7 @@ func TestCountAndPageNotes(t *testing.T) {
 	}{
 		{name: "all", userID: "01JALICE", q: "", want: 35},
 		{name: "search hit", userID: "01JALICE", q: "hello", want: 35},
+		{name: "search mixed case", userID: "01JALICE", q: "HELLO", want: 35},
 		{name: "search miss", userID: "01JALICE", q: "zzz", want: 0},
 		{name: "literal percent", userID: "01JALICE", q: "%", want: 0},
 		{name: "other user", userID: "01JBOB", q: "", want: 3},
@@ -91,6 +92,14 @@ func TestCountAndPageNotes(t *testing.T) {
 	}
 	if len(second) != 5 {
 		t.Fatalf("ListNotesPage(limit 30, offset 30) returned %d notes, want 5", len(second))
+	}
+
+	mixed, err := db.ListNotesPage(ctx, "01JALICE", "HeLLo", 5, 0)
+	if err != nil {
+		t.Fatalf("ListNotesPage(mixed case): %v", err)
+	}
+	if len(mixed) != 5 {
+		t.Fatalf("ListNotesPage(mixed case) returned %d notes, want 5", len(mixed))
 	}
 
 	seen := make(map[string]bool, len(first))

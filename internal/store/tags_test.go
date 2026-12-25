@@ -193,32 +193,34 @@ func TestTaggedQuery(t *testing.T) {
 	deleted := base.Add(4 * time.Minute)
 	notes := []store.Note{
 		// n1 carries a dangling ID and another account's tag ID: only work may
-		// be indexed, and the note row itself must still be saved.
+		// be linked, and the note row itself must still be saved.
 		{ID: "n1", UserID: "u-alice", Title: "Alpha", BodyText: "alpha keyword", Revision: 1,
-			CreatedAt: base, UpdatedAt: base.Add(time.Minute), SizeBytes: 13,
-			TagIDs: []string{work.ID, "01JUNK", bobWork.ID}},
+			CreatedAt: base, UpdatedAt: base.Add(time.Minute), SizeBytes: 13},
 		{ID: "n2", UserID: "u-alice", Title: "Beta", BodyText: "beta keyword", Revision: 1,
-			CreatedAt: base, UpdatedAt: base.Add(2 * time.Minute), SizeBytes: 12,
-			TagIDs: []string{urgent.ID, work.ID}},
+			CreatedAt: base, UpdatedAt: base.Add(2 * time.Minute), SizeBytes: 12},
 		{ID: "n3", UserID: "u-alice", Title: "Gamma", BodyText: "gamma keyword", Revision: 1,
-			CreatedAt: base, UpdatedAt: base.Add(3 * time.Minute), SizeBytes: 13,
-			TagIDs: []string{urgent.ID}},
+			CreatedAt: base, UpdatedAt: base.Add(3 * time.Minute), SizeBytes: 13},
 		{ID: "n4", UserID: "u-alice", Title: "Delta", BodyText: "delta keyword", Revision: 1,
-			CreatedAt: base, UpdatedAt: base.Add(4 * time.Minute), SizeBytes: 13,
-			DeletedAt: &deleted, TagIDs: []string{work.ID, trashOnly.ID}},
+			CreatedAt: base, UpdatedAt: base.Add(4 * time.Minute), SizeBytes: 13, DeletedAt: &deleted},
 		{ID: "n5", UserID: "u-alice", Title: "Epsilon", BodyText: "epsilon", Revision: 1,
-			CreatedAt: base, UpdatedAt: base.Add(5 * time.Minute), SizeBytes: 7,
-			TagIDs: []string{work.ID}},
+			CreatedAt: base, UpdatedAt: base.Add(5 * time.Minute), SizeBytes: 7},
 		{ID: "n6", UserID: "u-alice", Title: "Zeta", BodyText: "zeta keyword", Revision: 1,
-			CreatedAt: base, UpdatedAt: base.Add(6 * time.Minute), SizeBytes: 12,
-			TagIDs: []string{urgent.ID}},
+			CreatedAt: base, UpdatedAt: base.Add(6 * time.Minute), SizeBytes: 12},
 		{ID: "b1", UserID: "u-bob", Title: "Bob", BodyText: "bob keyword", Revision: 1,
-			CreatedAt: base, UpdatedAt: base.Add(time.Minute), SizeBytes: 11,
-			TagIDs: []string{bobWork.ID, work.ID}},
+			CreatedAt: base, UpdatedAt: base.Add(time.Minute), SizeBytes: 11},
+	}
+	tagSets := map[string][]string{
+		"n1": {work.ID, "01JUNK", bobWork.ID},
+		"n2": {urgent.ID, work.ID},
+		"n3": {urgent.ID},
+		"n4": {work.ID, trashOnly.ID},
+		"n5": {work.ID},
+		"n6": {urgent.ID},
+		"b1": {bobWork.ID, work.ID},
 	}
 	for _, n := range notes {
-		if err := db.UpsertNote(ctx, n); err != nil {
-			t.Fatalf("UpsertNote %q: %v", n.ID, err)
+		if err := db.UpsertNoteWithTags(ctx, n, tagSets[n.ID]); err != nil {
+			t.Fatalf("UpsertNoteWithTags %q: %v", n.ID, err)
 		}
 	}
 

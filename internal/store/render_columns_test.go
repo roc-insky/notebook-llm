@@ -32,8 +32,8 @@ func seedRenderingNote(t *testing.T, db *store.DB, revision, renderedRevision in
 		rendered = renderedRevision
 	}
 	if _, err := db.Exec(context.Background(),
-		"UPDATE notes SET render_status = 'rendering', render_started_at = ?, rendered_revision = ? WHERE id = ?",
-		now.Format(time.RFC3339), rendered, syncTestNoteID); err != nil {
+		"UPDATE notes SET render_status = 'rendering', render_started_at = $1, rendered_revision = $2 WHERE id = $3",
+		now, rendered, syncTestNoteID); err != nil {
 		t.Fatalf("mark rendering: %v", err)
 	}
 }
@@ -41,7 +41,7 @@ func seedRenderingNote(t *testing.T, db *store.DB, revision, renderedRevision in
 func syncTestRenderColumns(t *testing.T, db *store.DB) (status string, rendered sql.NullInt64) {
 	t.Helper()
 	if err := db.QueryRowContext(context.Background(),
-		"SELECT render_status, rendered_revision FROM notes WHERE id = ?", syncTestNoteID).
+		"SELECT render_status, rendered_revision FROM notes WHERE id = $1", syncTestNoteID).
 		Scan(&status, &rendered); err != nil {
 		t.Fatalf("read render columns: %v", err)
 	}
@@ -124,7 +124,7 @@ func TestSyncRevisionFromFileRefusesMovedRow(t *testing.T) {
 		ctx := context.Background()
 		seedRenderingNote(t, db, 1, 0)
 		if _, err := db.Exec(ctx,
-			"UPDATE notes SET render_status = 'queued', render_started_at = NULL WHERE id = ?",
+			"UPDATE notes SET render_status = 'queued', render_started_at = NULL WHERE id = $1",
 			syncTestNoteID); err != nil {
 			t.Fatalf("requeue: %v", err)
 		}
@@ -182,8 +182,8 @@ func TestUpsertNoteRequeuesFailedRenderOnNewRevision(t *testing.T) {
 	}
 	if _, err := db.Exec(ctx,
 		"UPDATE notes SET render_status = 'failed', render_error = 'boom', "+
-			"render_started_at = ?, rendered_revision = 1 WHERE id = ?",
-		now.Format(time.RFC3339), syncTestNoteID); err != nil {
+			"render_started_at = $1, rendered_revision = 1 WHERE id = $2",
+		now, syncTestNoteID); err != nil {
 		t.Fatalf("mark failed: %v", err)
 	}
 
@@ -195,10 +195,11 @@ func TestUpsertNoteRequeuesFailedRenderOnNewRevision(t *testing.T) {
 	}
 
 	var status string
-	var errText, started sql.NullString
+	var errText sql.NullString
+	var started sql.NullTime
 	var rendered sql.NullInt64
 	if err := db.QueryRowContext(ctx,
-		"SELECT render_status, render_error, render_started_at, rendered_revision FROM notes WHERE id = ?",
+		"SELECT render_status, render_error, render_started_at, rendered_revision FROM notes WHERE id = $1",
 		syncTestNoteID).Scan(&status, &errText, &started, &rendered); err != nil {
 		t.Fatalf("read row: %v", err)
 	}
@@ -214,7 +215,7 @@ func TestUpsertNoteRequeuesFailedRenderOnNewRevision(t *testing.T) {
 
 	// A same-revision upsert (reindex replaying the same file) must not disturb
 	// a row the worker owns.
-	if _, err := db.Exec(ctx, "UPDATE notes SET render_status = 'rendering' WHERE id = ?", syncTestNoteID); err != nil {
+	if _, err := db.Exec(ctx, "UPDATE notes SET render_status = 'rendering' WHERE id = $1", syncTestNoteID); err != nil {
 		t.Fatalf("mark rendering: %v", err)
 	}
 	if err := db.UpsertNote(ctx, store.Note{
@@ -245,8 +246,8 @@ func TestQueueStaleRendersRequeuesFailedRows(t *testing.T) {
 	}
 	if _, err := db.Exec(ctx,
 		"UPDATE notes SET render_status = 'failed', render_error = 'boom', "+
-			"render_started_at = ?, rendered_revision = 2 WHERE id = ?",
-		now.Format(time.RFC3339), syncTestNoteID); err != nil {
+			"render_started_at = $1, rendered_revision = 2 WHERE id = $2",
+		now, syncTestNoteID); err != nil {
 		t.Fatalf("mark failed: %v", err)
 	}
 
@@ -258,10 +259,11 @@ func TestQueueStaleRendersRequeuesFailedRows(t *testing.T) {
 		t.Fatalf("queued %d rows, want 1 (a failed row at the current revision)", n)
 	}
 	var status string
-	var errText, started sql.NullString
+	var errText sql.NullString
+	var started sql.NullTime
 	var rendered sql.NullInt64
 	if err := db.QueryRowContext(ctx,
-		"SELECT render_status, render_error, render_started_at, rendered_revision FROM notes WHERE id = ?",
+		"SELECT render_status, render_error, render_started_at, rendered_revision FROM notes WHERE id = $1",
 		syncTestNoteID).Scan(&status, &errText, &started, &rendered); err != nil {
 		t.Fatalf("read row: %v", err)
 	}
@@ -290,7 +292,7 @@ func TestUpsertNoteSameRevisionKeepsReady(t *testing.T) {
 		t.Fatalf("UpsertNote: %v", err)
 	}
 	if _, err := db.Exec(ctx,
-		"UPDATE notes SET render_status = 'ready', rendered_revision = 2 WHERE id = ?", syncTestNoteID); err != nil {
+		"UPDATE notes SET render_status = 'ready', rendered_revision = 2 WHERE id = $1", syncTestNoteID); err != nil {
 		t.Fatalf("mark ready: %v", err)
 	}
 	if err := db.UpsertNote(ctx, store.Note{
@@ -300,7 +302,7 @@ func TestUpsertNoteSameRevisionKeepsReady(t *testing.T) {
 	}
 	var status string
 	if err := db.QueryRowContext(ctx,
-		"SELECT render_status FROM notes WHERE id = ?", syncTestNoteID).Scan(&status); err != nil {
+		"SELECT render_status FROM notes WHERE id = $1", syncTestNoteID).Scan(&status); err != nil {
 		t.Fatalf("read row: %v", err)
 	}
 	if status != "ready" {

@@ -15,8 +15,8 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
-	"path/filepath"
 	"runtime"
+	"sort"
 	"strings"
 	"syscall"
 	"text/tabwriter"
@@ -28,6 +28,7 @@ import (
 	"notebook/internal/config"
 	"notebook/internal/datalock"
 	"notebook/internal/httpapi"
+	"notebook/internal/migrate"
 	"notebook/internal/reindex"
 	"notebook/internal/render"
 	"notebook/internal/store"
@@ -61,6 +62,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return purgeCmd(args[1:], stdout, stderr)
 	case "render":
 		return renderCmd(args[1:], stdout, stderr)
+	case "migrate-sqlite":
+		return migrateSQLiteCmd(args[1:], stdout, stderr)
 	case "help", "-h", "--help":
 		usage(stdout)
 		return 0
@@ -75,20 +78,22 @@ func usage(w io.Writer) {
 	fmt.Fprint(w, `notebook - local markdown notebook server
 
 Usage:
-  notebook [serve] [-addr ADDR] [-data DIR] [-chromium PATH]
-  notebook user add -username NAME [-admin] [-password PW] [-data DIR]
-  notebook user list [-data DIR]
-  notebook user reset-password -username NAME [-data DIR]
-  notebook user disable|enable -username NAME [-data DIR]
-  notebook reindex [-dry-run] [-data DIR]
-  notebook backup [-now] [-offsite DIR] [-data DIR]
-  notebook restore <snapshot> [-force] [-from PATH] [-data DIR]
+  notebook [serve] [-addr ADDR] [-data DIR] [-chromium PATH] [-db URL]
+  notebook user add -username NAME [-admin] [-password PW] [-data DIR] [-db URL]
+  notebook user list [-data DIR] [-db URL]
+  notebook user reset-password -username NAME [-data DIR] [-db URL]
+  notebook user disable|enable -username NAME [-data DIR] [-db URL]
+  notebook reindex [-dry-run] [-data DIR] [-db URL]
+  notebook backup [-now] [-offsite DIR] [-data DIR] [-db URL]
+  notebook restore <snapshot> [-force] [-from PATH] [-data DIR] [-db URL]
                       flags may come before or after <snapshot>
-  notebook purge [-older-than DAYS] [-data DIR]
-  notebook render -stale|-all [-data DIR]
+  notebook purge [-older-than DAYS] [-data DIR] [-db URL]
+  notebook render -stale|-all [-data DIR] [-db URL]
+  notebook migrate-sqlite [-data DIR] -db DSN
 
-Run 'notebook help' for this table. -data defaults to ./data.
-Only one notebook process may use a data directory at a time.
+Run 'notebook help' for this table. -data defaults to ./data; -db defaults to
+NOTEBOOK_DATABASE_URL. Every command that reads or writes the index needs a
+PostgreSQL database. Only one notebook process may use a data directory at a time.
 `)
 }
 
@@ -106,15 +111,20 @@ func serve(args []string, stdout, stderr io.Writer) int {
 	if cfg.ChromiumPath == "" {
 		cfg.ChromiumPath = defaultChromium()
 	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
 	// Hold the data-directory lock for the whole process: a second serve would
 	// otherwise share the store, and its startup render reset would steal the
-	// first one's in-flight render.
-	lock, err := datalock.Acquire(cfg.DataDir)
+	// first one's in-flight render. A pending restore journal is completed
+	// before the lock is held, because recovery takes its own lock and may be
+	// resuming a swap that left the data directory missing.
+	lock, err := acquireDataLock(ctx, cfg)
 	if err != nil {
 		return failf(stderr, "%v", err)
 	}
 	defer lock.Close()
-	db, err := store.Open(filepath.Join(cfg.DataDir, "notebook.db"))
+	db, err := store.OpenWithOptions(cfg.DatabaseURL, store.Options{MaxOpenConns: cfg.DBMaxConns})
 	if err != nil {
 		fmt.Fprintf(stderr, "notebook: open database: %v\n", err)
 		return 1
@@ -124,9 +134,6 @@ func serve(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "notebook: migrate database: %v\n", err)
 		return 1
 	}
-
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
 
 	worker := render.NewWorker(db, render.NewChromedpRenderer(cfg.ChromiumPath), cfg.DataDir)
 	workerDone := make(chan struct{})
@@ -237,17 +244,88 @@ func (h *storeHandle) Close() error {
 	return err
 }
 
-// openStore locks and opens the store under dataDir, creating the directory and
-// its database if needed. Callers own the handle and must Close it.
-func openStore(dataDir string) (*storeHandle, error) {
-	if strings.TrimSpace(dataDir) == "" {
+// dataLockAcquiredHook, when non-nil, runs after the data lock is acquired and
+// before the pending-restore re-check. Tests use it to simulate a restore that
+// crashed and released its lock in the check/acquire window.
+var dataLockAcquiredHook func()
+
+// acquireDataLock completes any pending restore and takes the exclusive
+// data-directory lock. The pending check is repeated after the lock is held:
+// a restore can crash between the first check and the acquire, and acting on
+// the half-restored tree is exactly what the journal exists to prevent.
+func acquireDataLock(ctx context.Context, cfg config.Config) (*datalock.Lock, error) {
+	for {
+		if err := ensureNoPendingRestore(ctx, cfg); err != nil {
+			return nil, err
+		}
+		lock, err := datalock.Acquire(cfg.DataDir)
+		if err != nil {
+			return nil, err
+		}
+		if dataLockAcquiredHook != nil {
+			dataLockAcquiredHook()
+		}
+		pending, err := backup.PendingRestore(cfg.DataDir)
+		if err != nil {
+			_ = lock.Close()
+			return nil, err
+		}
+		if !pending {
+			return lock, nil
+		}
+		// A restore started between the journal check and taking the lock won
+		// the race; release the lock and recover before trying again.
+		if err := lock.Close(); err != nil {
+			return nil, fmt.Errorf("release data lock: %w", err)
+		}
+	}
+}
+
+// ensureNoPendingRestore completes an interrupted restore before the caller
+// takes the data-directory lock. Recovery takes its own lock on the directory
+// it operates on, so callers must not already hold the data lock.
+func ensureNoPendingRestore(ctx context.Context, cfg config.Config) error {
+	pending, err := backup.PendingRestore(cfg.DataDir)
+	if err != nil {
+		return err
+	}
+	if !pending {
+		return nil
+	}
+	// Commands that build their config from flags alone have no tool paths;
+	// recovery needs the same env-configured client binaries as backup does.
+	if cfg.PGRestorePath == "" || cfg.PSQLPath == "" {
+		_, restoreTool, psqlTool := config.ToolPaths()
+		if cfg.PGRestorePath == "" {
+			cfg.PGRestorePath = restoreTool
+		}
+		if cfg.PSQLPath == "" {
+			cfg.PSQLPath = psqlTool
+		}
+	}
+	if err := backup.RecoverPending(ctx, cfg); err != nil {
+		return fmt.Errorf("recover pending restore: %w", err)
+	}
+	return nil
+}
+
+// openStore locks cfg.DataDir and opens the PostgreSQL store, migrating it to
+// the current schema. Callers own the handle and must Close it.
+func openStore(cfg config.Config) (*storeHandle, error) {
+	if strings.TrimSpace(cfg.DataDir) == "" {
 		return nil, errors.New("empty data directory")
 	}
-	lock, err := datalock.Acquire(dataDir)
+	if strings.TrimSpace(cfg.DatabaseURL) == "" {
+		return nil, errors.New("database URL required: pass -db or set NOTEBOOK_DATABASE_URL")
+	}
+	// Finish any interrupted restore before taking the lock: its journal owns
+	// the data directory until the database and the tree agree again. The
+	// pending check is repeated under the lock to close the check/acquire race.
+	lock, err := acquireDataLock(context.Background(), cfg)
 	if err != nil {
 		return nil, err
 	}
-	db, err := store.Open(filepath.Join(dataDir, "notebook.db"))
+	db, err := store.OpenWithOptions(cfg.DatabaseURL, store.Options{MaxOpenConns: cfg.DBMaxConns})
 	if err != nil {
 		_ = lock.Close()
 		return nil, err
@@ -294,6 +372,7 @@ func userAdd(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("notebook user add", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	data := dataFlag(fs)
+	dsn := config.AddDBFlag(fs)
 	username := fs.String("username", "", "account name")
 	admin := fs.Bool("admin", false, "grant the admin role")
 	password := fs.String("password", "", "set this password instead of generating one")
@@ -327,7 +406,7 @@ func userAdd(args []string, stdout, stderr io.Writer) int {
 		role = store.RoleAdmin
 	}
 
-	db, err := openStore(*data)
+	db, err := openStore(config.Config{DataDir: *data, DatabaseURL: *dsn})
 	if err != nil {
 		return failf(stderr, "open store: %v", err)
 	}
@@ -353,10 +432,11 @@ func userList(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("notebook user list", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	data := dataFlag(fs)
+	dsn := config.AddDBFlag(fs)
 	if err := fs.Parse(args); err != nil {
 		return parseExit(err)
 	}
-	db, err := openStore(*data)
+	db, err := openStore(config.Config{DataDir: *data, DatabaseURL: *dsn})
 	if err != nil {
 		return failf(stderr, "open store: %v", err)
 	}
@@ -380,6 +460,7 @@ func userResetPassword(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("notebook user reset-password", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	data := dataFlag(fs)
+	dsn := config.AddDBFlag(fs)
 	username := fs.String("username", "", "account name")
 	if err := fs.Parse(args); err != nil {
 		return parseExit(err)
@@ -388,7 +469,7 @@ func userResetPassword(args []string, stdout, stderr io.Writer) int {
 	if err != nil {
 		return failf(stderr, "%v", err)
 	}
-	db, err := openStore(*data)
+	db, err := openStore(config.Config{DataDir: *data, DatabaseURL: *dsn})
 	if err != nil {
 		return failf(stderr, "open store: %v", err)
 	}
@@ -431,6 +512,7 @@ func userSetDisabled(disable bool, args []string, stdout, stderr io.Writer) int 
 	fs := flag.NewFlagSet("notebook user "+verb, flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	data := dataFlag(fs)
+	dsn := config.AddDBFlag(fs)
 	username := fs.String("username", "", "account name")
 	if err := fs.Parse(args); err != nil {
 		return parseExit(err)
@@ -439,7 +521,7 @@ func userSetDisabled(disable bool, args []string, stdout, stderr io.Writer) int 
 	if err != nil {
 		return failf(stderr, "%v", err)
 	}
-	db, err := openStore(*data)
+	db, err := openStore(config.Config{DataDir: *data, DatabaseURL: *dsn})
 	if err != nil {
 		return failf(stderr, "open store: %v", err)
 	}
@@ -479,30 +561,34 @@ func reindexCmd(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("notebook reindex", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	data := dataFlag(fs)
+	dsn := config.AddDBFlag(fs)
 	dryRun := fs.Bool("dry-run", false, "report changes without writing them")
 	if err := fs.Parse(args); err != nil {
 		return parseExit(err)
 	}
 	ctx := context.Background()
+	// A pending restore is an interrupted write to the data directory and the
+	// database; finish it before either dry-run or a real reindex reads them.
+	if err := ensureNoPendingRestore(ctx, config.Config{DataDir: *data, DatabaseURL: *dsn}); err != nil {
+		return failf(stderr, "%v", err)
+	}
 	var db *store.DB
 	if *dryRun {
-		// A dry run must not create anything: no data directory, no database, no
-		// lock file. When an index already exists it is opened read-only so the
-		// report can show the real update/delete split; without one, the tree is
-		// scanned alone and every note counts as an insert.
-		dbPath := filepath.Join(*data, "notebook.db")
-		if _, statErr := os.Stat(dbPath); statErr == nil {
-			readOnly, err := store.OpenReadOnly(dbPath)
-			if err != nil {
-				return failf(stderr, "open store read-only: %v", err)
-			}
-			defer readOnly.Close()
-			db = readOnly
-		} else if !errors.Is(statErr, os.ErrNotExist) {
-			return failf(stderr, "stat store: %v", statErr)
+		// A dry run must not write anything to the database or the data
+		// directory, so it opens the store without migrating and never takes
+		// the data-directory lock (which creates a lock file). The database
+		// must already be migrated; there is no schema to create in dry-run.
+		if strings.TrimSpace(*dsn) == "" {
+			return failf(stderr, "database URL required: pass -db or set NOTEBOOK_DATABASE_URL")
 		}
+		opened, err := store.Open(*dsn)
+		if err != nil {
+			return failf(stderr, "open store: %v", err)
+		}
+		defer opened.Close()
+		db = opened
 	} else {
-		h, err := openStore(*data)
+		h, err := openStore(config.Config{DataDir: *data, DatabaseURL: *dsn})
 		if err != nil {
 			return failf(stderr, "open store: %v", err)
 		}
@@ -517,8 +603,8 @@ func reindexCmd(args []string, stdout, stderr io.Writer) int {
 	if *dryRun {
 		prefix = "dry-run "
 	}
-	fmt.Fprintf(stdout, "%sscanned=%d inserted=%d updated=%d deleted=%d skipped=%d trashed=%d misplaced=%d\n",
-		prefix, st.Scanned, st.Inserted, st.Updated, st.Deleted, st.SkippedInvalid, st.Trashed, st.Misplaced)
+	fmt.Fprintf(stdout, "%sscanned=%d inserted=%d updated=%d deleted=%d skipped=%d trashed=%d misplaced=%d kept-tagged=%d\n",
+		prefix, st.Scanned, st.Inserted, st.Updated, st.Deleted, st.SkippedInvalid, st.Trashed, st.Misplaced, st.KeptTagged)
 	return 0
 }
 
@@ -526,20 +612,30 @@ func backupCmd(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("notebook backup", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	data := dataFlag(fs)
+	dsn := config.AddDBFlag(fs)
 	now := fs.Bool("now", true, "take a snapshot immediately (the only mode today)")
 	offsite := fs.String("offsite", "", "copy the snapshot to this directory")
 	if err := fs.Parse(args); err != nil {
 		return parseExit(err)
 	}
 	_ = now // an immediate snapshot is the only mode v1 has
-	// VACUUM INTO reads the live database; holding the lock keeps a serve from
-	// writing into the file at the same time.
-	lock, err := datalock.Acquire(*data)
+	dumpTool, restoreTool, psqlTool := config.ToolPaths()
+	cfg := config.Config{
+		DataDir:       *data,
+		DatabaseURL:   *dsn,
+		PGDumpPath:    dumpTool,
+		PGRestorePath: restoreTool,
+		PSQLPath:      psqlTool,
+	}
+	// pg_dump reads a consistent snapshot of the live database; holding the
+	// data-directory lock keeps a serve from writing notes into the tree at the
+	// same time. acquireDataLock also closes the pending-restore check/acquire
+	// race by re-checking under the lock.
+	lock, err := acquireDataLock(context.Background(), cfg)
 	if err != nil {
 		return failf(stderr, "%v", err)
 	}
 	defer lock.Close()
-	cfg := config.Config{DataDir: *data}
 	snap, err := backup.Create(context.Background(), cfg)
 	if err != nil {
 		return failf(stderr, "%v", err)
@@ -555,10 +651,14 @@ func backupCmd(args []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
+// restoreWithOptions is a test seam for the restore command's retry loop.
+var restoreWithOptions = backup.RestoreWithOptions
+
 func restoreCmd(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("notebook restore", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	data := dataFlag(fs)
+	dsn := config.AddDBFlag(fs)
 	from := fs.String("from", "", "snapshot directory to restore")
 	force := fs.Bool("force", false, "replace a non-empty data directory")
 	// The flag package stops at the first positional, which would leave
@@ -586,9 +686,29 @@ func restoreCmd(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "notebook: restore needs a snapshot path")
 		return 2
 	}
-	cfg := config.Config{DataDir: *data}
-	if err := backup.RestoreWithOptions(context.Background(), cfg, snap, backup.RestoreOptions{Force: *force}); err != nil {
-		return failf(stderr, "%v", err)
+	dumpTool, restoreTool, psqlTool := config.ToolPaths()
+	cfg := config.Config{
+		DataDir:       *data,
+		DatabaseURL:   *dsn,
+		PGDumpPath:    dumpTool,
+		PGRestorePath: restoreTool,
+		PSQLPath:      psqlTool,
+	}
+	for {
+		if err := ensureNoPendingRestore(context.Background(), cfg); err != nil {
+			return failf(stderr, "%v", err)
+		}
+		err := restoreWithOptions(context.Background(), cfg, snap, backup.RestoreOptions{Force: *force})
+		if errors.Is(err, backup.ErrPendingRestore) {
+			// A restore crashed and released its lock between the pending
+			// check above and RestoreWithOptions taking the lock. Recover it
+			// and try this restore again.
+			continue
+		}
+		if err != nil {
+			return failf(stderr, "%v", err)
+		}
+		break
 	}
 	fmt.Fprintf(stdout, "restored %s from %s\n", *data, snap)
 	return 0
@@ -598,6 +718,7 @@ func purgeCmd(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("notebook purge", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	data := dataFlag(fs)
+	dsn := config.AddDBFlag(fs)
 	days := fs.Int("older-than", 30, "purge trash deleted at least this many days ago")
 	if err := fs.Parse(args); err != nil {
 		return parseExit(err)
@@ -606,12 +727,13 @@ func purgeCmd(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "notebook: -older-than must be zero or more")
 		return 2
 	}
-	lock, err := datalock.Acquire(*data)
+	cfg := config.Config{DataDir: *data, DatabaseURL: *dsn}
+	lock, err := acquireDataLock(context.Background(), cfg)
 	if err != nil {
 		return failf(stderr, "%v", err)
 	}
 	defer lock.Close()
-	st, err := backup.Purge(context.Background(), config.Config{DataDir: *data}, time.Duration(*days)*24*time.Hour)
+	st, err := backup.Purge(context.Background(), cfg, time.Duration(*days)*24*time.Hour)
 	if err != nil {
 		return failf(stderr, "%v", err)
 	}
@@ -623,6 +745,7 @@ func renderCmd(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("notebook render", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	data := dataFlag(fs)
+	dsn := config.AddDBFlag(fs)
 	stale := fs.Bool("stale", false, "queue notes whose artifact is not for the current revision")
 	all := fs.Bool("all", false, "queue every live note")
 	if err := fs.Parse(args); err != nil {
@@ -632,7 +755,7 @@ func renderCmd(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "notebook: render needs -stale or -all")
 		return 2
 	}
-	db, err := openStore(*data)
+	db, err := openStore(config.Config{DataDir: *data, DatabaseURL: *dsn})
 	if err != nil {
 		return failf(stderr, "open store: %v", err)
 	}
@@ -649,6 +772,59 @@ func renderCmd(args []string, stdout, stderr io.Writer) int {
 	}
 	fmt.Fprintf(stdout, "queued=%d\n", n)
 	return 0
+}
+
+func migrateSQLiteCmd(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("notebook migrate-sqlite", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	data := dataFlag(fs)
+	dsn := config.AddDBFlag(fs)
+	if err := fs.Parse(args); err != nil {
+		return parseExit(err)
+	}
+	if strings.TrimSpace(*dsn) == "" {
+		return failf(stderr, "database URL required: pass -db or set NOTEBOOK_DATABASE_URL")
+	}
+	cfg := config.Config{DataDir: *data, DatabaseURL: *dsn}
+	lock, err := acquireDataLock(context.Background(), cfg)
+	if err != nil {
+		return failf(stderr, "%v", err)
+	}
+	defer lock.Close()
+	summary, err := migrate.Run(context.Background(), cfg)
+	if summary.Tables != nil {
+		printMigrateSummary(stdout, summary)
+	}
+	if err != nil {
+		return failf(stderr, "migrate-sqlite: %v", err)
+	}
+	return 0
+}
+
+func printMigrateSummary(w io.Writer, s migrate.Summary) {
+	names := make([]string, 0, len(s.Tables))
+	for name := range s.Tables {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	parts := make([]string, 0, len(names))
+	for _, name := range names {
+		parts = append(parts, fmt.Sprintf("%s=%d", name, s.Tables[name]))
+	}
+	fmt.Fprintf(w, "tables: %s\n", strings.Join(parts, " "))
+	fmt.Fprintf(w, "associations=%d ignored_unknown=%d ignored_foreign=%d file_only=%d dropped_db_only=%d missing_note_files=%d stripped_files=%d\n",
+		s.Associations, s.IgnoredUnknown, s.IgnoredForeign, s.FileOnly, len(s.DroppedDBOnly), len(s.MissingNoteFiles), s.StrippedFiles)
+	for _, link := range s.DroppedDBOnly {
+		fmt.Fprintf(w, "dropped: user=%s note=%s tag=%s\n", link.UserID, link.NoteID, link.TagID)
+	}
+	for _, id := range s.MissingNoteFiles {
+		fmt.Fprintf(w, "missing_note: %s\n", id)
+	}
+	archive := s.ArchivedDB
+	if archive == "" {
+		archive = "-"
+	}
+	fmt.Fprintf(w, "archive: %s\n", archive)
 }
 
 // splitPositionals separates flag arguments from positional ones so a command

@@ -6,7 +6,6 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -187,60 +186,40 @@ func TestDeletedAtWrittenAsNullAndSetRoundTrips(t *testing.T) {
 }
 
 func TestTagFrontMatter(t *testing.T) {
-	// Legacy documents without tagIds keep parsing and never gain a tagIds key
-	// merely by being re-encoded.
+	// Legacy documents with or without tagIds keep parsing, tagIds is ignored
+	// (even when malformed) and re-encoding never writes it.
 	for _, raw := range []string{
 		"---\nid: 01J\nowner: u1\ntitle: old\nrevision: 2\n---\nlegacy body\n",
 		"---\nid: 01J\nowner: u1\ntitle: old\ntagIds: null\n---\nlegacy body\n",
+		"---\nid: 01J\nowner: u1\ntitle: old\ntagIds: [a, b]\n---\nlegacy body\n",
+		"---\nid: 01J\nowner: u1\ntitle: old\ntagIds: 5\n---\nlegacy body\n",
+		"---\nid: 01J\nowner: u1\ntitle: old\ntagIds:\n  - id: 01J\n---\nlegacy body\n",
 	} {
 		d, err := note.Parse([]byte(raw))
 		if err != nil {
-			t.Fatalf("legacy parse: %v", err)
+			t.Fatalf("legacy parse %q: %v", raw, err)
 		}
-		if len(d.Front.TagIDs) != 0 {
-			t.Fatalf("legacy tagIds = %v, want empty", d.Front.TagIDs)
+		if d.Front.ID != "01J" || d.Front.Owner != "u1" || d.Body != "legacy body\n" {
+			t.Fatalf("legacy parse lost content: %+v %q", d.Front, d.Body)
 		}
 		encoded := mustEncode(t, d)
 		if bytes.Contains(encoded, []byte("tagIds")) {
-			t.Fatalf("legacy document gained tagIds:\n%s", encoded)
+			t.Fatalf("encoded document has tagIds:\n%s", encoded)
 		}
 	}
 
-	// Two IDs round-trip in order and leave the body byte-for-byte intact.
+	// A fresh document never carries tagIds and its body stays intact.
 	body := "# 标题\n\n正文 --- 保持\n"
-	ids := []string{testID, "01J2K3M4N5P6Q7R8S9T0V1W2X4"}
-	in := docWith(body)
-	in.Front.TagIDs = ids
-	b := mustEncode(t, in)
-	if !bytes.Contains(b, []byte("tagIds:")) {
-		t.Fatalf("missing tagIds key:\n%s", b)
-	}
-	for _, id := range ids {
-		if !bytes.Contains(b, []byte(id)) {
-			t.Fatalf("missing tag id %q in:\n%s", id, b)
-		}
+	b := mustEncode(t, docWith(body))
+	if bytes.Contains(b, []byte("tagIds")) {
+		t.Fatalf("encoded document has tagIds:\n%s", b)
 	}
 	out, err := note.Parse(b)
 	if err != nil {
 		t.Fatalf("Parse: %v", err)
 	}
-	if !slices.Equal(out.Front.TagIDs, ids) {
-		t.Fatalf("tagIds = %v, want %v", out.Front.TagIDs, ids)
-	}
 	if out.Body != body {
 		t.Fatalf("body = %q, want %q", out.Body, body)
-	}
-
-	for _, raw := range []string{
-		"---\nid: x\nowner: u1\ntagIds: 01J\n---\n",
-		"---\nid: x\nowner: u1\ntagIds:\n  - id: 01J\n---\n",
-		"---\nid: x\nowner: u1\ntagIds:\n  - 123\n---\n",
-		"---\nid: x\nowner: u1\ntagIds:\n  - true\n---\n",
-		"---\nid: x\nowner: u1\ntagIds:\n  - null\n---\n",
-	} {
-		if _, err := note.Parse([]byte(raw)); !errors.Is(err, note.ErrInvalidFrontMatter) {
-			t.Fatalf("malformed tagIds %q: err = %v, want ErrInvalidFrontMatter", raw, err)
-		}
 	}
 }
 

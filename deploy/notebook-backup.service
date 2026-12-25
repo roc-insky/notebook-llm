@@ -6,6 +6,9 @@ After=notebook.service
 
 [Service]
 Type=oneshot
+# notebook backup needs the same database URL and PG client tools as the
+# server; the env file sits outside the data directory that restore replaces.
+EnvironmentFile=/home/ubuntu/.config/notebook/env
 ExecStart=/opt/notebook/notebook-backup.sh
 # The snapshot is small but touches the whole tree; do not compete with use.
 Nice=10

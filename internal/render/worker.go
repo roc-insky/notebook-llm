@@ -67,9 +67,9 @@ const (
 // in-memory channel only wakes Run early, which is why Enqueue may drop a
 // wakeup without losing work.
 //
-// One goroutine is deliberate: there is a single process and a single SQLite
-// connection, so parallelism would only serialise in the database driver while
-// complicating the claim/write-back protocol.
+// One goroutine is deliberate: there is a single process, so parallelism would
+// only add contention in the database while complicating the claim/write-back
+// protocol.
 type Worker struct {
 	db      *store.DB
 	mm      MermaidRenderer

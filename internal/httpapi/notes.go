@@ -1,13 +1,18 @@
 package httpapi
 
 // Note routes. The invariant, stated once and enforced everywhere below:
-// note.md is the truth and the SQLite row is a disposable index.
+// note.md is the truth and the PostgreSQL row is a disposable index.
 //
 // Every mutation therefore writes the file first — note.WriteAtomic is the
 // single commit point and the caller bumps Revision and UpdatedAt before
 // calling it — and only then upserts the derived row from the document that
-// was actually written. An index failure is logged, never returned: the write
-// already succeeded, and "notebook reindex" rebuilds the row from the file.
+// was actually written. For a write without tagIds, an index failure is logged
+// and never returned: the write already succeeded, and "notebook reindex"
+// rebuilds the row from the file. A write that explicitly sets tagIds treats
+// the note row and its note_tags links as one commit: if that index write
+// fails, the response is 500 rather than a success whose tags were not
+// recorded. Tag catalog rows and note_tags links are authoritative database
+// data, not file-derived; note.md carries content only.
 
 import (
 	"context"
@@ -182,13 +187,12 @@ func (s *Server) createNote(w http.ResponseWriter, r *http.Request, u auth.User)
 			CreatedAt: now,
 			UpdatedAt: now,
 			Revision:  1,
-			TagIDs:    tagIDs,
 		},
 		Body: body,
 	}
 
 	if req.TagIDs.set {
-		if !s.confirmTagExposure(w, r, u.ID, exposureOperationCreate, "", 0, doc, tagIDs) {
+		if !s.confirmTagExposure(w, r, u.ID, exposureOperationCreate, "", 0, doc, tagIDs, tagIDs) {
 			return
 		}
 	}
@@ -199,8 +203,26 @@ func (s *Server) createNote(w http.ResponseWriter, r *http.Request, u auth.User)
 		writeError(w, http.StatusInternalServerError, "internal_error", "internal error")
 		return
 	}
-	s.indexNote(r.Context(), written)
-	s.writeNoteMutationResponse(w, r, http.StatusCreated, written)
+	indexTags := tagIDs
+	if !req.TagIDs.set {
+		indexTags = nil
+	}
+	if err := s.indexNote(r.Context(), written, indexTags); err != nil {
+		if req.TagIDs.set {
+			// A tag-bearing create must not report success with no stored
+			// links. The file was written; remove the fresh directory on a
+			// best-effort basis so the failed create leaves nothing behind.
+			if rmErr := os.RemoveAll(filepath.Dir(path)); rmErr != nil {
+				slog.Error("remove new note after index failure", "note", id, "user", u.ID, "error", rmErr)
+			}
+			slog.Error("index new note with tags", "note", id, "user", u.ID, "error", err)
+			writeError(w, http.StatusInternalServerError, "internal_error", "internal error")
+			return
+		}
+		slog.Error("note index update failed; reindex rebuilds it",
+			"note", id, "revision", written.Front.Revision, "error", err)
+	}
+	s.writeNoteMutationResponse(w, r, http.StatusCreated, written, tagIDs)
 }
 
 func (s *Server) listNotes(w http.ResponseWriter, r *http.Request, u auth.User) {
@@ -314,29 +336,28 @@ func (s *Server) updateNote(w http.ResponseWriter, r *http.Request, u auth.User)
 		return
 	}
 
-	nextTagIDs := doc.Front.TagIDs
+	existingTagIDs, err := s.db.NoteTagIDs(r.Context(), u.ID, doc.Front.ID)
+	if err != nil {
+		slog.Error("resolve existing note tags", "note", doc.Front.ID, "error", err)
+		writeError(w, http.StatusInternalServerError, "internal_error", "internal error")
+		return
+	}
+	nextTagIDs := existingTagIDs
 	if req.TagIDs.set {
 		nextTagIDs, err = s.validateTagIDs(r.Context(), u.ID, req.TagIDs.ids)
 		if err != nil {
 			writeTagIDsError(w, err)
 			return
 		}
-	} else {
-		nextTagIDs, err = s.liveTagIDs(r.Context(), u.ID, doc.Front.TagIDs)
-		if err != nil {
-			slog.Error("resolve existing note tags", "note", doc.Front.ID, "error", err)
-			writeError(w, http.StatusInternalServerError, "internal_error", "internal error")
-			return
-		}
 	}
 
-	existingTagIDs := make(map[string]struct{}, len(doc.Front.TagIDs))
-	for _, tagID := range doc.Front.TagIDs {
-		existingTagIDs[tagID] = struct{}{}
+	existingSet := make(map[string]struct{}, len(existingTagIDs))
+	for _, tagID := range existingTagIDs {
+		existingSet[tagID] = struct{}{}
 	}
 	addedTagIDs := make([]string, 0, len(nextTagIDs))
 	for _, tagID := range nextTagIDs {
-		if _, ok := existingTagIDs[tagID]; !ok {
+		if _, ok := existingSet[tagID]; !ok {
 			addedTagIDs = append(addedTagIDs, tagID)
 		}
 	}
@@ -346,11 +367,10 @@ func (s *Server) updateNote(w http.ResponseWriter, r *http.Request, u auth.User)
 	next.Front.Title = title
 	next.Front.Revision = current + 1
 	next.Front.UpdatedAt = now
-	next.Front.TagIDs = nextTagIDs
 	next.Body = body
 
 	if req.TagIDs.set {
-		if !s.confirmTagExposure(w, r, u.ID, exposureOperationUpdate, doc.Front.ID, current, next, addedTagIDs) {
+		if !s.confirmTagExposure(w, r, u.ID, exposureOperationUpdate, doc.Front.ID, current, next, nextTagIDs, addedTagIDs) {
 			return
 		}
 	}
@@ -372,8 +392,24 @@ func (s *Server) updateNote(w http.ResponseWriter, r *http.Request, u auth.User)
 		writeError(w, http.StatusInternalServerError, "internal_error", "internal error")
 		return
 	}
-	s.indexNote(r.Context(), written)
-	s.writeNoteMutationResponse(w, r, http.StatusOK, written)
+	indexTags := nextTagIDs
+	if !req.TagIDs.set {
+		indexTags = nil
+	}
+	if err := s.indexNote(r.Context(), written, indexTags); err != nil {
+		if req.TagIDs.set {
+			// Links rolled back with the failed transaction while the file
+			// carries the new revision. Report the failure instead of a
+			// success the database did not record; the client can refresh
+			// and retry.
+			slog.Error("index updated note with tags", "note", doc.Front.ID, "error", err)
+			writeError(w, http.StatusInternalServerError, "internal_error", "internal error")
+			return
+		}
+		slog.Error("note index update failed; reindex rebuilds it",
+			"note", doc.Front.ID, "revision", written.Front.Revision, "error", err)
+	}
+	s.writeNoteMutationResponse(w, r, http.StatusOK, written, nextTagIDs)
 }
 
 func (s *Server) deleteNote(w http.ResponseWriter, r *http.Request, u auth.User) {
@@ -407,7 +443,10 @@ func (s *Server) deleteNote(w http.ResponseWriter, r *http.Request, u auth.User)
 		writeError(w, http.StatusInternalServerError, "internal_error", "internal error")
 		return
 	}
-	s.indexNote(r.Context(), written)
+	if err := s.indexNote(r.Context(), written, nil); err != nil {
+		slog.Error("note index update failed; reindex rebuilds it",
+			"note", doc.Front.ID, "revision", written.Front.Revision, "error", err)
+	}
 
 	// The front matter is now self-describing (it carries deletedAt), so the
 	// whole directory can move. The move is last on purpose: if it fails the
@@ -589,7 +628,11 @@ func (s *Server) handleRestore(w http.ResponseWriter, r *http.Request) {
 	// A restored note with saved tags that have live collection links becomes
 	// publicly readable again. Confirm before moving the trash directory, so a
 	// rejected restore leaves the note in place.
-	if !s.confirmTagExposure(w, r, u.ID, exposureOperationRestore, id, doc.Front.Revision, next, doc.Front.TagIDs) {
+	restoreTagIDs := []string{}
+	if rowErr == nil && len(row.TagIDs) > 0 {
+		restoreTagIDs = row.TagIDs
+	}
+	if !s.confirmTagExposure(w, r, u.ID, exposureOperationRestore, id, doc.Front.Revision, next, restoreTagIDs, restoreTagIDs) {
 		return
 	}
 
@@ -621,8 +664,11 @@ func (s *Server) handleRestore(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "internal_error", "internal error")
 		return
 	}
-	s.indexNote(r.Context(), written)
-	s.writeNoteMutationResponse(w, r, http.StatusCreated, written)
+	if err := s.indexNote(r.Context(), written, nil); err != nil {
+		slog.Error("note index update failed; reindex rebuilds it",
+			"note", doc.Front.ID, "revision", written.Front.Revision, "error", err)
+	}
+	s.writeNoteMutationResponse(w, r, http.StatusCreated, written, restoreTagIDs)
 }
 
 // handleFork serves POST /api/notes/{id}/fork. It deliberately takes no revision
@@ -687,8 +733,11 @@ func (s *Server) handleFork(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "internal_error", "internal error")
 		return
 	}
-	s.indexNote(r.Context(), written)
-	s.writeNoteMutationResponse(w, r, http.StatusCreated, written)
+	if err := s.indexNote(r.Context(), written, nil); err != nil {
+		slog.Error("note index update failed; reindex rebuilds it",
+			"note", newID, "revision", written.Front.Revision, "error", err)
+	}
+	s.writeNoteMutationResponse(w, r, http.StatusCreated, written, nil)
 }
 
 // noteLockKey returns the canonical ULID in the request path, if any. The lock
@@ -796,18 +845,19 @@ func (s *Server) notePath(w http.ResponseWriter, ownerID, id string) (string, bo
 	return filepath.Join(dir, noteFileName), true
 }
 
-// indexNote upserts the row derived from doc. It is best effort on purpose: the
-// file is the truth, so a failed index write costs a stale row until reindex,
-// not the user's content.
-func (s *Server) indexNote(ctx context.Context, doc note.Doc) {
+// indexNote upserts the row derived from doc. tagIDs == nil calls UpsertNote,
+// which leaves note_tags untouched; a non-nil slice (including an empty one)
+// replaces the link set atomically with the row. The returned error is left to
+// the caller: a tag-bearing write must surface it, best-effort callers log it.
+func (s *Server) indexNote(ctx context.Context, doc note.Doc, tagIDs []string) error {
 	if s.db == nil {
-		return
+		return nil
 	}
 	// Do not let a client disconnect cancel the index write after the file has
 	// already been committed; otherwise a dropped request leaves a fine file
 	// and a missing row for no reason.
 	ctx = context.WithoutCancel(ctx)
-	err := s.db.UpsertNote(ctx, store.Note{
+	n := store.Note{
 		ID:        doc.Front.ID,
 		UserID:    doc.Front.Owner,
 		Title:     doc.Front.Title,
@@ -820,18 +870,22 @@ func (s *Server) indexNote(ctx context.Context, doc note.Doc) {
 		DeletedAt:  doc.Front.DeletedAt,
 		SizeBytes:  int64(len(doc.Body)),
 		HasMermaid: mdtext.HasMermaid(doc.Body),
-		TagIDs:     doc.Front.TagIDs,
-	})
+	}
+	var err error
+	if tagIDs == nil {
+		err = s.db.UpsertNote(ctx, n)
+	} else {
+		err = s.db.UpsertNoteWithTags(ctx, n, tagIDs)
+	}
 	if err != nil {
-		slog.Error("note index update failed; reindex rebuilds it",
-			"note", doc.Front.ID, "revision", doc.Front.Revision, "error", err)
-		return
+		return err
 	}
 	if s.queue != nil && doc.Front.DeletedAt == nil {
 		// Wake the worker now instead of waiting for its next poll. The database
 		// is the queue, so a dropped wakeup loses nothing.
 		s.queue.Enqueue(render.Job{NoteID: doc.Front.ID, UserID: doc.Front.Owner, Revision: doc.Front.Revision})
 	}
+	return nil
 }
 
 // decodeNoteRequest decodes exactly one JSON object into dst. An oversized
@@ -1021,10 +1075,14 @@ func newNotePayload(doc note.Doc, tagIDs, sharedTagIDs []string) notePayload {
 	}
 }
 
-// writeNoteResponse resolves the note's live tag IDs before writing its JSON
-// payload, so stale IDs left in old files are never returned.
+// writeNoteResponse reads the note's tag IDs from note_tags before writing its
+// JSON payload.
 func (s *Server) writeNoteResponse(w http.ResponseWriter, r *http.Request, status int, doc note.Doc) {
-	tagIDs, err := s.liveTagIDs(r.Context(), doc.Front.Owner, doc.Front.TagIDs)
+	if s.db == nil {
+		writeError(w, http.StatusInternalServerError, "internal_error", "internal error")
+		return
+	}
+	tagIDs, err := s.db.NoteTagIDs(r.Context(), doc.Front.Owner, doc.Front.ID)
 	if err != nil {
 		slog.Error("resolve note tags", "note", doc.Front.ID, "error", err)
 		writeError(w, http.StatusInternalServerError, "internal_error", "internal error")
@@ -1042,16 +1100,20 @@ func (s *Server) writeNoteResponse(w http.ResponseWriter, r *http.Request, statu
 // writeNoteMutationResponse writes the response after a note file has already
 // been committed atomically by create, update, restore, or fork. Tag IDs and
 // shared IDs are informational: a lookup failure must not turn a committed
-// mutation into a misleading 500. The fallback never exposes raw front-matter
-// IDs because a stale ID may no longer exist for this owner.
-func (s *Server) writeNoteMutationResponse(w http.ResponseWriter, r *http.Request, status int, doc note.Doc) {
-	tagIDs := []string{}
+// mutation into a misleading 500. Tag IDs fall back to the tags the caller
+// committed; shared IDs fall back to an empty slice.
+func (s *Server) writeNoteMutationResponse(w http.ResponseWriter, r *http.Request, status int, doc note.Doc, knownTagIDs []string) {
+	// The caller knows the tags it just committed, so a post-write lookup
+	// failure must not erase them from the response.
+	tagIDs := append([]string{}, knownTagIDs...)
 	sharedTagIDs := []string{}
-	resolvedTagIDs, err := s.liveTagIDs(r.Context(), doc.Front.Owner, doc.Front.TagIDs)
-	if err != nil {
-		slog.Error("resolve note tags after write", "note", doc.Front.ID, "error", err)
-	} else {
-		tagIDs = resolvedTagIDs
+	if s.db != nil {
+		resolvedTagIDs, err := noteTagIDsAfterWrite(r.Context(), s.db, doc.Front.Owner, doc.Front.ID)
+		if err != nil {
+			slog.Error("resolve note tags after write", "note", doc.Front.ID, "error", err)
+		} else {
+			tagIDs = resolvedTagIDs
+		}
 		resolvedSharedTagIDs, err := s.sharedTagIDs(r.Context(), doc.Front.Owner, tagIDs, time.Now().UTC())
 		if err != nil {
 			slog.Error("resolve shared note tags after write", "note", doc.Front.ID, "error", err)
@@ -1060,6 +1122,11 @@ func (s *Server) writeNoteMutationResponse(w http.ResponseWriter, r *http.Reques
 		}
 	}
 	writeNoteJSON(w, status, newNotePayload(doc, tagIDs, sharedTagIDs))
+}
+
+// noteTagIDsAfterWrite is a test seam for the post-write tag lookup.
+var noteTagIDsAfterWrite = func(ctx context.Context, db *store.DB, userID, noteID string) ([]string, error) {
+	return db.NoteTagIDs(ctx, userID, noteID)
 }
 
 // sharedTagIDs returns the live tags among tagIDs that currently have at least

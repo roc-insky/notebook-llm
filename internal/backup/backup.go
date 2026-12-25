@@ -1,7 +1,8 @@
-// Package backup creates and restores portable snapshots of a notebook data
-// directory. A snapshot is self-describing: SQLite's own VACUUM INTO for the
-// index, a zstd tar of the note tree, and a manifest with sizes and SHA-256
-// digests. Restore verifies every digest before touching live data.
+// Package backup creates and restores portable snapshots of a notebook
+// deployment. A snapshot is self-describing: a pg_dump custom-format archive
+// of the relational database, a zstd tar of the note tree, and a manifest with
+// sizes and SHA-256 digests. Restore verifies every digest before touching
+// live data.
 package backup
 
 import (
@@ -13,11 +14,17 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
+
+	"github.com/jackc/pgx/v5"
 
 	"notebook/internal/config"
 	"notebook/internal/note"
@@ -25,9 +32,13 @@ import (
 )
 
 const (
-	dbMemberName    = "notebook.db"
+	dbMemberName    = "notebook.dump"
 	notesMemberName = "notes.tar.zst"
 	manifestName    = "manifest.json"
+
+	// manifestFormatVersion is the snapshot layout this binary reads and
+	// writes. Version 1 held a SQLite notebook.db and is refused on restore.
+	manifestFormatVersion = 2
 
 	// Retention keeps the newest snapshots. Lead ruling D overrides the
 	// design's 30 copies: a daily backup with two weeks of history.
@@ -41,6 +52,11 @@ var Version = "dev"
 // nowFunc is time.Now, replaced in tests that need several snapshots to share
 // one second and therefore exercise the numeric-suffix naming.
 var nowFunc = time.Now
+
+// snapshotPublishHook, when non-nil, runs after the staging directory is
+// fsynced and before it is renamed to its final timestamp name. Tests use it
+// to inject failures and to observe that the final name does not exist yet.
+var snapshotPublishHook func(stagingDir string) error
 
 // Member describes one file inside a snapshot.
 type Member struct {
@@ -59,10 +75,12 @@ type Counts struct {
 // snapshot to its digest; restore refuses to unpack a file whose digest does
 // not match.
 type Manifest struct {
-	CreatedAt   time.Time         `json:"createdAt"`
-	ToolVersion string            `json:"toolVersion"`
-	Counts      Counts            `json:"counts"`
-	Members     map[string]Member `json:"members"`
+	FormatVersion int               `json:"formatVersion"`
+	SchemaVersion int               `json:"schemaVersion"`
+	CreatedAt     time.Time         `json:"createdAt"`
+	ToolVersion   string            `json:"toolVersion"`
+	Counts        Counts            `json:"counts"`
+	Members       map[string]Member `json:"members"`
 }
 
 // Snapshot is one completed backup on disk.
@@ -73,79 +91,118 @@ type Snapshot struct {
 }
 
 // Create writes a snapshot under <data>/backups/<UTC timestamp>/ and returns
-// it. The database member is produced by VACUUM INTO, so committed rows still
-// in the WAL are included. Older local snapshots beyond the retention count
-// are pruned only after the new snapshot is fully written and synced.
+// it. The database member is a pg_dump custom-format archive of the whole
+// database (or of the single schema named by the DSN's search_path, which is
+// how tests isolate themselves). Older local snapshots beyond the retention
+// count are pruned only after the new snapshot is fully written and synced.
 func Create(ctx context.Context, cfg config.Config) (Snapshot, error) {
 	if strings.TrimSpace(cfg.DataDir) == "" {
 		return Snapshot{}, errors.New("backup: empty data directory")
+	}
+	if strings.TrimSpace(cfg.DatabaseURL) == "" {
+		return Snapshot{}, errors.New("backup: database URL required")
 	}
 	dataDir, err := filepath.Abs(cfg.DataDir)
 	if err != nil {
 		return Snapshot{}, fmt.Errorf("backup: resolve data dir: %w", err)
 	}
-	dbPath := filepath.Join(dataDir, dbMemberName)
-	if _, err := os.Stat(dbPath); err != nil {
-		return Snapshot{}, fmt.Errorf("backup: database %s: %w", dbPath, err)
-	}
+	dumpTool := toolPath(cfg.PGDumpPath, "pg_dump")
 
-	createdAt := nowFunc().UTC().Truncate(time.Second)
-	snapshotDir, err := newSnapshotDir(dataDir, createdAt)
-	if err != nil {
-		return Snapshot{}, err
-	}
-	cleanup := true
-	defer func() {
-		if cleanup {
-			_ = os.RemoveAll(snapshotDir)
-		}
-	}()
-
-	db, err := store.Open(dbPath)
+	db, err := store.Open(cfg.DatabaseURL)
 	if err != nil {
 		return Snapshot{}, fmt.Errorf("backup: open database: %w", err)
+	}
+	if err := db.Migrate(); err != nil {
+		_ = db.Close()
+		return Snapshot{}, fmt.Errorf("backup: migrate database: %w", err)
+	}
+	serverMajor, err := db.ServerMajorVersion(ctx)
+	if err != nil {
+		_ = db.Close()
+		return Snapshot{}, fmt.Errorf("backup: read server version: %w", err)
+	}
+	if err := checkToolVersion(ctx, dumpTool, serverMajor); err != nil {
+		_ = db.Close()
+		return Snapshot{}, fmt.Errorf("backup: pg_dump: %w", err)
 	}
 	live, trashed, err := db.CountNoteRows(ctx)
 	if err != nil {
 		_ = db.Close()
 		return Snapshot{}, fmt.Errorf("backup: count notes: %w", err)
 	}
-	vacuumErr := db.VacuumInto(ctx, filepath.Join(snapshotDir, dbMemberName))
-	closeErr := db.Close()
-	if vacuumErr != nil {
-		return Snapshot{}, vacuumErr
-	}
-	if closeErr != nil {
-		return Snapshot{}, fmt.Errorf("backup: close database: %w", closeErr)
+	if err := db.Close(); err != nil {
+		return Snapshot{}, fmt.Errorf("backup: close database: %w", err)
 	}
 
-	notesMember := filepath.Join(snapshotDir, notesMemberName)
+	createdAt := nowFunc().UTC().Truncate(time.Second)
+	backupsDir := filepath.Join(dataDir, "backups")
+	if err := os.MkdirAll(backupsDir, 0o700); err != nil {
+		return Snapshot{}, fmt.Errorf("backup: create backups dir: %w", err)
+	}
+	stagingDir, err := os.MkdirTemp(backupsDir, ".staging-")
+	if err != nil {
+		return Snapshot{}, fmt.Errorf("backup: create staging dir: %w", err)
+	}
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.RemoveAll(stagingDir)
+		}
+	}()
+
+	if err := runPGDump(ctx, cfg.DatabaseURL, dumpTool, filepath.Join(stagingDir, dbMemberName)); err != nil {
+		return Snapshot{}, fmt.Errorf("backup: pg_dump: %w", err)
+	}
+
+	notesMember := filepath.Join(stagingDir, notesMemberName)
 	if err := writeNotesArchive(ctx, filepath.Join(dataDir, "notes"), notesMember); err != nil {
 		return Snapshot{}, err
 	}
 
 	members := make(map[string]Member, 2)
 	for _, name := range []string{dbMemberName, notesMemberName} {
-		m, err := describeMember(filepath.Join(snapshotDir, name))
+		path := filepath.Join(stagingDir, name)
+		if err := syncFile(path); err != nil {
+			return Snapshot{}, fmt.Errorf("backup: sync %s: %w", name, err)
+		}
+		m, err := describeMember(path)
 		if err != nil {
 			return Snapshot{}, err
 		}
 		members[name] = m
 	}
 	manifest := Manifest{
-		CreatedAt:   createdAt,
-		ToolVersion: Version,
-		Counts:      Counts{Notes: live, Trashed: trashed},
-		Members:     members,
+		FormatVersion: manifestFormatVersion,
+		SchemaVersion: store.SchemaVersion,
+		CreatedAt:     createdAt,
+		ToolVersion:   Version,
+		Counts:        Counts{Notes: live, Trashed: trashed},
+		Members:       members,
 	}
-	if err := writeManifest(filepath.Join(snapshotDir, manifestName), manifest); err != nil {
+	if err := writeManifest(filepath.Join(stagingDir, manifestName), manifest); err != nil {
 		return Snapshot{}, err
 	}
-	if err := syncDir(snapshotDir); err != nil {
+	if err := syncDir(stagingDir); err != nil {
 		return Snapshot{}, err
 	}
 
+	snapshotDir, err := nextSnapshotPath(backupsDir, createdAt)
+	if err != nil {
+		return Snapshot{}, err
+	}
+	if snapshotPublishHook != nil {
+		if err := snapshotPublishHook(stagingDir); err != nil {
+			return Snapshot{}, fmt.Errorf("backup: publish snapshot: %w", err)
+		}
+	}
+	if err := os.Rename(stagingDir, snapshotDir); err != nil {
+		return Snapshot{}, fmt.Errorf("backup: publish snapshot: %w", err)
+	}
 	cleanup = false
+	if err := syncDir(backupsDir); err != nil {
+		return Snapshot{}, fmt.Errorf("backup: sync backups dir: %w", err)
+	}
+
 	// Prune only once the new snapshot is complete: the snapshot just printed
 	// to stdout must never be one of the directories retention removes.
 	if err := prune(dataDir, keepSnapshots, snapshotDir); err != nil {
@@ -155,13 +212,230 @@ func Create(ctx context.Context, cfg config.Config) (Snapshot, error) {
 	return Snapshot{Path: snapshotDir, CreatedAt: createdAt, Manifest: manifest}, nil
 }
 
-// newSnapshotDir creates a fresh timestamp-named directory. Two snapshots in
-// the same second get a numeric suffix instead of overwriting each other.
-func newSnapshotDir(dataDir string, createdAt time.Time) (string, error) {
-	backups := filepath.Join(dataDir, "backups")
-	if err := os.MkdirAll(backups, 0o700); err != nil {
-		return "", fmt.Errorf("backup: create backups dir: %w", err)
+// toolPath returns the configured PostgreSQL client executable or its bare
+// name so exec resolves it through PATH.
+func toolPath(configured, name string) string {
+	if strings.TrimSpace(configured) == "" {
+		return name
 	}
+	return configured
+}
+
+// pgEnv builds the environment for a PostgreSQL client tool from dsn. The DSN
+// itself never appears in argv (ps would expose its password); the client
+// reads host, port, user, password, database, TLS and timeout settings from
+// PG* variables, and a DSN search_path becomes PGOPTIONS so schema-isolated
+// tests restore and dump only their own schema. It also returns the schemas
+// named by search_path.
+func pgEnv(dsn string) ([]string, []string, error) {
+	cfg, err := pgx.ParseConfig(dsn)
+	if err != nil {
+		return nil, nil, err
+	}
+	env := os.Environ()
+	env = setEnv(env, "PGHOST", cfg.Host)
+	env = setEnv(env, "PGPORT", strconv.Itoa(int(cfg.Port)))
+	env = setEnv(env, "PGUSER", cfg.User)
+	env = setEnv(env, "PGPASSWORD", cfg.Password)
+	env = setEnv(env, "PGDATABASE", cfg.Database)
+	env = setEnv(env, "PGSSLMODE", pgSSLMode(cfg))
+	if cfg.ConnectTimeout > 0 {
+		secs := int64((cfg.ConnectTimeout + time.Second - 1) / time.Second)
+		env = setEnv(env, "PGCONNECT_TIMEOUT", strconv.FormatInt(secs, 10))
+	}
+	if app := cfg.RuntimeParams["application_name"]; app != "" {
+		env = setEnv(env, "PGAPPNAME", app)
+	}
+	// pgx stores certificate paths only as loaded TLS state, so recover the
+	// file names from the DSN for libpq clients that need to load them too.
+	for _, p := range []struct{ param, env string }{
+		{"sslrootcert", "PGSSLROOTCERT"},
+		{"sslcert", "PGSSLCERT"},
+		{"sslkey", "PGSSLKEY"},
+	} {
+		if v := dsnParam(dsn, p.param); v != "" {
+			env = setEnv(env, p.env, v)
+		}
+	}
+	var schemas []string
+	if sp := strings.TrimSpace(cfg.RuntimeParams["search_path"]); sp != "" {
+		// Replace an inherited PGOPTIONS too: the DSN's search_path must win.
+		env = setEnv(env, "PGOPTIONS", "-c search_path="+sp)
+		for _, s := range strings.Split(sp, ",") {
+			if s = strings.TrimSpace(s); s != "" {
+				schemas = append(schemas, s)
+			}
+		}
+	}
+	return env, schemas, nil
+}
+
+// pgSSLMode maps the TLS state pgx resolved from the DSN back to the libpq
+// sslmode name, so pg_dump and psql negotiate TLS the same way the store does.
+// pgx does not retain the original sslmode string.
+func pgSSLMode(cfg *pgx.ConnConfig) string {
+	if cfg.TLSConfig == nil {
+		for _, fb := range cfg.Fallbacks {
+			if fb.TLSConfig != nil {
+				return "allow"
+			}
+		}
+		return "disable"
+	}
+	for _, fb := range cfg.Fallbacks {
+		if fb.TLSConfig == nil {
+			return "prefer"
+		}
+	}
+	if cfg.TLSConfig.InsecureSkipVerify {
+		if cfg.TLSConfig.VerifyPeerCertificate != nil {
+			return "verify-ca"
+		}
+		return "require"
+	}
+	return "verify-full"
+}
+
+// dsnParam extracts one libpq connection parameter from a URL or keyword DSN.
+// pgx parses the full DSN; this only reads values, such as certificate paths,
+// that pgx discards after loading them into its TLS configuration.
+func dsnParam(dsn, key string) string {
+	if strings.HasPrefix(dsn, "postgres://") || strings.HasPrefix(dsn, "postgresql://") {
+		u, err := url.Parse(dsn)
+		if err != nil {
+			return ""
+		}
+		return u.Query().Get(key)
+	}
+	for i := 0; i < len(dsn); {
+		for i < len(dsn) && isDSNSpace(dsn[i]) {
+			i++
+		}
+		if i >= len(dsn) {
+			return ""
+		}
+		start := i
+		for i < len(dsn) && !isDSNSpace(dsn[i]) && dsn[i] != '=' {
+			i++
+		}
+		name := dsn[start:i]
+		for i < len(dsn) && isDSNSpace(dsn[i]) {
+			i++
+		}
+		if i >= len(dsn) || dsn[i] != '=' {
+			continue
+		}
+		for i < len(dsn) && (dsn[i] == '=' || isDSNSpace(dsn[i])) {
+			i++
+		}
+		var value strings.Builder
+		if i < len(dsn) && dsn[i] == '\'' {
+			i++
+			for i < len(dsn) {
+				if dsn[i] == '\\' && i+1 < len(dsn) {
+					value.WriteByte(dsn[i+1])
+					i += 2
+					continue
+				}
+				if dsn[i] == '\'' {
+					i++
+					break
+				}
+				value.WriteByte(dsn[i])
+				i++
+			}
+		} else {
+			for i < len(dsn) && !isDSNSpace(dsn[i]) {
+				value.WriteByte(dsn[i])
+				i++
+			}
+		}
+		if name == key {
+			return value.String()
+		}
+	}
+	return ""
+}
+
+func isDSNSpace(b byte) bool {
+	return b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+func setEnv(env []string, key, value string) []string {
+	prefix := key + "="
+	for i, kv := range env {
+		if strings.HasPrefix(kv, prefix) {
+			env[i] = prefix + value
+			return env
+		}
+	}
+	return append(env, prefix+value)
+}
+
+var toolVersionRE = regexp.MustCompile(`\(PostgreSQL\)\s+(\d+)`)
+
+// checkToolVersion verifies a PostgreSQL client executable exists and has the
+// same major version as the server. A dump made by a newer pg_dump may not
+// load into the server, and an old client may not understand its catalog.
+func checkToolVersion(ctx context.Context, bin string, serverMajor int) error {
+	out, err := exec.CommandContext(ctx, bin, "--version").CombinedOutput()
+	if err != nil {
+		msg := strings.TrimSpace(string(out))
+		if msg != "" {
+			return fmt.Errorf("%s: %w: %s", bin, err, msg)
+		}
+		return fmt.Errorf("%s: %w", bin, err)
+	}
+	m := toolVersionRE.FindStringSubmatch(string(out))
+	if m == nil {
+		return fmt.Errorf("%s: unrecognized --version output %q", bin, strings.TrimSpace(string(out)))
+	}
+	major, err := strconv.Atoi(m[1])
+	if err != nil {
+		return fmt.Errorf("%s: unrecognized --version output %q", bin, strings.TrimSpace(string(out)))
+	}
+	if major != serverMajor {
+		return fmt.Errorf("%s is major version %d, server is %d", bin, major, serverMajor)
+	}
+	return nil
+}
+
+// runPGDump writes a custom-format dump of the database to dest. A DSN with
+// search_path dumps only those schemas so a shared test database never captures
+// other tests' schemas; a production DSN without search_path dumps the whole
+// database.
+func runPGDump(ctx context.Context, dsn, bin, dest string) error {
+	env, schemas, err := pgEnv(dsn)
+	if err != nil {
+		return fmt.Errorf("parse database URL: %w", err)
+	}
+	args := []string{"--format=custom", "--no-owner", "--no-privileges", "--file=" + dest}
+	for _, schema := range schemas {
+		args = append(args, "--schema="+schema)
+	}
+	return runTool(ctx, env, bin, args...)
+}
+
+// runTool runs a PostgreSQL client executable with env and returns a clear
+// error including the command's output.
+func runTool(ctx context.Context, env []string, bin string, args ...string) error {
+	cmd := exec.CommandContext(ctx, bin, args...)
+	cmd.Env = env
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		msg := strings.TrimSpace(string(out))
+		if msg != "" {
+			return fmt.Errorf("%s: %w: %s", bin, err, msg)
+		}
+		return fmt.Errorf("%s: %w", bin, err)
+	}
+	return nil
+}
+
+// nextSnapshotPath returns the next free timestamp-named path under backups.
+// The snapshot is built in a hidden staging directory and renamed here in one
+// step, so this path must not exist until the rename publishes it.
+func nextSnapshotPath(backups string, createdAt time.Time) (string, error) {
 	base := createdAt.Format("20060102T150405Z")
 	for i := 0; ; i++ {
 		name := base
@@ -169,11 +443,12 @@ func newSnapshotDir(dataDir string, createdAt time.Time) (string, error) {
 			name = fmt.Sprintf("%s-%d", base, i)
 		}
 		p := filepath.Join(backups, name)
-		if _, err := os.Stat(p); errors.Is(err, os.ErrNotExist) {
-			if err := os.Mkdir(p, 0o700); err != nil {
-				return "", fmt.Errorf("backup: create snapshot dir: %w", err)
-			}
+		_, err := os.Lstat(p)
+		if errors.Is(err, os.ErrNotExist) {
 			return p, nil
+		}
+		if err != nil {
+			return "", fmt.Errorf("backup: choose snapshot dir: %w", err)
 		}
 	}
 }
@@ -202,6 +477,12 @@ func prune(dataDir string, keep int, protect string) error {
 	var dirs []snapshotDir
 	for _, e := range entries {
 		if !e.IsDir() {
+			continue
+		}
+		// Hidden directories are in-progress staging directories (for example
+		// after a crash) or unrelated tooling. They are never snapshots and
+		// must not count toward retention or be evicted.
+		if strings.HasPrefix(e.Name(), ".") {
 			continue
 		}
 		info, err := e.Info()
@@ -298,11 +579,14 @@ func Purge(ctx context.Context, cfg config.Config, olderThan time.Duration) (Pur
 	if strings.TrimSpace(cfg.DataDir) == "" {
 		return st, errors.New("purge: empty data directory")
 	}
+	if strings.TrimSpace(cfg.DatabaseURL) == "" {
+		return st, errors.New("purge: database URL required")
+	}
 	dataDir, err := filepath.Abs(cfg.DataDir)
 	if err != nil {
 		return st, err
 	}
-	db, err := store.Open(filepath.Join(dataDir, dbMemberName))
+	db, err := store.Open(cfg.DatabaseURL)
 	if err != nil {
 		return st, fmt.Errorf("purge: open database: %w", err)
 	}
@@ -418,6 +702,18 @@ func writeManifest(path string, m Manifest) error {
 	if err := f.Sync(); err != nil {
 		_ = f.Close()
 		return fmt.Errorf("backup: sync manifest: %w", err)
+	}
+	return f.Close()
+}
+
+func syncFile(path string) error {
+	f, err := os.OpenFile(path, os.O_RDWR, 0)
+	if err != nil {
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return err
 	}
 	return f.Close()
 }

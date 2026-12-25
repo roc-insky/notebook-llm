@@ -19,7 +19,7 @@ func userHash(t *testing.T, e *testEnv, id string) string {
 	t.Helper()
 	var hash string
 	if err := e.DB.QueryRowContext(context.Background(),
-		"SELECT pass_hash FROM users WHERE id = ?", id).Scan(&hash); err != nil {
+		"SELECT pass_hash FROM users WHERE id = $1", id).Scan(&hash); err != nil {
 		t.Fatalf("read hash of %q: %v", id, err)
 	}
 	return hash
@@ -55,7 +55,7 @@ func postAccountForm(e *testEnv, c *http.Cookie, current, next, repeat string) *
 func newestAudit(t *testing.T, e *testEnv, action string) (actorID, targetID string) {
 	t.Helper()
 	if err := e.DB.QueryRowContext(context.Background(),
-		"SELECT actor_id, target_id FROM audit_log WHERE action = ? ORDER BY at DESC, rowid DESC LIMIT 1",
+		"SELECT actor_id, target_id FROM audit_log WHERE action = $1 ORDER BY at DESC, id DESC LIMIT 1",
 		action).Scan(&actorID, &targetID); err != nil {
 		t.Fatalf("read newest audit %q: %v", action, err)
 	}

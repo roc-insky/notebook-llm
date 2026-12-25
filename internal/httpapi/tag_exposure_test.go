@@ -2,7 +2,6 @@ package httpapi_test
 
 import (
 	"context"
-	"database/sql"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -68,6 +67,16 @@ func sameStrings(a, b []string) bool {
 		}
 	}
 	return true
+}
+
+// noteTagIDsOf reads the authoritative tag links for one note from the store.
+func noteTagIDsOf(t *testing.T, e *testEnv, u store.User, noteID string) []string {
+	t.Helper()
+	ids, err := e.DB.NoteTagIDs(context.Background(), u.ID, noteID)
+	if err != nil {
+		t.Fatalf("note tag ids for %s: %v", noteID, err)
+	}
+	return ids
 }
 
 func (e *testEnv) postNote(u store.User, payload map[string]any, confirmation string) *httptest.ResponseRecorder {
@@ -183,6 +192,27 @@ func TestTagExposureConfirmation(t *testing.T) {
 		}
 	})
 
+	t.Run("confirmation binds the new tag set", func(t *testing.T) {
+		payload := map[string]any{"title": "Bound", "body": "content", "tagIds": []string{alpha.ID}}
+		conflict := requireExposure(t, e.postNote(alice, payload, ""))
+		// Same title, body, and operation, but a different tag set: the old
+		// confirmation bound the previous set and must not authorize this one.
+		wider := map[string]any{"title": "Bound", "body": "content", "tagIds": []string{alpha.ID, beta.ID}}
+		rec := e.postNote(alice, wider, conflict.Confirmation)
+		next := requireExposure(t, rec)
+		if next.Confirmation == conflict.Confirmation {
+			t.Fatal("confirmation for the old tag set authorized a different tag set")
+		}
+		rec = e.postNote(alice, wider, next.Confirmation)
+		if rec.Code != http.StatusCreated {
+			t.Fatalf("confirmed wider create: %d %s", rec.Code, rec.Body.String())
+		}
+		created := decodeJSON[noteJSON](t, rec)
+		if !sameStrings(sortedIDs(created.TagIDs), sortedIDs([]string{alpha.ID, beta.ID})) {
+			t.Fatalf("created tagIds = %v", created.TagIDs)
+		}
+	})
+
 	t.Run("update", func(t *testing.T) {
 		note := e.createNote(alice, "Update", "v1")
 		payload := map[string]any{"revision": 1, "body": "v2", "tagIds": []string{alpha.ID}}
@@ -192,7 +222,7 @@ func TestTagExposureConfirmation(t *testing.T) {
 		if got := tags[alpha.ID]; got.Name != "Alpha" || !sameStrings(got.Lifetimes, []string{"30m"}) {
 			t.Fatalf("alpha exposure = %+v", got)
 		}
-		if doc := readNoteDoc(e, alice, note.ID); doc.Body != "v1" || doc.Front.Revision != 1 || len(doc.Front.TagIDs) != 0 {
+		if doc := readNoteDoc(e, alice, note.ID); doc.Body != "v1" || doc.Front.Revision != 1 || len(noteTagIDsOf(t, e, alice, note.ID)) != 0 {
 			t.Fatalf("rejected update changed file: %+v", doc)
 		}
 
@@ -218,7 +248,7 @@ func TestTagExposureConfirmation(t *testing.T) {
 		note2 := e.createNote(alice, "Update", "v1")
 		targetConflict := requireExposure(t, e.putNote(alice, note.ID, payload, ""))
 		requireExposure(t, e.putNote(alice, note2.ID, payload, targetConflict.Confirmation))
-		if doc := readNoteDoc(e, alice, note2.ID); doc.Body != "v1" || len(doc.Front.TagIDs) != 0 {
+		if doc := readNoteDoc(e, alice, note2.ID); doc.Body != "v1" || len(noteTagIDsOf(t, e, alice, note2.ID)) != 0 {
 			t.Fatalf("target mismatch changed note two: %+v", doc)
 		}
 
@@ -227,7 +257,7 @@ func TestTagExposureConfirmation(t *testing.T) {
 		bobPayload := map[string]any{"revision": 1, "body": "b2", "tagIds": []string{bobTag.ID}}
 		bobConflict := requireExposure(t, e.putNote(bob, bobNote.ID, bobPayload, ""))
 		requireExposure(t, e.putNote(bob, bobNote.ID, bobPayload, targetConflict.Confirmation))
-		if doc := readNoteDoc(e, bob, bobNote.ID); doc.Body != "b1" || len(doc.Front.TagIDs) != 0 {
+		if doc := readNoteDoc(e, bob, bobNote.ID); doc.Body != "b1" || len(noteTagIDsOf(t, e, bob, bobNote.ID)) != 0 {
 			t.Fatalf("actor mismatch changed bob's note: %+v", doc)
 		}
 		rec = e.putNote(bob, bobNote.ID, bobPayload, bobConflict.Confirmation)
@@ -247,7 +277,7 @@ func TestTagExposureConfirmation(t *testing.T) {
 		requireExposure(t, e.putNote(alice, note3.ID, map[string]any{
 			"revision": 2, "body": "v2", "tagIds": []string{alpha.ID},
 		}, revConflict.Confirmation))
-		if doc := readNoteDoc(e, alice, note3.ID); doc.Body != "v1.5" || len(doc.Front.TagIDs) != 0 {
+		if doc := readNoteDoc(e, alice, note3.ID); doc.Body != "v1.5" || len(noteTagIDsOf(t, e, alice, note3.ID)) != 0 {
 			t.Fatalf("revision mismatch changed note: %+v", doc)
 		}
 
@@ -313,7 +343,7 @@ func TestTagExposureConfirmation(t *testing.T) {
 		if len(copies) != 0 {
 			t.Fatalf("rejected forced overwrite wrote conflict copies: %v", copies)
 		}
-		if doc := readNoteDoc(e, alice, forceNote.ID); doc.Body != "f1" || len(doc.Front.TagIDs) != 0 {
+		if doc := readNoteDoc(e, alice, forceNote.ID); doc.Body != "f1" || len(noteTagIDsOf(t, e, alice, forceNote.ID)) != 0 {
 			t.Fatalf("rejected forced overwrite changed note: %+v", doc)
 		}
 	})
@@ -373,7 +403,7 @@ func TestTagExposureConfirmation(t *testing.T) {
 		if got := exposureTagByID(t, next)[tag.ID]; !sameStrings(got.Lifetimes, []string{"30m", "long"}) {
 			t.Fatalf("grow re-prompt exposure = %+v, want 30m and long", got)
 		}
-		if doc := readNoteDoc(e, alice, note.ID); doc.Body != "g1" || len(doc.Front.TagIDs) != 0 {
+		if doc := readNoteDoc(e, alice, note.ID); doc.Body != "g1" || len(noteTagIDsOf(t, e, alice, note.ID)) != 0 {
 			t.Fatalf("re-prompted update changed file: %+v", doc)
 		}
 		rec := e.putNote(alice, note.ID, payload, next.Confirmation)
@@ -415,8 +445,8 @@ func TestTagExposureConfirmation(t *testing.T) {
 		note3 := e.createNote(alice, "Expire", "e1")
 		payload3 := map[string]any{"revision": 1, "body": "e2", "tagIds": []string{tag3.ID}}
 		conflict3 := requireExposure(t, e.putNote(alice, note3.ID, payload3, ""))
-		if _, err := e.DB.DB.Exec("UPDATE tag_share_links SET expires_at = ? WHERE tag_id = ?",
-			"2000-01-01T00:00:00Z", tag3.ID); err != nil {
+		if _, err := e.DB.DB.Exec("UPDATE tag_share_links SET expires_at = $1 WHERE tag_id = $2",
+			time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC), tag3.ID); err != nil {
 			t.Fatalf("expire link: %v", err)
 		}
 		rec = e.putNote(alice, note3.ID, payload3, conflict3.Confirmation)
@@ -507,25 +537,21 @@ func TestTagExposureConfirmation(t *testing.T) {
 			jsonBody(e.T, map[string]any{"revision": 1, "body": "v2", "tagIds": []string{linkFirstTag.ID}}))
 		addReq.AddCookie(cookie)
 
-		// A second connection holds the SQLite write lock. Session reads still
-		// succeed under WAL, so the link request reaches the account lock and
-		// then blocks on its write; the add request waits on the account lock.
-		dsn := "file:" + filepath.Join(e.Dir, "notebook.db") +
-			"?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)"
-		locker, err := sql.Open("sqlite", dsn)
-		if err != nil {
-			t.Fatalf("open writer lock connection: %v", err)
-		}
-		defer locker.Close()
-		locker.SetMaxOpenConns(1)
+		// A second connection holds an exclusive table lock on tag_share_links.
+		// Session reads still succeed, so the link request reaches the account
+		// lock and then blocks on its insert; the add request waits on the
+		// account lock.
 		ctx := context.Background()
-		conn, err := locker.Conn(ctx)
+		conn, err := e.DB.Conn(ctx)
 		if err != nil {
 			t.Fatalf("acquire writer lock connection: %v", err)
 		}
 		defer conn.Close()
-		if _, err := conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
-			t.Fatalf("begin immediate: %v", err)
+		if _, err := conn.ExecContext(ctx, "BEGIN"); err != nil {
+			t.Fatalf("begin: %v", err)
+		}
+		if _, err := conn.ExecContext(ctx, "LOCK TABLE tag_share_links IN ACCESS EXCLUSIVE MODE"); err != nil {
+			t.Fatalf("lock tag_share_links: %v", err)
 		}
 		defer conn.ExecContext(ctx, "ROLLBACK")
 
@@ -550,7 +576,7 @@ func TestTagExposureConfirmation(t *testing.T) {
 			t.Fatalf("link creation while note add waits: %d %s", got.Code, got.Body.String())
 		}
 		requireExposure(t, <-addRec)
-		if doc := readNoteDoc(e, alice, linkFirstNote.ID); doc.Body != "v1" || len(doc.Front.TagIDs) != 0 {
+		if doc := readNoteDoc(e, alice, linkFirstNote.ID); doc.Body != "v1" || len(noteTagIDsOf(t, e, alice, linkFirstNote.ID)) != 0 {
 			t.Fatalf("prompted note add changed file: %+v", doc)
 		}
 
@@ -597,11 +623,87 @@ func TestTagExposureConfirmation(t *testing.T) {
 			t.Fatalf("link creation after note add: %d %s", got.Code, got.Body.String())
 		}
 		doc := readNoteDoc(e, alice, noteFirstNote.ID)
-		if doc.Body != "v2" || !sameStrings(doc.Front.TagIDs, []string{noteFirstTag.ID}) {
+		if doc.Body != "v2" || !sameStrings(noteTagIDsOf(t, e, alice, noteFirstNote.ID), []string{noteFirstTag.ID}) {
 			t.Fatalf("note after ordered add: %+v", doc)
 		}
 		if shares := e.listTagShares(alice, noteFirstTag.ID); len(shares) != 1 {
 			t.Fatalf("shares after ordered add = %+v, want one", shares)
+		}
+	})
+}
+
+func TestTagWriteFailureReturnsServerError(t *testing.T) {
+	e := newTestServer(t)
+	alice := e.newUser("alice", "pw-alice", store.RoleUser)
+	tag := e.createTagAPI(alice, "WriteFail")
+	other := e.createTagAPI(alice, "WriteOther")
+	ctx := context.Background()
+
+	// Seed one tagged note before the failure trigger exists, so a failed tag
+	// change can prove the existing links roll back.
+	rec := e.postNote(alice, map[string]any{
+		"title": "Existing", "body": "v1", "tagIds": []string{tag.ID},
+	}, "")
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("seed tagged note = %d %s", rec.Code, rec.Body.String())
+	}
+	seeded := decodeJSON[noteJSON](t, rec)
+	if ids := noteTagIDsOf(t, e, alice, seeded.ID); len(ids) != 1 || ids[0] != tag.ID {
+		t.Fatalf("seeded links = %v, want [%s]", ids, tag.ID)
+	}
+
+	if _, err := e.DB.DB.ExecContext(ctx, `
+		CREATE FUNCTION fail_note_tags_write() RETURNS trigger AS $$
+		BEGIN RAISE EXCEPTION 'injected note_tags write failure'; END;
+		$$ LANGUAGE plpgsql`); err != nil {
+		t.Fatalf("create failure function: %v", err)
+	}
+	if _, err := e.DB.DB.ExecContext(ctx, `
+		CREATE TRIGGER fail_note_tags_write
+		BEFORE INSERT ON note_tags
+		FOR EACH ROW EXECUTE FUNCTION fail_note_tags_write()`); err != nil {
+		t.Fatalf("create failure trigger: %v", err)
+	}
+
+	t.Run("create", func(t *testing.T) {
+		rec := e.postNote(alice, map[string]any{
+			"title": "Fail create", "body": "body", "tagIds": []string{tag.ID},
+		}, "")
+		if rec.Code/100 != 5 {
+			t.Fatalf("tag-bearing create with failed link write = %d %s, want 5xx", rec.Code, rec.Body.String())
+		}
+		if names := readDirNames(t, filepath.Join(e.Dir, "notes", alice.ID)); len(names) != 1 {
+			t.Fatalf("failed create left note dirs: %v, want only the seeded note", names)
+		}
+		var count int
+		if err := e.DB.DB.QueryRowContext(ctx, "SELECT count(*) FROM notes WHERE user_id = $1", alice.ID).Scan(&count); err != nil {
+			t.Fatalf("count notes: %v", err)
+		}
+		if count != 1 {
+			t.Fatalf("failed create left %d note rows, want only the seeded one", count)
+		}
+	})
+
+	t.Run("update", func(t *testing.T) {
+		rec := e.putNote(alice, seeded.ID, map[string]any{
+			"revision": 1, "body": "v2", "tagIds": []string{other.ID},
+		}, "")
+		if rec.Code/100 != 5 {
+			t.Fatalf("tag-bearing update with failed link write = %d %s, want 5xx", rec.Code, rec.Body.String())
+		}
+		doc := readNoteDoc(e, alice, seeded.ID)
+		if doc.Body != "v2" || doc.Front.Revision != 2 {
+			t.Fatalf("failed update file = %+v, want saved v2", doc)
+		}
+		if ids := noteTagIDsOf(t, e, alice, seeded.ID); len(ids) != 1 || ids[0] != tag.ID {
+			t.Fatalf("failed update links = %v, want the original [%s]", ids, tag.ID)
+		}
+		var revision int
+		if err := e.DB.DB.QueryRowContext(ctx, "SELECT revision FROM notes WHERE id = $1", seeded.ID).Scan(&revision); err != nil {
+			t.Fatalf("read note revision: %v", err)
+		}
+		if revision != 1 {
+			t.Fatalf("failed update note row revision = %d, want 1 (rolled back)", revision)
 		}
 	})
 }

@@ -43,7 +43,7 @@ func TestShareLinkLifecycle(t *testing.T) {
 
 	// The raw token never lands in the table: only its sha256 hex does.
 	var stored string
-	if err := db.QueryRowContext(ctx, "SELECT token_hash FROM share_links WHERE id = ?", link.ID).Scan(&stored); err != nil {
+	if err := db.QueryRowContext(ctx, "SELECT token_hash FROM share_links WHERE id = $1", link.ID).Scan(&stored); err != nil {
 		t.Fatalf("select token_hash: %v", err)
 	}
 	if stored == raw || stored != hashHex(raw) {
@@ -194,7 +194,7 @@ func TestDeleteExpiredShareLinks(t *testing.T) {
 		{"live", liveLink.ID, 1},
 	} {
 		var rows int
-		if err := db.QueryRowContext(ctx, "SELECT COUNT(*) FROM share_links WHERE id = ?", tc.id).Scan(&rows); err != nil {
+		if err := db.QueryRowContext(ctx, "SELECT COUNT(*) FROM share_links WHERE id = $1", tc.id).Scan(&rows); err != nil {
 			t.Fatalf("count %s: %v", tc.name, err)
 		}
 		if rows != tc.want {

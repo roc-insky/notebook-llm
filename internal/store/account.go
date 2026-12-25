@@ -33,7 +33,7 @@ func (db *DB) ChangeUserPassword(ctx context.Context, id, hash, keepSession stri
 	}
 	defer tx.Rollback() // no-op after a successful commit
 
-	res, err := tx.ExecContext(ctx, "UPDATE users SET pass_hash = ? WHERE id = ?", hash, id)
+	res, err := tx.ExecContext(ctx, "UPDATE users SET pass_hash = $1 WHERE id = $2", hash, id)
 	if err != nil {
 		return fmt.Errorf("store: change password for user %q: %w", id, err)
 	}
@@ -45,10 +45,10 @@ func (db *DB) ChangeUserPassword(ctx context.Context, id, hash, keepSession stri
 		return fmt.Errorf("%w: user %q", ErrNotFound, id)
 	}
 
-	query := "DELETE FROM sessions WHERE user_id = ?"
+	query := "DELETE FROM sessions WHERE user_id = $1"
 	args := []any{id}
 	if keepSession != "" {
-		query += " AND id <> ?"
+		query += " AND id <> $2"
 		args = append(args, hashSessionToken(keepSession))
 	}
 	if _, err := tx.ExecContext(ctx, query, args...); err != nil {
@@ -67,23 +67,17 @@ func (db *DB) ChangeUserPassword(ctx context.Context, id, hash, keepSession stri
 // account page uses it to report the last administrator reset without reading
 // the whole audit log. A missing row is (zero, false, nil).
 func (db *DB) LastAudit(ctx context.Context, action, targetID string) (AuditEntry, bool, error) {
-	var (
-		entry AuditEntry
-		at    string
-	)
+	var entry AuditEntry
 	err := db.QueryRowContext(ctx,
 		"SELECT at, actor_id, action, target_id FROM audit_log "+
-			"WHERE action = ? AND target_id = ? ORDER BY at DESC, rowid DESC LIMIT 1",
-		action, targetID).Scan(&at, &entry.ActorID, &entry.Action, &entry.TargetID)
+			"WHERE action = $1 AND target_id = $2 ORDER BY at DESC, id DESC LIMIT 1",
+		action, targetID).Scan(&entry.At, &entry.ActorID, &entry.Action, &entry.TargetID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return AuditEntry{}, false, nil
 	}
 	if err != nil {
 		return AuditEntry{}, false, fmt.Errorf("store: last audit %q for %q: %w", action, targetID, err)
 	}
-	entry.At, err = parseTime(at)
-	if err != nil {
-		return AuditEntry{}, false, fmt.Errorf("store: last audit %q for %q: %w", action, targetID, err)
-	}
+	entry.At = entry.At.UTC()
 	return entry, true, nil
 }

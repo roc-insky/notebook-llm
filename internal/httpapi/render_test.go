@@ -12,7 +12,7 @@ import (
 func renderRow(t *testing.T, e *testEnv, id string) (status string, errText sql.NullString) {
 	t.Helper()
 	err := e.DB.QueryRowContext(context.Background(),
-		"SELECT render_status, render_error FROM notes WHERE id = ?", id).Scan(&status, &errText)
+		"SELECT render_status, render_error FROM notes WHERE id = $1", id).Scan(&status, &errText)
 	if err != nil {
 		t.Fatalf("read render row %s: %v", id, err)
 	}
@@ -22,7 +22,7 @@ func renderRow(t *testing.T, e *testEnv, id string) (status string, errText sql.
 func markFailed(t *testing.T, e *testEnv, id string) {
 	t.Helper()
 	if _, err := e.DB.Exec(context.Background(),
-		"UPDATE notes SET render_status = 'failed', render_error = 'old failure' WHERE id = ?", id); err != nil {
+		"UPDATE notes SET render_status = 'failed', render_error = 'old failure' WHERE id = $1", id); err != nil {
 		t.Fatalf("mark failed: %v", err)
 	}
 }
@@ -137,7 +137,7 @@ func TestRenderStatusReportsEffectiveState(t *testing.T) {
 
 	// The worker finished the current revision: the artifact is trustworthy.
 	if _, err := e.DB.Exec(context.Background(),
-		"UPDATE notes SET render_status = 'ready', rendered_revision = 1 WHERE id = ?", created.ID); err != nil {
+		"UPDATE notes SET render_status = 'ready', rendered_revision = 1 WHERE id = $1", created.ID); err != nil {
 		t.Fatalf("mark ready: %v", err)
 	}
 	if got := read(); got.Status != "ready" || got.RenderedRevision != 1 {
@@ -153,7 +153,7 @@ func TestRenderStatusReportsEffectiveState(t *testing.T) {
 		t.Fatalf("save = %d, want 200 (%s)", rec.Code, rec.Body.String())
 	}
 	if _, err := e.DB.Exec(context.Background(),
-		"UPDATE notes SET render_status = 'ready', rendered_revision = 1 WHERE id = ?", created.ID); err != nil {
+		"UPDATE notes SET render_status = 'ready', rendered_revision = 1 WHERE id = $1", created.ID); err != nil {
 		t.Fatalf("mark stale ready: %v", err)
 	}
 	if got := read(); got.Status != "queued" || got.Revision != 2 || got.RenderedRevision != 1 {
@@ -162,7 +162,7 @@ func TestRenderStatusReportsEffectiveState(t *testing.T) {
 
 	// Failures surface their message so the badge can explain itself.
 	if _, err := e.DB.Exec(context.Background(),
-		"UPDATE notes SET render_status = 'failed', render_error = 'chromium crashed' WHERE id = ?", created.ID); err != nil {
+		"UPDATE notes SET render_status = 'failed', render_error = 'chromium crashed' WHERE id = $1", created.ID); err != nil {
 		t.Fatalf("mark failed: %v", err)
 	}
 	if got := read(); got.Status != "failed" || got.Error != "chromium crashed" {

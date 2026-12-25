@@ -23,7 +23,6 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -796,7 +795,7 @@ type renderState struct {
 // does not carry them yet, so this is a scoped read of the index table.
 func (s *Server) noteRenderStates(ctx context.Context, userID string) (map[string]renderState, error) {
 	rows, err := s.db.QueryContext(ctx,
-		"SELECT id, revision, render_status, rendered_revision FROM notes WHERE user_id = ?", userID)
+		"SELECT id, revision, render_status, rendered_revision FROM notes WHERE user_id = $1", userID)
 	if err != nil {
 		return nil, err
 	}
@@ -829,7 +828,7 @@ func (s *Server) noteRenderState(ctx context.Context, id string, revision int) r
 		rendered sql.NullInt64
 	)
 	err := s.db.QueryRowContext(ctx,
-		"SELECT render_status, rendered_revision FROM notes WHERE id = ?", id).Scan(&status, &rendered)
+		"SELECT render_status, rendered_revision FROM notes WHERE id = $1", id).Scan(&status, &rendered)
 	if err != nil {
 		return renderState{Status: "queued", Rendered: -1}
 	}
@@ -921,7 +920,18 @@ func (s *Server) handleEditorPage(w http.ResponseWriter, r *http.Request) {
 	for _, t := range catalog {
 		names[t.ID] = t.Name
 	}
-	liveIDs := liveTagIDsFrom(names, doc.Front.TagIDs)
+	storedTagIDs, err := s.db.NoteTagIDs(ctx, u.ID, id)
+	if err != nil {
+		log.Printf("httpapi: note tag ids: %v", err)
+		http.Error(w, "页面渲染失败，刷新重试。", http.StatusInternalServerError)
+		return
+	}
+	liveIDs := make([]string, 0, len(storedTagIDs))
+	for _, tagID := range storedTagIDs {
+		if _, ok := names[tagID]; ok {
+			liveIDs = append(liveIDs, tagID)
+		}
+	}
 	sharedIDs, err := s.sharedTagIDs(ctx, u.ID, liveIDs, time.Now())
 	if err != nil {
 		log.Printf("httpapi: shared tag ids: %v", err)
@@ -979,22 +989,6 @@ func (s *Server) handleEditorPage(w http.ResponseWriter, r *http.Request) {
 			TagBannerText: strings.Join(bannerLabels, "、"),
 		},
 	})
-}
-
-// liveTagIDsFrom keeps only ids that exist in the caller's catalog,
-// deduplicated and sorted, matching the API's liveTagIDs order.
-func liveTagIDsFrom(names map[string]string, ids []string) []string {
-	seen := make(map[string]bool, len(ids))
-	out := make([]string, 0, len(ids))
-	for _, id := range ids {
-		if _, ok := names[id]; !ok || seen[id] {
-			continue
-		}
-		seen[id] = true
-		out = append(out, id)
-	}
-	sort.Strings(out)
-	return out
 }
 
 // readPageNote loads a note from disk for a page render. Ownership and the

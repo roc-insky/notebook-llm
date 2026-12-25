@@ -4,30 +4,19 @@ import (
 	"context"
 	"database/sql"
 	"errors"
-	"os"
-	"path/filepath"
+	"sort"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"notebook/internal/store"
+	"notebook/internal/testpg"
 )
 
 func openTestDB(t *testing.T) *store.DB {
 	t.Helper()
-	db, err := store.Open(filepath.Join(t.TempDir(), "notebook.db"))
-	if err != nil {
-		t.Fatalf("store.Open: %v", err)
-	}
-	t.Cleanup(func() {
-		if err := db.Close(); err != nil {
-			t.Errorf("close db: %v", err)
-		}
-	})
-	if err := db.Migrate(); err != nil {
-		t.Fatalf("Migrate: %v", err)
-	}
-	return db
+	return testpg.Open(t)
 }
 
 func TestCreateUserRejectsDuplicate(t *testing.T) {
@@ -176,19 +165,68 @@ func TestMigrateIsIdempotentAndVersioned(t *testing.T) {
 	}
 
 	var version int
-	if err := db.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
+	if err := db.QueryRow("SELECT COALESCE(MAX(version), 0) FROM schema_migrations").Scan(&version); err != nil {
 		t.Fatal(err)
 	}
-	if version != 7 {
-		t.Fatalf("user_version = %d, want 7", version)
+	if version != store.SchemaVersion {
+		t.Fatalf("schema version = %d, want %d", version, store.SchemaVersion)
 	}
 
-	for _, table := range []string{"users", "sessions", "notes", "audit_log", "api_tokens", "share_links", "tags", "note_tags", "settings"} {
+	rows, err := db.Query("SELECT table_name FROM information_schema.tables WHERE table_schema = current_schema() AND table_type = 'BASE TABLE'")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	var tables []string
+	for rows.Next() {
 		var name string
-		err := db.QueryRow("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?", table).Scan(&name)
-		if err != nil {
-			t.Errorf("table %q: %v", table, err)
+		if err := rows.Scan(&name); err != nil {
+			t.Fatal(err)
 		}
+		tables = append(tables, name)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	sort.Strings(tables)
+
+	want := []string{"api_tokens", "audit_log", "note_tags", "notes", "schema_migrations", "sessions", "settings", "share_links", "tag_share_links", "tags", "users"}
+	if strings.Join(tables, ",") != strings.Join(want, ",") {
+		t.Fatalf("tables = %v, want %v", tables, want)
+	}
+}
+
+func TestMigrateConcurrentOnFreshSchema(t *testing.T) {
+	dsn := testpg.DSN(t)
+	db, err := store.Open(dsn)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	t.Cleanup(func() { db.Close() })
+
+	var wg sync.WaitGroup
+	errs := make(chan error, 2)
+	for i := 0; i < 2; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			errs <- db.Migrate()
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatalf("concurrent Migrate: %v", err)
+		}
+	}
+
+	var version int
+	if err := db.QueryRow("SELECT COALESCE(MAX(version), 0) FROM schema_migrations").Scan(&version); err != nil {
+		t.Fatal(err)
+	}
+	if version != store.SchemaVersion {
+		t.Fatalf("schema version = %d, want %d", version, store.SchemaVersion)
 	}
 }
 
@@ -198,27 +236,29 @@ func TestSchemaHasFullNotesColumns(t *testing.T) {
 	type column struct {
 		typ     string
 		notNull bool
-		dflt    string
 		hasDflt bool
 	}
 	want := map[string]column{
-		"id":                {typ: "TEXT"},
-		"user_id":           {typ: "TEXT", notNull: true},
-		"title":             {typ: "TEXT", notNull: true, dflt: "''", hasDflt: true},
-		"created_at":        {typ: "TEXT", notNull: true},
-		"updated_at":        {typ: "TEXT", notNull: true},
-		"revision":          {typ: "INTEGER", notNull: true, dflt: "0", hasDflt: true},
-		"body_text":         {typ: "TEXT", notNull: true, dflt: "''", hasDflt: true},
-		"rendered_revision": {typ: "INTEGER"},
-		"render_status":     {typ: "TEXT", notNull: true, dflt: "'queued'", hasDflt: true},
-		"render_error":      {typ: "TEXT"},
-		"render_started_at": {typ: "TEXT"},
-		"deleted_at":        {typ: "TEXT"},
-		"size_bytes":        {typ: "INTEGER", notNull: true, dflt: "0", hasDflt: true},
-		"has_mermaid":       {typ: "INTEGER", notNull: true, dflt: "0", hasDflt: true},
+		"id":                {typ: "text", notNull: true},
+		"user_id":           {typ: "text", notNull: true},
+		"title":             {typ: "text", notNull: true, hasDflt: true},
+		"created_at":        {typ: "timestamp with time zone", notNull: true},
+		"updated_at":        {typ: "timestamp with time zone", notNull: true},
+		"revision":          {typ: "integer", notNull: true, hasDflt: true},
+		"body_text":         {typ: "text", notNull: true, hasDflt: true},
+		"rendered_revision": {typ: "integer"},
+		"render_status":     {typ: "text", notNull: true, hasDflt: true},
+		"render_error":      {typ: "text"},
+		"render_started_at": {typ: "timestamp with time zone"},
+		"deleted_at":        {typ: "timestamp with time zone"},
+		"size_bytes":        {typ: "bigint", notNull: true, hasDflt: true},
+		"has_mermaid":       {typ: "boolean", notNull: true, hasDflt: true},
 	}
 
-	rows, err := db.Query("PRAGMA table_info(notes)")
+	rows, err := db.Query(`
+		SELECT column_name, data_type, is_nullable = 'NO', column_default IS NOT NULL
+		FROM information_schema.columns
+		WHERE table_schema = current_schema() AND table_name = 'notes'`)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -227,17 +267,13 @@ func TestSchemaHasFullNotesColumns(t *testing.T) {
 	got := map[string]column{}
 	for rows.Next() {
 		var (
-			cid     int
-			name    string
-			typ     string
-			notNull int
-			dflt    sql.NullString
-			pk      int
+			name string
+			c    column
 		)
-		if err := rows.Scan(&cid, &name, &typ, &notNull, &dflt, &pk); err != nil {
+		if err := rows.Scan(&name, &c.typ, &c.notNull, &c.hasDflt); err != nil {
 			t.Fatal(err)
 		}
-		got[name] = column{typ: typ, notNull: notNull != 0, dflt: dflt.String, hasDflt: dflt.Valid}
+		got[name] = c
 	}
 	if err := rows.Err(); err != nil {
 		t.Fatal(err)
@@ -245,83 +281,71 @@ func TestSchemaHasFullNotesColumns(t *testing.T) {
 	if len(got) != len(want) {
 		t.Errorf("notes has %d columns, want %d", len(got), len(want))
 	}
-
 	for name, w := range want {
 		g, ok := got[name]
 		if !ok {
 			t.Errorf("notes is missing column %q", name)
 			continue
 		}
-		if !strings.EqualFold(g.typ, w.typ) {
+		if g.typ != w.typ {
 			t.Errorf("notes.%s type = %q, want %q", name, g.typ, w.typ)
 		}
 		if g.notNull != w.notNull {
 			t.Errorf("notes.%s NOT NULL = %v, want %v", name, g.notNull, w.notNull)
 		}
 		if g.hasDflt != w.hasDflt {
-			t.Errorf("notes.%s has default %q, want default=%v", name, g.dflt, w.hasDflt)
-		} else if w.hasDflt && g.dflt != w.dflt {
-			t.Errorf("notes.%s default = %q, want %q", name, g.dflt, w.dflt)
+			t.Errorf("notes.%s has default = %v, want %v", name, g.hasDflt, w.hasDflt)
 		}
 	}
 
-	var ddl string
-	if err := db.QueryRow("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'notes'").Scan(&ddl); err != nil {
+	var checkDefs []string
+	crows, err := db.Query(`
+		SELECT pg_get_constraintdef(c.oid)
+		FROM pg_constraint c
+		JOIN pg_class t ON t.oid = c.conrelid
+		JOIN pg_namespace n ON n.oid = t.relnamespace
+		WHERE c.contype = 'c' AND n.nspname = current_schema() AND t.relname = 'notes'`)
+	if err != nil {
 		t.Fatal(err)
 	}
-	for _, check := range []string{
-		"CHECK (render_status IN ('queued', 'rendering', 'ready', 'failed'))",
-		"CHECK (has_mermaid IN (0, 1))",
-	} {
-		if !strings.Contains(ddl, check) {
-			t.Errorf("notes DDL is missing %q", check)
+	defer crows.Close()
+	for crows.Next() {
+		var def string
+		if err := crows.Scan(&def); err != nil {
+			t.Fatal(err)
+		}
+		checkDefs = append(checkDefs, def)
+	}
+	if err := crows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, def := range checkDefs {
+		if strings.Contains(def, "render_status") && strings.Contains(def, "'queued'") {
+			found = true
 		}
 	}
-}
-
-func TestOpenEnablesPragmas(t *testing.T) {
-	db := openTestDB(t)
-
-	var journal string
-	if err := db.QueryRow("PRAGMA journal_mode").Scan(&journal); err != nil {
-		t.Fatal(err)
-	}
-	if !strings.EqualFold(journal, "wal") {
-		t.Fatalf("journal_mode = %q, want wal", journal)
-	}
-
-	var foreignKeys int
-	if err := db.QueryRow("PRAGMA foreign_keys").Scan(&foreignKeys); err != nil {
-		t.Fatal(err)
-	}
-	if foreignKeys != 1 {
-		t.Fatalf("foreign_keys = %d, want 1", foreignKeys)
-	}
-
-	var busyTimeout int
-	if err := db.QueryRow("PRAGMA busy_timeout").Scan(&busyTimeout); err != nil {
-		t.Fatal(err)
-	}
-	if busyTimeout != 5000 {
-		t.Fatalf("busy_timeout = %d, want 5000", busyTimeout)
+	if !found {
+		t.Errorf("notes CHECK constraints %v missing render_status enum", checkDefs)
 	}
 }
 
 func TestSessionsForeignKeyEnforced(t *testing.T) {
 	db := openTestDB(t)
+	now := time.Now().UTC()
 	_, err := db.Exec(context.Background(),
-		"INSERT INTO sessions (id, user_id, created_at, expires_at) VALUES (?, ?, ?, ?)",
-		"s1", "no-such-user", "2026-12-14T09:00:00Z", "2026-12-21T09:00:00Z")
+		"INSERT INTO sessions (id, user_id, created_at, expires_at) VALUES ($1, $2, $3, $4)",
+		"s1", "no-such-user", now, now.Add(7*24*time.Hour))
 	if err == nil {
 		t.Fatal("inserting a session for an unknown user must fail the foreign key")
 	}
 }
 
 func TestMigratePersistsAcrossReopen(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "reopen.db")
+	dsn := testpg.DSN(t)
 	ctx := context.Background()
 
-	first, err := store.Open(path)
+	first, err := store.Open(dsn)
 	if err != nil {
 		t.Fatalf("first Open: %v", err)
 	}
@@ -335,7 +359,7 @@ func TestMigratePersistsAcrossReopen(t *testing.T) {
 		t.Fatalf("close first: %v", err)
 	}
 
-	second, err := store.Open(path)
+	second, err := store.Open(dsn)
 	if err != nil {
 		t.Fatalf("second Open: %v", err)
 	}
@@ -344,47 +368,14 @@ func TestMigratePersistsAcrossReopen(t *testing.T) {
 		t.Fatalf("second Migrate (must be a no-op): %v", err)
 	}
 	var version int
-	if err := second.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
+	if err := second.QueryRow("SELECT COALESCE(MAX(version), 0) FROM schema_migrations").Scan(&version); err != nil {
 		t.Fatal(err)
 	}
-	if version != 7 {
-		t.Fatalf("user_version after reopen = %d, want 7", version)
+	if version != store.SchemaVersion {
+		t.Fatalf("schema version after reopen = %d, want %d", version, store.SchemaVersion)
 	}
 	if _, err := second.UserByName(ctx, "alice"); err != nil {
 		t.Fatalf("row did not survive reopen: %v", err)
-	}
-}
-
-func TestOpenHandlesPathWithSpacesAndReservedChars(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "note book ?#.db")
-	db, err := store.Open(path)
-	if err != nil {
-		t.Fatalf("Open(%q): %v", path, err)
-	}
-	t.Cleanup(func() { db.Close() })
-	if err := db.Migrate(); err != nil {
-		t.Fatalf("Migrate: %v", err)
-	}
-	if err := db.CreateUser(context.Background(), store.User{ID: "01J", Username: "alice", Hash: "x"}); err != nil {
-		t.Fatalf("CreateUser: %v", err)
-	}
-}
-
-func TestOpenMemoryDatabase(t *testing.T) {
-	db, err := store.Open(":memory:")
-	if err != nil {
-		t.Fatalf("Open(:memory:): %v", err)
-	}
-	t.Cleanup(func() { db.Close() })
-	if err := db.Migrate(); err != nil {
-		t.Fatalf("Migrate: %v", err)
-	}
-	ctx := context.Background()
-	if err := db.CreateUser(ctx, store.User{ID: "01J", Username: "alice", Hash: "x"}); err != nil {
-		t.Fatalf("CreateUser: %v", err)
-	}
-	if _, err := db.UserByName(ctx, "alice"); err != nil {
-		t.Fatalf("UserByName: %v", err)
 	}
 }
 
@@ -401,45 +392,14 @@ func TestCreateUserInvalidRoleIsNotDuplicate(t *testing.T) {
 
 func TestMigrateRejectsNegativeVersion(t *testing.T) {
 	db := openTestDB(t)
-	if _, err := db.Exec(context.Background(), "PRAGMA user_version = -1"); err != nil {
-		t.Fatalf("set user_version: %v", err)
+	if _, err := db.Exec(context.Background(), "DELETE FROM schema_migrations"); err != nil {
+		t.Fatalf("clear schema_migrations: %v", err)
+	}
+	if _, err := db.Exec(context.Background(), "INSERT INTO schema_migrations (version) VALUES (-1)"); err != nil {
+		t.Fatalf("set version: %v", err)
 	}
 	if err := db.Migrate(); err == nil {
-		t.Fatal("Migrate with negative user_version: want error, got nil")
-	}
-}
-
-func TestOpenRelativePath(t *testing.T) {
-	dir := t.TempDir()
-	oldwd, err := os.Getwd()
-	if err != nil {
-		t.Fatalf("Getwd: %v", err)
-	}
-	if err := os.Chdir(dir); err != nil {
-		t.Fatalf("Chdir: %v", err)
-	}
-	t.Cleanup(func() {
-		if err := os.Chdir(oldwd); err != nil {
-			t.Errorf("restore cwd: %v", err)
-		}
-	})
-	if err := os.Mkdir("data", 0o755); err != nil {
-		t.Fatalf("Mkdir data: %v", err)
-	}
-
-	db, err := store.Open("data/notebook.db")
-	if err != nil {
-		t.Fatalf("Open relative path: %v", err)
-	}
-	t.Cleanup(func() { db.Close() })
-	if err := db.Migrate(); err != nil {
-		t.Fatalf("Migrate: %v", err)
-	}
-	if _, err := os.Stat("data/notebook.db"); err != nil {
-		t.Fatalf("database file not created next to cwd: %v", err)
-	}
-	if err := db.CreateUser(context.Background(), store.User{ID: "01J", Username: "alice", Hash: "x"}); err != nil {
-		t.Fatalf("CreateUser: %v", err)
+		t.Fatal("Migrate with negative schema version: want error, got nil")
 	}
 }
 
@@ -489,10 +449,128 @@ func TestUserByNameLastLoginRoundTrip(t *testing.T) {
 
 func TestMigrateRejectsNewerVersion(t *testing.T) {
 	db := openTestDB(t)
-	if _, err := db.Exec(context.Background(), "PRAGMA user_version = 99"); err != nil {
-		t.Fatalf("set user_version: %v", err)
+	if _, err := db.Exec(context.Background(), "DELETE FROM schema_migrations"); err != nil {
+		t.Fatalf("clear schema_migrations: %v", err)
+	}
+	if _, err := db.Exec(context.Background(), "INSERT INTO schema_migrations (version) VALUES (99)"); err != nil {
+		t.Fatalf("set version: %v", err)
 	}
 	if err := db.Migrate(); err == nil {
-		t.Fatal("Migrate with newer user_version: want error, got nil")
+		t.Fatal("Migrate with newer schema version: want error, got nil")
+	}
+}
+
+func TestNoteRoundTripPreservesTimeAndBool(t *testing.T) {
+	db := openTestDB(t)
+	ctx := context.Background()
+	if err := db.CreateUser(ctx, store.User{ID: "u1", Username: "alice", Hash: "x"}); err != nil {
+		t.Fatal(err)
+	}
+	created := time.Date(2026, 12, 14, 9, 30, 0, 0, time.UTC)
+	updated := time.Date(2026, 12, 15, 10, 0, 0, 0, time.UTC)
+	deleted := time.Date(2026, 12, 16, 11, 0, 0, 0, time.UTC)
+	want := store.Note{
+		ID: "n1", UserID: "u1", Title: "t", CreatedAt: created, UpdatedAt: updated,
+		Revision: 1, BodyText: "body", DeletedAt: &deleted, SizeBytes: 42, HasMermaid: true,
+	}
+	if err := db.UpsertNote(ctx, want); err != nil {
+		t.Fatal(err)
+	}
+	got, err := db.NoteByID(ctx, "n1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !got.CreatedAt.Equal(created) || got.CreatedAt.Location() != time.UTC {
+		t.Fatalf("CreatedAt = %v, want %v UTC", got.CreatedAt, created)
+	}
+	if !got.UpdatedAt.Equal(updated) || got.UpdatedAt.Location() != time.UTC {
+		t.Fatalf("UpdatedAt = %v, want %v UTC", got.UpdatedAt, updated)
+	}
+	if got.DeletedAt == nil || !got.DeletedAt.Equal(deleted) || got.DeletedAt.Location() != time.UTC {
+		t.Fatalf("DeletedAt = %v, want %v UTC", got.DeletedAt, deleted)
+	}
+	if !got.HasMermaid {
+		t.Fatal("HasMermaid = false, want true")
+	}
+	if got.SizeBytes != 42 {
+		t.Fatalf("SizeBytes = %d, want 42", got.SizeBytes)
+	}
+}
+
+func TestTagDuplicateAndForeignGet(t *testing.T) {
+	db := openTestDB(t)
+	ctx := context.Background()
+	if err := db.CreateUser(ctx, store.User{ID: "u1", Username: "alice", Hash: "x"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.CreateUser(ctx, store.User{ID: "u2", Username: "bob", Hash: "x"}); err != nil {
+		t.Fatal(err)
+	}
+	tag, err := db.CreateTag(ctx, "u1", "Work")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.CreateTag(ctx, "u1", "work"); !errors.Is(err, store.ErrDuplicate) {
+		t.Fatalf("duplicate folded tag err = %v, want ErrDuplicate", err)
+	}
+	if _, err := db.GetTag(ctx, "u2", tag.ID); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("foreign GetTag err = %v, want ErrNotFound", err)
+	}
+}
+
+func TestNoteTagsForeignKeys(t *testing.T) {
+	db := openTestDB(t)
+	ctx := context.Background()
+	if err := db.CreateUser(ctx, store.User{ID: "u1", Username: "alice", Hash: "x"}); err != nil {
+		t.Fatal(err)
+	}
+	work, err := db.CreateTag(ctx, "u1", "work")
+	if err != nil {
+		t.Fatal(err)
+	}
+	life, err := db.CreateTag(ctx, "u1", "life")
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 12, 14, 9, 0, 0, 0, time.UTC)
+	note := store.Note{
+		ID: "n1", UserID: "u1", Title: "t", CreatedAt: now, UpdatedAt: now,
+		Revision: 1, BodyText: "b",
+	}
+	if err := db.UpsertNoteWithTags(ctx, note, []string{work.ID, life.ID}); err != nil {
+		t.Fatal(err)
+	}
+	share, err := db.CreateTagShare(ctx, "u1", work.ID, "hash-work", now, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = share
+
+	if _, err := db.Exec(ctx, "DELETE FROM notes WHERE id = $1", "n1"); err == nil {
+		t.Fatal("deleting a note with note_tags links must fail the foreign key")
+	}
+
+	if _, err := db.Exec(ctx, "DELETE FROM tags WHERE id = $1", work.ID); err != nil {
+		t.Fatalf("delete tag: %v", err)
+	}
+	var tagShares, links int
+	if err := db.QueryRowContext(ctx, "SELECT count(*) FROM tag_share_links WHERE tag_id = $1", work.ID).Scan(&tagShares); err != nil {
+		t.Fatal(err)
+	}
+	if tagShares != 0 {
+		t.Fatalf("tag_share_links after tag delete = %d, want 0", tagShares)
+	}
+	if err := db.QueryRowContext(ctx, "SELECT count(*) FROM note_tags WHERE note_id = $1", "n1").Scan(&links); err != nil {
+		t.Fatal(err)
+	}
+	if links != 1 {
+		t.Fatalf("note_tags after tag delete = %d, want 1", links)
+	}
+
+	if _, err := db.Exec(ctx, "DELETE FROM note_tags WHERE note_id = $1", "n1"); err != nil {
+		t.Fatalf("delete links: %v", err)
+	}
+	if _, err := db.Exec(ctx, "DELETE FROM notes WHERE id = $1", "n1"); err != nil {
+		t.Fatalf("delete note after clearing links: %v", err)
 	}
 }

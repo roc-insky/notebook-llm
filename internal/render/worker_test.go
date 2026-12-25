@@ -17,6 +17,7 @@ import (
 
 	"notebook/internal/note"
 	"notebook/internal/store"
+	"notebook/internal/testpg"
 )
 
 // The worker tests are white-box on purpose: they drive processNext one job at
@@ -80,18 +81,7 @@ type workerEnv struct {
 func newWorkerEnv(t *testing.T) *workerEnv {
 	t.Helper()
 	dir := t.TempDir()
-	db, err := store.Open(filepath.Join(dir, "notebook.db"))
-	if err != nil {
-		t.Fatalf("store.Open: %v", err)
-	}
-	t.Cleanup(func() {
-		if err := db.Close(); err != nil {
-			t.Errorf("close db: %v", err)
-		}
-	})
-	if err := db.Migrate(); err != nil {
-		t.Fatalf("Migrate: %v", err)
-	}
+	db := testpg.Open(t)
 	mm := &fakeMermaid{}
 	w := NewWorker(db, mm, dir)
 	w.pollInterval = 5 * time.Millisecond
@@ -175,14 +165,14 @@ type renderRow struct {
 	status   string
 	rendered sql.NullInt64
 	errText  sql.NullString
-	started  sql.NullString
+	started  sql.NullTime
 }
 
 func (f *workerEnv) renderState(id string) renderRow {
 	f.t.Helper()
 	var r renderRow
 	err := f.db.QueryRowContext(context.Background(),
-		"SELECT revision, render_status, rendered_revision, render_error, render_started_at FROM notes WHERE id = ?", id).
+		"SELECT revision, render_status, rendered_revision, render_error, render_started_at FROM notes WHERE id = $1", id).
 		Scan(&r.revision, &r.status, &r.rendered, &r.errText, &r.started)
 	if err != nil {
 		f.t.Fatalf("read render row %s: %v", id, err)
@@ -193,13 +183,14 @@ func (f *workerEnv) renderState(id string) renderRow {
 // noteMeta reads the synchronized index columns the drift repair rewrites.
 func (f *workerEnv) noteMeta(id string) (revision int, title, updatedAt string) {
 	f.t.Helper()
+	var updated time.Time
 	err := f.db.QueryRowContext(context.Background(),
-		"SELECT revision, title, updated_at FROM notes WHERE id = ?", id).
-		Scan(&revision, &title, &updatedAt)
+		"SELECT revision, title, updated_at FROM notes WHERE id = $1", id).
+		Scan(&revision, &title, &updated)
 	if err != nil {
 		f.t.Fatalf("read note meta %s: %v", id, err)
 	}
-	return revision, title, updatedAt
+	return revision, title, updated.UTC().Format(time.RFC3339)
 }
 
 func (f *workerEnv) index(id string) ([]byte, error) {
@@ -450,7 +441,7 @@ func TestWorkerWholePageFailureKeepsOldArtifact(t *testing.T) {
 		t.Fatalf("rendered_revision = %d, want NULL (failure must not advance it)", r.rendered.Int64)
 	}
 	if r.started.Valid {
-		t.Fatalf("render_started_at = %q, want NULL", r.started.String)
+		t.Fatalf("render_started_at = %v, want NULL", r.started.Time)
 	}
 	got, err := f.index(workerTestNote)
 	if err != nil {
@@ -549,7 +540,7 @@ func TestWorkerRendersReadyRowWithNewerRevision(t *testing.T) {
 	// A row can also be ready-and-stale (a save that predates the requeue-on-save
 	// rule, or a restored index). The pending predicate must still pick it up.
 	if _, err := f.db.Exec(context.Background(),
-		"UPDATE notes SET render_status = 'ready' WHERE id = ?", workerTestNote); err != nil {
+		"UPDATE notes SET render_status = 'ready' WHERE id = $1", workerTestNote); err != nil {
 		t.Fatalf("flip row to ready: %v", err)
 	}
 	if r := f.renderState(workerTestNote); r.status != "ready" || r.rendered.Int64 != 1 || r.revision != 2 {
@@ -600,8 +591,8 @@ func TestRunResetsRenderingOnStartup(t *testing.T) {
 	f := newWorkerEnv(t)
 	f.save(workerTestNote, 1, "hello")
 	if _, err := f.db.Exec(context.Background(),
-		"UPDATE notes SET render_status = 'rendering', render_started_at = ? WHERE id = ?",
-		time.Now().UTC().Format(time.RFC3339), workerTestNote); err != nil {
+		"UPDATE notes SET render_status = 'rendering', render_started_at = $1 WHERE id = $2",
+		time.Now().UTC(), workerTestNote); err != nil {
 		t.Fatal(err)
 	}
 	f.mm.fn = func(ctx context.Context, srcs []string) ([]string, error) {
@@ -720,10 +711,15 @@ func TestWorkerFailsAfterRepeatedRevisionSyncFailures(t *testing.T) {
 	f := newWorkerEnv(t)
 	f.save(workerTestNote, 1, "v1")
 	f.rewriteFile(workerTestNote, 3, "v3")
-	if _, err := f.db.Exec(context.Background(),
-		"CREATE TRIGGER refuse_revision_sync BEFORE UPDATE OF revision ON notes "+
-			"BEGIN SELECT RAISE(ABORT, 'sync blocked'); END"); err != nil {
-		t.Fatalf("create trigger: %v", err)
+	for _, stmt := range []string{
+		"CREATE OR REPLACE FUNCTION refuse_revision_sync() RETURNS trigger LANGUAGE plpgsql AS $$ " +
+			"BEGIN RAISE EXCEPTION 'sync blocked'; END $$",
+		"CREATE TRIGGER refuse_revision_sync BEFORE UPDATE OF revision ON notes " +
+			"FOR EACH ROW EXECUTE FUNCTION refuse_revision_sync()",
+	} {
+		if _, err := f.db.Exec(context.Background(), stmt); err != nil {
+			t.Fatalf("create trigger: %v", err)
+		}
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -876,11 +872,11 @@ func TestWorkerRetriesMarkRenderReadyOnce(t *testing.T) {
 	f := newWorkerEnv(t)
 	f.save(workerTestNote, 1, "hello")
 	for _, stmt := range []string{
-		"CREATE TABLE ready_probe (n INTEGER NOT NULL)",
-		"INSERT INTO ready_probe VALUES (0)",
+		"CREATE SEQUENCE ready_probe_seq",
+		"CREATE OR REPLACE FUNCTION fail_first_ready() RETURNS trigger LANGUAGE plpgsql AS $$ " +
+			"BEGIN IF nextval('ready_probe_seq') = 1 THEN RAISE EXCEPTION 'injected ready failure'; END IF; RETURN NEW; END $$",
 		"CREATE TRIGGER fail_first_ready BEFORE UPDATE OF rendered_revision ON notes " +
-			"WHEN (SELECT n FROM ready_probe) = 0 " +
-			"BEGIN UPDATE ready_probe SET n = 1; SELECT RAISE(FAIL, 'injected ready failure'); END",
+			"FOR EACH ROW EXECUTE FUNCTION fail_first_ready()",
 	} {
 		if _, err := f.db.Exec(context.Background(), stmt); err != nil {
 			t.Fatalf("prepare retry probe (%s): %v", stmt, err)
@@ -894,12 +890,12 @@ func TestWorkerRetriesMarkRenderReadyOnce(t *testing.T) {
 	if r.status != "ready" || !r.rendered.Valid || r.rendered.Int64 != 1 {
 		t.Fatalf("row = %+v, want ready at 1 after the inline retry", r)
 	}
-	var probe int
-	if err := f.db.QueryRowContext(context.Background(), "SELECT n FROM ready_probe").Scan(&probe); err != nil {
+	var probe int64
+	if err := f.db.QueryRowContext(context.Background(), "SELECT last_value FROM ready_probe_seq").Scan(&probe); err != nil {
 		t.Fatalf("read probe: %v", err)
 	}
-	if probe != 1 {
-		t.Fatalf("probe = %d, want 1 (only the first write-back was injected)", probe)
+	if probe != 2 {
+		t.Fatalf("probe = %d, want 2 (one injected failure and one successful write-back)", probe)
 	}
 	if _, err := f.index(workerTestNote); err != nil {
 		t.Fatalf("artifact missing after retried write-back: %v", err)
@@ -915,10 +911,13 @@ func TestWorkerRetriesMarkRenderReadyOnce(t *testing.T) {
 func TestRunReadySignalsAfterResettingRendering(t *testing.T) {
 	f := newWorkerEnv(t)
 	f.save(workerTestNote, 1, "hello")
-	const when = "2026-12-14T10:00:01Z"
+	when, err := time.Parse(time.RFC3339, "2026-12-14T10:00:01Z")
+	if err != nil {
+		t.Fatal(err)
+	}
 	if _, err := f.db.Exec(context.Background(),
-		"UPDATE notes SET render_status = 'rendering', render_started_at = ?, render_error = 'stale', "+
-			"rendered_revision = NULL, deleted_at = ? WHERE id = ?", when, when, workerTestNote); err != nil {
+		"UPDATE notes SET render_status = 'rendering', render_started_at = $1, render_error = 'stale', "+
+			"rendered_revision = NULL, deleted_at = $2 WHERE id = $3", when, when, workerTestNote); err != nil {
 		t.Fatalf("prepare interrupted render: %v", err)
 	}
 
@@ -941,7 +940,7 @@ func TestRunReadySignalsAfterResettingRendering(t *testing.T) {
 		t.Fatalf("status when ready closed = %q, want queued: the reset ran after readiness", r.status)
 	}
 	if r.started.Valid {
-		t.Fatalf("render_started_at when ready closed = %q, want NULL", r.started.String)
+		t.Fatalf("render_started_at when ready closed = %v, want NULL", r.started.Time)
 	}
 	if r.errText.Valid {
 		t.Fatalf("render_error when ready closed = %q, want NULL", r.errText.String)

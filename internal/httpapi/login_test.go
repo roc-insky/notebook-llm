@@ -243,10 +243,10 @@ func TestMeExpiredSession(t *testing.T) {
 	token := "expired-token"
 	now := time.Now().UTC()
 	if _, err := e.DB.Exec(context.Background(),
-		"INSERT INTO sessions (id, user_id, created_at, expires_at) VALUES (?, ?, ?, ?)",
+		"INSERT INTO sessions (id, user_id, created_at, expires_at) VALUES ($1, $2, $3, $4)",
 		sessionID(token), u.ID,
-		now.Add(-8*24*time.Hour).Format(time.RFC3339),
-		now.Add(-time.Hour).Format(time.RFC3339)); err != nil {
+		now.Add(-8*24*time.Hour),
+		now.Add(-time.Hour)); err != nil {
 		t.Fatalf("insert expired session: %v", err)
 	}
 

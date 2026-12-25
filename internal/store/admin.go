@@ -65,7 +65,7 @@ func (db *DB) ListUsers(ctx context.Context) ([]User, error) {
 // UserByID returns one account. A missing id returns ErrNotFound.
 func (db *DB) UserByID(ctx context.Context, id string) (User, error) {
 	row := db.QueryRowContext(ctx,
-		"SELECT id, username, pass_hash, role, disabled, created_at, last_login_at FROM users WHERE id = ?", id)
+		"SELECT id, username, pass_hash, role, disabled, created_at, last_login_at FROM users WHERE id = $1", id)
 	u, err := scanUser(row)
 	if errors.Is(err, sql.ErrNoRows) {
 		return User{}, fmt.Errorf("%w: user %q: %w", ErrNotFound, id, err)
@@ -84,7 +84,7 @@ func (db *DB) SetUserPassword(ctx context.Context, id, hash string) error {
 	if hash == "" {
 		return errors.New("store: set password: empty hash")
 	}
-	res, err := db.Exec(ctx, "UPDATE users SET pass_hash = ? WHERE id = ?", hash, id)
+	res, err := db.Exec(ctx, "UPDATE users SET pass_hash = $1 WHERE id = $2", hash, id)
 	if err != nil {
 		return fmt.Errorf("store: set password for user %q: %w", id, err)
 	}
@@ -116,7 +116,7 @@ func (db *DB) ResetUserPassword(ctx context.Context, id, hash, actorID string) e
 	}
 	defer tx.Rollback() // no-op after a successful commit
 
-	res, err := tx.ExecContext(ctx, "UPDATE users SET pass_hash = ? WHERE id = ?", hash, id)
+	res, err := tx.ExecContext(ctx, "UPDATE users SET pass_hash = $1 WHERE id = $2", hash, id)
 	if err != nil {
 		return fmt.Errorf("store: reset password for user %q: %w", id, err)
 	}
@@ -127,7 +127,7 @@ func (db *DB) ResetUserPassword(ctx context.Context, id, hash, actorID string) e
 	if n == 0 {
 		return fmt.Errorf("%w: user %q", ErrNotFound, id)
 	}
-	if _, err := tx.ExecContext(ctx, "DELETE FROM sessions WHERE user_id = ?", id); err != nil {
+	if _, err := tx.ExecContext(ctx, "DELETE FROM sessions WHERE user_id = $1", id); err != nil {
 		return fmt.Errorf("store: reset password for user %q: revoke sessions: %w", id, err)
 	}
 	if err := appendAudit(ctx, tx, actorID, AuditResetPassword, id); err != nil {
@@ -146,11 +146,11 @@ func (db *DB) ResetUserPassword(ctx context.Context, id, hash, actorID string) e
 // The guard is part of the UPDATE rather than a preceding COUNT: the row only
 // matches when the requested state is "enabled", the target is not an
 // administrator, the target is already disabled, or a second enabled
-// administrator exists. SQLite serializes writers, so two concurrent disables
-// cannot both observe "another admin exists" and leave nobody in charge; the
-// correctness does not depend on the pool being one connection. An UPDATE that
-// matches no row is either an unknown id or the refused last admin, so the
-// same transaction reads the row back to tell those apart.
+// administrator exists. An advisory transaction lock serializes concurrent
+// guard evaluations, so two concurrent disables cannot both observe "another
+// admin exists" and leave nobody in charge. An UPDATE that matches no row is
+// either an unknown id or the refused last admin, so the same transaction reads the row
+// back to tell those apart.
 func (db *DB) SetUserDisabledGuarded(ctx context.Context, id string, disabled bool) error {
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
@@ -158,14 +158,19 @@ func (db *DB) SetUserDisabledGuarded(ctx context.Context, id string, disabled bo
 	}
 	defer tx.Rollback() // no-op after a successful commit
 
-	// The third parameter is the requested flag again: when it is 0 (enable)
-	// the guard clause is true and the row always matches.
+	// Serialize the last-admin guard across concurrent transactions.
+	if _, err := tx.ExecContext(ctx, "SELECT pg_advisory_xact_lock(736692620301)"); err != nil {
+		return fmt.Errorf("store: set disabled for user %q: lock: %w", id, err)
+	}
+
+	// The third parameter is the requested flag again: when it is false
+	// (enable) the guard clause is true and the row always matches.
 	res, err := tx.ExecContext(ctx, `
-		UPDATE users SET disabled = ?
-		 WHERE id = ?
-		   AND (? = 0 OR role <> ? OR disabled = 1
-		        OR (SELECT COUNT(*) FROM users WHERE role = ? AND disabled = 0) > 1)`,
-		boolToInt(disabled), id, boolToInt(disabled), RoleAdmin, RoleAdmin)
+		UPDATE users SET disabled = $1
+		 WHERE id = $2
+		   AND ($3 = false OR role <> $4 OR disabled = true
+		        OR (SELECT COUNT(*) FROM users WHERE role = $5 AND disabled = false) > 1)`,
+		disabled, id, disabled, RoleAdmin, RoleAdmin)
 	if err != nil {
 		return fmt.Errorf("store: set disabled for user %q: %w", id, err)
 	}
@@ -175,18 +180,16 @@ func (db *DB) SetUserDisabledGuarded(ctx context.Context, id string, disabled bo
 	}
 	if n == 0 {
 		var role string
-		var current int
+		var current bool
 		scanErr := tx.QueryRowContext(ctx,
-			"SELECT role, disabled FROM users WHERE id = ?", id).Scan(&role, &current)
+			"SELECT role, disabled FROM users WHERE id = $1", id).Scan(&role, &current)
 		switch {
 		case errors.Is(scanErr, sql.ErrNoRows):
 			return fmt.Errorf("%w: user %q: %w", ErrNotFound, id, scanErr)
 		case scanErr != nil:
 			return fmt.Errorf("store: set disabled for user %q: %w", id, scanErr)
-		case boolToInt(disabled) == current:
-			// Already in the requested state. SQLite may or may not count an
-			// UPDATE that stores the value a row already holds, so treat a
-			// zero count as the successful no-op it is.
+		case disabled == current:
+			// Already in the requested state.
 		default:
 			return fmt.Errorf("%w: user %q", ErrLastAdmin, id)
 		}
@@ -221,8 +224,8 @@ func appendAudit(ctx context.Context, ex auditWriter, actorID, action, targetID 
 		return fmt.Errorf("store: append audit: %w", err)
 	}
 	if _, err := ex.ExecContext(ctx,
-		"INSERT INTO audit_log (id, actor_id, action, target_id, at) VALUES (?, ?, ?, ?, ?)",
-		id, actorID, action, targetID, formatTime(time.Now().UTC())); err != nil {
+		"INSERT INTO audit_log (id, actor_id, action, target_id, at) VALUES ($1, $2, $3, $4, $5)",
+		id, actorID, action, targetID, time.Now().UTC()); err != nil {
 		return fmt.Errorf("store: append audit %q: %w", action, err)
 	}
 	return nil
@@ -236,14 +239,14 @@ func (db *DB) AppendAudit(ctx context.Context, actorID, action, targetID string)
 }
 
 // ListAudit returns the newest audit rows, up to limit (capped at 200). Ties on
-// the second-precision at column fall back to insertion order via rowid, so two
-// actions in the same second still read newest-first.
+// the at column fall back to the row id, so two actions in the same instant
+// still read in a stable order.
 func (db *DB) ListAudit(ctx context.Context, limit int) ([]AuditEntry, error) {
 	if limit <= 0 || limit > auditMaxLimit {
 		limit = auditMaxLimit
 	}
 	rows, err := db.QueryContext(ctx,
-		"SELECT at, actor_id, action, target_id FROM audit_log ORDER BY at DESC, rowid DESC LIMIT ?", limit)
+		"SELECT at, actor_id, action, target_id FROM audit_log ORDER BY at DESC, id DESC LIMIT $1", limit)
 	if err != nil {
 		return nil, fmt.Errorf("store: list audit: %w", err)
 	}
@@ -252,17 +255,13 @@ func (db *DB) ListAudit(ctx context.Context, limit int) ([]AuditEntry, error) {
 	entries := make([]AuditEntry, 0, limit)
 	for rows.Next() {
 		var (
-			at             string
+			at             time.Time
 			actor, act, tg string
 		)
 		if err := rows.Scan(&at, &actor, &act, &tg); err != nil {
 			return nil, fmt.Errorf("store: list audit: scan: %w", err)
 		}
-		t, err := parseTime(at)
-		if err != nil {
-			return nil, fmt.Errorf("store: list audit: bad at %q: %w", at, err)
-		}
-		entries = append(entries, AuditEntry{At: t, ActorID: actor, Action: act, TargetID: tg})
+		entries = append(entries, AuditEntry{At: at.UTC(), ActorID: actor, Action: act, TargetID: tg})
 	}
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("store: list audit: %w", err)

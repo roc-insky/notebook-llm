@@ -278,41 +278,6 @@ func (s *Server) validateTagIDs(ctx context.Context, userID string, ids []string
 	return out, nil
 }
 
-// liveTagIDs returns the subset of ids that still exists in the caller's
-// catalog, deduplicated and sorted. It is used for reads and for omitted-field
-// updates, so orphan IDs left in files after a tag deletion are hidden and
-// cleaned by the next normal save.
-func (s *Server) liveTagIDs(ctx context.Context, userID string, ids []string) ([]string, error) {
-	if len(ids) == 0 {
-		return []string{}, nil
-	}
-	if s.db == nil {
-		return normalizedIDSet(ids), nil
-	}
-	tags, err := s.db.ListTags(ctx, userID, "")
-	if err != nil {
-		return nil, err
-	}
-	valid := make(map[string]struct{}, len(tags))
-	for _, tag := range tags {
-		valid[tag.ID] = struct{}{}
-	}
-	out := make([]string, 0, len(ids))
-	seen := make(map[string]struct{}, len(ids))
-	for _, id := range ids {
-		if _, ok := valid[id]; !ok {
-			continue
-		}
-		if _, ok := seen[id]; ok {
-			continue
-		}
-		seen[id] = struct{}{}
-		out = append(out, id)
-	}
-	sort.Strings(out)
-	return out, nil
-}
-
 func writeTagIDsError(w http.ResponseWriter, err error) {
 	if errors.Is(err, store.ErrNotFound) {
 		writeError(w, http.StatusBadRequest, "invalid_tag", "tagIds contains an unknown or unavailable tag")

@@ -46,7 +46,6 @@ type Front struct {
 	UpdatedAt time.Time  `yaml:"updatedAt"`
 	Revision  int        `yaml:"revision"`
 	DeletedAt *time.Time `yaml:"deletedAt"`
-	TagIDs    []string   `yaml:"tagIds"`
 }
 
 // Doc is a note: its front-matter plus the body bytes as stored.
@@ -58,42 +57,13 @@ type Doc struct {
 // rawFront mirrors Front with times kept as strings, so the codec controls
 // parsing and never depends on yaml's implicit timestamp handling.
 type rawFront struct {
-	ID        string    `yaml:"id"`
-	Title     string    `yaml:"title"`
-	Owner     string    `yaml:"owner"`
-	CreatedAt string    `yaml:"createdAt"`
-	UpdatedAt string    `yaml:"updatedAt"`
-	Revision  int       `yaml:"revision"`
-	DeletedAt *string   `yaml:"deletedAt"`
-	TagIDs    tagIDList `yaml:"tagIds"`
-}
-
-// tagIDList decodes the optional tagIds front-matter key. Only a sequence of
-// scalar IDs is accepted; a missing key or an explicit null means no tags.
-// Whether an ID exists or belongs to the note's owner is a store concern.
-type tagIDList []string
-
-func (ids *tagIDList) UnmarshalYAML(node *yaml.Node) error {
-	switch node.Kind {
-	case yaml.ScalarNode:
-		if node.Tag == "!!null" {
-			*ids = nil
-			return nil
-		}
-		return fmt.Errorf("%w: tagIds must be a sequence", ErrInvalidFrontMatter)
-	case yaml.SequenceNode:
-		out := make(tagIDList, 0, len(node.Content))
-		for _, item := range node.Content {
-			if item.Kind != yaml.ScalarNode || item.Tag != "!!str" {
-				return fmt.Errorf("%w: tagIds entries must be strings", ErrInvalidFrontMatter)
-			}
-			out = append(out, item.Value)
-		}
-		*ids = out
-		return nil
-	default:
-		return fmt.Errorf("%w: tagIds must be a sequence", ErrInvalidFrontMatter)
-	}
+	ID        string  `yaml:"id"`
+	Title     string  `yaml:"title"`
+	Owner     string  `yaml:"owner"`
+	CreatedAt string  `yaml:"createdAt"`
+	UpdatedAt string  `yaml:"updatedAt"`
+	Revision  int     `yaml:"revision"`
+	DeletedAt *string `yaml:"deletedAt"`
 }
 
 // Encode renders d as a note.md file: a "---" line, the YAML front matter, a
@@ -144,16 +114,6 @@ func encodeFront(f Front) ([]byte, error) {
 	} else {
 		add("deletedAt", &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!null", Value: "null"})
 	}
-	// Older files have no tagIds key. Omit it when there are no tags so
-	// re-encoding such a file does not change its front matter.
-	if len(f.TagIDs) > 0 {
-		tags := &yaml.Node{Kind: yaml.SequenceNode, Tag: "!!seq"}
-		for _, id := range f.TagIDs {
-			tags.Content = append(tags.Content, stringNode(id))
-		}
-		add("tagIds", tags)
-	}
-
 	b, err := yaml.Marshal(root)
 	if err != nil {
 		return nil, fmt.Errorf("note: encode front matter: %w", err)
@@ -234,7 +194,6 @@ func (raw rawFront) front() (Front, error) {
 		UpdatedAt: updated,
 		Revision:  raw.Revision,
 		DeletedAt: deleted,
-		TagIDs:    []string(raw.TagIDs),
 	}, nil
 }
 

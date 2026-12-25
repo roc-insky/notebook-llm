@@ -84,13 +84,13 @@ func hashExposureConfirmation(raw string) string {
 	return hex.EncodeToString(sum[:])
 }
 
-func exposureChangeDigest(doc note.Doc) string {
-	tagIDs := append([]string(nil), doc.Front.TagIDs...)
-	sort.Strings(tagIDs)
+func exposureChangeDigest(doc note.Doc, tagIDs []string) string {
+	ids := append([]string(nil), tagIDs...)
+	sort.Strings(ids)
 	h := sha256.New()
 	writeExposureField(h, doc.Front.Title)
 	writeExposureField(h, doc.Body)
-	for _, id := range tagIDs {
+	for _, id := range ids {
 		writeExposureField(h, id)
 	}
 	return hex.EncodeToString(h.Sum(nil))
@@ -152,7 +152,7 @@ func (s *Server) exposureScopes(ctx context.Context, userID string, tagIDs []str
 // be called with the account tag-write lock held (before the note lock where
 // both are needed) and before any file write. It returns true when the caller
 // may proceed; false means it has already written the rejection response.
-func (s *Server) confirmTagExposure(w http.ResponseWriter, r *http.Request, userID, operation, noteID string, revision int, next note.Doc, addedTagIDs []string) bool {
+func (s *Server) confirmTagExposure(w http.ResponseWriter, r *http.Request, userID, operation, noteID string, revision int, next note.Doc, nextTagIDs, addedTagIDs []string) bool {
 	now := time.Now().UTC()
 	scopes, err := s.exposureScopes(r.Context(), userID, addedTagIDs, now)
 	if err != nil {
@@ -170,7 +170,7 @@ func (s *Server) confirmTagExposure(w http.ResponseWriter, r *http.Request, user
 		Operation:    operation,
 		NoteID:       noteID,
 		Revision:     revision,
-		ChangeDigest: exposureChangeDigest(next),
+		ChangeDigest: exposureChangeDigest(next, nextTagIDs),
 	}
 	current := make(map[string]struct{})
 	for _, scope := range scopes {

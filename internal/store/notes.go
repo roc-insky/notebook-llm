@@ -14,6 +14,11 @@ import (
 // file is still the truth, so callers log this and let reindex repair the row.
 var ErrStaleIndex = errors.New("store: stale note index")
 
+// ErrNoteHasTags reports that a note row still has note_tags links. Reindex
+// must keep such a row (and report it) instead of silently dropping the links;
+// purge removes links and row together through DeleteNoteRowIfDeleted.
+var ErrNoteHasTags = errors.New("store: note still has tag links")
+
 // Note is the derived index row for one note.md. BodyText is the body as
 // stored and is only loaded by NoteByID; list queries leave it empty so a long
 // note does not cost 2 MiB per row.
@@ -28,8 +33,9 @@ type Note struct {
 	DeletedAt  *time.Time
 	SizeBytes  int64
 	HasMermaid bool
-	// TagIDs are the derived note-tag relations, sorted by tag ID. They are
-	// read from note_tags and written by UpsertNote/UpsertNoteFromFile.
+	// TagIDs are the note-tag relations read from note_tags, sorted by tag
+	// ID. UpsertNote/UpsertNoteFromFile ignore this field: links are written
+	// only through UpsertNoteWithTags or ReplaceNoteTags.
 	TagIDs []string
 }
 
@@ -50,6 +56,17 @@ const noteSummaryColumns = "id, user_id, title, created_at, updated_at, revision
 // write can never roll the index back to an older revision; that refusal
 // returns ErrStaleIndex. Reindex (which reads the files) is the repair path.
 func (db *DB) UpsertNote(ctx context.Context, n Note) error {
+	return db.upsertNote(ctx, n, nil, false)
+}
+
+// UpsertNoteWithTags writes n and replaces its note_tags links with tagIDs in
+// one transaction. The revision guard is the same as UpsertNote: a stale
+// upsert returns ErrStaleIndex and rolls the link replacement back with it.
+func (db *DB) UpsertNoteWithTags(ctx context.Context, n Note, tagIDs []string) error {
+	return db.upsertNote(ctx, n, tagIDs, true)
+}
+
+func (db *DB) upsertNote(ctx context.Context, n Note, tagIDs []string, replaceTags bool) error {
 	if n.ID == "" {
 		return errors.New("store: upsert note: empty id")
 	}
@@ -68,7 +85,7 @@ func (db *DB) UpsertNote(ctx context.Context, n Note) error {
 
 	res, err := tx.ExecContext(ctx,
 		"INSERT INTO notes (id, user_id, title, created_at, updated_at, revision, body_text, deleted_at, size_bytes, has_mermaid) "+
-			"VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "+
+			"VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) "+
 			"ON CONFLICT(id) DO UPDATE SET "+
 			"user_id = excluded.user_id, "+
 			"title = excluded.title, "+
@@ -89,8 +106,8 @@ func (db *DB) UpsertNote(ctx context.Context, n Note) error {
 			"render_error = CASE WHEN excluded.revision > notes.revision THEN NULL ELSE notes.render_error END, "+
 			"render_started_at = CASE WHEN excluded.revision > notes.revision THEN NULL ELSE notes.render_started_at END "+
 			"WHERE excluded.revision >= notes.revision",
-		n.ID, n.UserID, n.Title, formatTime(n.CreatedAt), formatTime(n.UpdatedAt), n.Revision,
-		n.BodyText, nullableTime(n.DeletedAt), n.SizeBytes, boolToInt(n.HasMermaid))
+		n.ID, n.UserID, n.Title, timeValue(n.CreatedAt), timeValue(n.UpdatedAt), n.Revision,
+		n.BodyText, nullableTime(n.DeletedAt), n.SizeBytes, n.HasMermaid)
 	if err != nil {
 		return fmt.Errorf("store: upsert note %q: %w", n.ID, err)
 	}
@@ -101,11 +118,13 @@ func (db *DB) UpsertNote(ctx context.Context, n Note) error {
 	if affected == 0 {
 		return fmt.Errorf("%w: note %q revision %d", ErrStaleIndex, n.ID, n.Revision)
 	}
-	// The note row and its derived tag relations are one transaction: a stale
-	// upsert must not clear relations, and a failed relation write must not
-	// leave a half-saved note.
-	if err := replaceNoteTags(ctx, tx, n.ID, n.UserID, n.TagIDs); err != nil {
-		return fmt.Errorf("store: upsert note %q tags: %w", n.ID, err)
+	if replaceTags {
+		// The note row and its tag relations are one transaction: a stale
+		// upsert must not clear relations, and a failed relation write must not
+		// leave a half-saved note.
+		if err := replaceNoteTags(ctx, tx, n.ID, n.UserID, tagIDs); err != nil {
+			return fmt.Errorf("store: upsert note %q tags: %w", n.ID, err)
+		}
 	}
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("store: upsert note %q: %w", n.ID, err)
@@ -118,7 +137,7 @@ func (db *DB) UpsertNote(ctx context.Context, n Note) error {
 // returns an error satisfying errors.Is(err, ErrNotFound) and
 // errors.Is(err, sql.ErrNoRows).
 func (db *DB) NoteByID(ctx context.Context, id string) (Note, error) {
-	row := db.QueryRowContext(ctx, "SELECT "+noteColumns+" FROM notes WHERE id = ?", id)
+	row := db.QueryRowContext(ctx, "SELECT "+noteColumns+" FROM notes WHERE id = $1", id)
 	n, err := scanNote(row)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Note{}, fmt.Errorf("%w: note %q: %w", ErrNotFound, id, err)
@@ -139,16 +158,16 @@ func (db *DB) NoteByID(ctx context.Context, id string) (Note, error) {
 // full-text search. Keeping it in one place is why a page and its total cannot
 // disagree about which rows they describe.
 //
-// A non-empty q filters with a case insensitive LIKE over title and body_text.
-// LIKE (not FTS5) is deliberate, because FTS5 does not tokenize CJK text;
-// SQLite's LIKE treats % and _ as wildcards, so q's own % and _ are escaped
-// and matched literally.
+// A non-empty q filters with a case insensitive ILIKE over title and body_text.
+// ILIKE (not a full-text index) is deliberate, because it also matches CJK
+// text; ILIKE treats % and _ as wildcards, so q's own % and _ are escaped and
+// matched literally.
 func notesWhere(userID, q string) (where string, args []any) {
-	where = "user_id = ? AND deleted_at IS NULL"
+	where = "user_id = $1 AND deleted_at IS NULL"
 	args = []any{userID}
 	if q != "" {
 		pattern := "%" + escapeLike(q) + "%"
-		where += " AND (title LIKE ? ESCAPE '\\' OR body_text LIKE ? ESCAPE '\\')"
+		where += " AND (title ILIKE $2 ESCAPE '\\' OR body_text ILIKE $3 ESCAPE '\\')"
 		args = append(args, pattern, pattern)
 	}
 	return where, args
@@ -179,8 +198,8 @@ func (db *DB) ListNotesPage(ctx context.Context, userID, q string, limit, offset
 	}
 
 	where, args := notesWhere(userID, q)
-	query := "SELECT " + noteSummaryColumns + " FROM notes WHERE " + where +
-		" ORDER BY updated_at DESC, id DESC LIMIT ? OFFSET ?"
+	query := fmt.Sprintf("SELECT %s FROM notes WHERE %s ORDER BY updated_at DESC, id DESC LIMIT $%d OFFSET $%d",
+		noteSummaryColumns, where, len(args)+1, len(args)+2)
 	args = append(args, limit, offset)
 
 	rows, err := db.QueryContext(ctx, query, args...)
@@ -200,8 +219,8 @@ func (db *DB) ListNotesPage(ctx context.Context, userID, q string, limit, offset
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("store: list notes for %q: %w", userID, err)
 	}
-	// Close before the second query: the pool has one connection, so reading
-	// tags while these rows are still open would block forever.
+	// Close before the second query so these rows' connection is released
+	// before tags are read.
 	if err := rows.Close(); err != nil {
 		return nil, fmt.Errorf("store: list notes for %q: %w", userID, err)
 	}
@@ -224,7 +243,7 @@ func (db *DB) ListNotes(ctx context.Context, userID, q string, limit int) ([]Not
 // accessor; it must not have to reach into the HTTP layer.
 func (db *DB) ListDeletedNotes(ctx context.Context, userID string) ([]Note, error) {
 	rows, err := db.QueryContext(ctx,
-		"SELECT "+noteSummaryColumns+" FROM notes WHERE user_id = ? AND deleted_at IS NOT NULL "+
+		"SELECT "+noteSummaryColumns+" FROM notes WHERE user_id = $1 AND deleted_at IS NOT NULL "+
 			"ORDER BY updated_at DESC, id DESC", userID)
 	if err != nil {
 		return nil, fmt.Errorf("store: list deleted notes for %q: %w", userID, err)
@@ -254,60 +273,37 @@ func (db *DB) ListDeletedNotes(ctx context.Context, userID string) ([]Note, erro
 // scanNote scans a row that includes body_text.
 func scanNote(row rowScanner) (Note, error) {
 	var (
-		n         Note
-		created   string
-		updated   string
-		isMermaid int
-		deleted   sql.NullString
+		n       Note
+		deleted sql.NullTime
 	)
-	if err := row.Scan(&n.ID, &n.UserID, &n.Title, &created, &updated, &n.Revision,
-		&n.BodyText, &deleted, &n.SizeBytes, &isMermaid); err != nil {
+	if err := row.Scan(&n.ID, &n.UserID, &n.Title, &n.CreatedAt, &n.UpdatedAt, &n.Revision,
+		&n.BodyText, &deleted, &n.SizeBytes, &n.HasMermaid); err != nil {
 		return Note{}, err
 	}
-	return finishNoteScan(n, created, updated, deleted, isMermaid)
+	return finishNoteScan(n, deleted)
 }
 
 // scanNoteSummary scans a row without body_text.
 func scanNoteSummary(row rowScanner) (Note, error) {
 	var (
-		n         Note
-		created   string
-		updated   string
-		isMermaid int
-		deleted   sql.NullString
+		n       Note
+		deleted sql.NullTime
 	)
-	if err := row.Scan(&n.ID, &n.UserID, &n.Title, &created, &updated, &n.Revision,
-		&deleted, &n.SizeBytes, &isMermaid); err != nil {
+	if err := row.Scan(&n.ID, &n.UserID, &n.Title, &n.CreatedAt, &n.UpdatedAt, &n.Revision,
+		&deleted, &n.SizeBytes, &n.HasMermaid); err != nil {
 		return Note{}, err
 	}
-	return finishNoteScan(n, created, updated, deleted, isMermaid)
+	return finishNoteScan(n, deleted)
 }
 
-func finishNoteScan(n Note, created, updated string, deleted sql.NullString, isMermaid int) (Note, error) {
-	var err error
-	if n.CreatedAt, err = parseTime(created); err != nil {
-		return Note{}, fmt.Errorf("bad created_at %q: %w", created, err)
-	}
-	if n.UpdatedAt, err = parseTime(updated); err != nil {
-		return Note{}, fmt.Errorf("bad updated_at %q: %w", updated, err)
-	}
-	n.HasMermaid = isMermaid != 0
+func finishNoteScan(n Note, deleted sql.NullTime) (Note, error) {
+	n.CreatedAt = n.CreatedAt.UTC()
+	n.UpdatedAt = n.UpdatedAt.UTC()
 	if deleted.Valid {
-		t, err := parseTime(deleted.String)
-		if err != nil {
-			return Note{}, fmt.Errorf("bad deleted_at %q: %w", deleted.String, err)
-		}
+		t := deleted.Time.UTC()
 		n.DeletedAt = &t
 	}
 	return n, nil
-}
-
-// nullableTime renders a nil or zero instant as SQL NULL.
-func nullableTime(t *time.Time) any {
-	if t == nil || t.IsZero() {
-		return nil
-	}
-	return formatTime(*t)
 }
 
 // escapeLike makes s a literal LIKE pattern fragment: the wildcards % and _,
@@ -367,9 +363,9 @@ func (db *DB) ClaimNextRender(ctx context.Context, startedAt time.Time) (RenderJ
 	}
 
 	res, err := tx.ExecContext(ctx,
-		"UPDATE notes SET render_status = 'rendering', render_started_at = ? "+
-			"WHERE id = ? AND revision = ? AND deleted_at IS NULL AND "+renderPendingPredicate,
-		formatTime(startedAt), job.NoteID, job.Revision)
+		"UPDATE notes SET render_status = 'rendering', render_started_at = $1 "+
+			"WHERE id = $2 AND revision = $3 AND deleted_at IS NULL AND "+renderPendingPredicate,
+		timeValue(startedAt), job.NoteID, job.Revision)
 	if err != nil {
 		return RenderJob{}, fmt.Errorf("store: claim render %q: %w", job.NoteID, err)
 	}
@@ -414,7 +410,7 @@ func (db *DB) ResetRendering(ctx context.Context) (int64, error) {
 func (db *DB) EnqueueRender(ctx context.Context, noteID string) error {
 	res, err := db.Exec(ctx,
 		"UPDATE notes SET render_status = 'queued', render_error = NULL, render_started_at = NULL "+
-			"WHERE id = ? AND render_status = 'failed' AND deleted_at IS NULL", noteID)
+			"WHERE id = $1 AND render_status = 'failed' AND deleted_at IS NULL", noteID)
 	if err != nil {
 		return fmt.Errorf("store: enqueue render %q: %w", noteID, err)
 	}
@@ -427,7 +423,7 @@ func (db *DB) EnqueueRender(ctx context.Context, noteID string) error {
 	}
 
 	var one int
-	err = db.QueryRowContext(ctx, "SELECT 1 FROM notes WHERE id = ? AND deleted_at IS NULL", noteID).Scan(&one)
+	err = db.QueryRowContext(ctx, "SELECT 1 FROM notes WHERE id = $1 AND deleted_at IS NULL", noteID).Scan(&one)
 	if errors.Is(err, sql.ErrNoRows) {
 		return fmt.Errorf("%w: note %q: %w", ErrNotFound, noteID, err)
 	}
@@ -448,10 +444,10 @@ func (db *DB) EnqueueRender(ctx context.Context, noteID string) error {
 // ready again. Revision equality is what proves the artifact is fresh.
 func (db *DB) MarkRenderReady(ctx context.Context, job RenderJob) (bool, error) {
 	res, err := db.Exec(ctx,
-		"UPDATE notes SET rendered_revision = ?, render_status = 'ready', "+
+		"UPDATE notes SET rendered_revision = $1, render_status = 'ready', "+
 			"render_error = NULL, render_started_at = NULL "+
-			"WHERE id = ? AND revision = ? AND render_status = 'rendering' "+
-			"AND (rendered_revision IS NULL OR rendered_revision <= ?)",
+			"WHERE id = $2 AND revision = $3 AND render_status = 'rendering' "+
+			"AND (rendered_revision IS NULL OR rendered_revision <= $4)",
 		job.Revision, job.NoteID, job.Revision, job.Revision)
 	if err != nil {
 		return false, fmt.Errorf("store: mark render ready %q: %w", job.NoteID, err)
@@ -470,7 +466,7 @@ func (db *DB) MarkRenderReady(ctx context.Context, job RenderJob) (bool, error) 
 func (db *DB) MarkRenderQueued(ctx context.Context, noteID string) error {
 	_, err := db.Exec(ctx,
 		"UPDATE notes SET render_status = 'queued', render_error = NULL, render_started_at = NULL "+
-			"WHERE id = ? AND render_status = 'rendering'", noteID)
+			"WHERE id = $1 AND render_status = 'rendering'", noteID)
 	if err != nil {
 		return fmt.Errorf("store: mark render queued %q: %w", noteID, err)
 	}
@@ -487,10 +483,10 @@ func (db *DB) MarkRenderQueued(ctx context.Context, noteID string) error {
 func (db *DB) MarkRenderFailed(ctx context.Context, job RenderJob, message string) error {
 	_, err := db.Exec(ctx,
 		"UPDATE notes SET "+
-			"render_status = CASE WHEN revision = ? THEN 'failed' ELSE 'queued' END, "+
-			"render_error = CASE WHEN revision = ? THEN ? ELSE NULL END, "+
+			"render_status = CASE WHEN revision = $1 THEN 'failed' ELSE 'queued' END, "+
+			"render_error = CASE WHEN revision = $2 THEN $3 ELSE NULL END, "+
 			"render_started_at = NULL "+
-			"WHERE id = ? AND render_status = 'rendering'",
+			"WHERE id = $4 AND render_status = 'rendering'",
 		job.Revision, job.Revision, message, job.NoteID)
 	if err != nil {
 		return fmt.Errorf("store: mark render failed %q: %w", job.NoteID, err)

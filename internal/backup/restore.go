@@ -15,13 +15,14 @@ import (
 
 	"notebook/internal/config"
 	"notebook/internal/datalock"
-	"notebook/internal/reindex"
 	"notebook/internal/store"
 )
 
-// restoreStagePattern names the temporary directory a restore assembles next to
-// the data directory. The leading dot keeps it out of a plain ls.
-const restoreStagePattern = ".notebook-restore-*"
+// restoreStagePrefix names the temporary directories a restore assembles next
+// to the data directory. The leading dot keeps them out of a plain ls.
+const restoreStagePrefix = ".notebook-restore-"
+
+const restoreStagePattern = restoreStagePrefix + "*"
 
 // RestoreOptions controls a restore.
 type RestoreOptions struct {
@@ -30,21 +31,27 @@ type RestoreOptions struct {
 	Force bool
 }
 
-// Restore replaces cfg.DataDir with the snapshot at snapshotPath and rebuilds
-// the index from the restored note files.
+// Restore replaces cfg.DataDir with the note tree from the snapshot at
+// snapshotPath and restores the snapshot's database into cfg.DatabaseURL.
 func Restore(ctx context.Context, cfg config.Config, snapshotPath string) error {
 	return RestoreWithOptions(ctx, cfg, snapshotPath, RestoreOptions{})
 }
 
 // RestoreWithOptions is Restore with explicit options.
 //
-// Safety sequence: the whole replacement — database, note tree and rebuilt
-// index — is assembled and verified in a staging directory next to the target
-// before the target is touched. Every failure before the final swap therefore
-// leaves the current data directory exactly as it was, and retrying does not
-// need -force: there is nothing half-created to replace. With force, the old
-// directory is renamed to a sibling data.bak-<timestamp>, which stays available
-// for manual recovery.
+// Safety sequence: the snapshot is verified and the note tree is assembled in
+// a staging directory next to the target before the target is touched. A
+// journal beside the data directory records the phase. The dump is then applied
+// to the live database in one transaction through psql (pg_restore emits SQL and
+// psql runs it with --single-transaction, so a failed restore rolls the
+// database back), followed by the normal migrations and the collection-link
+// revocation. Only then is the staged note tree swapped into place. A failure
+// before the database commit removes the journal and the stage, leaving the
+// data directory and the database as they were. Once the database is committed
+// the journal is kept: if the process dies before or during the swap, the next
+// start finishes the restore via RecoverPending.
+// With force, the old directory is renamed to a sibling
+// data.bak-<timestamp>, which stays available for manual recovery.
 //
 // A data directory in use by another notebook process is refused (see
 // internal/datalock): swapping the tree under a running server would lose every
@@ -56,11 +63,20 @@ func RestoreWithOptions(ctx context.Context, cfg config.Config, snapshotPath str
 	if strings.TrimSpace(snapshotPath) == "" {
 		return errors.New("restore: empty snapshot path")
 	}
+	if strings.TrimSpace(cfg.DatabaseURL) == "" {
+		return errors.New("restore: database URL required")
+	}
 	dataDir, err := filepath.Abs(cfg.DataDir)
 	if err != nil {
 		return fmt.Errorf("restore: resolve data dir: %w", err)
 	}
 	snapDir, err := filepath.Abs(snapshotPath)
+	if err != nil {
+		return fmt.Errorf("restore: resolve snapshot: %w", err)
+	}
+	// Store the canonical path in the journal so recovery validates the same
+	// directory this process staged from.
+	snapDir, err = filepath.EvalSymlinks(snapDir)
 	if err != nil {
 		return fmt.Errorf("restore: resolve snapshot: %w", err)
 	}
@@ -73,6 +89,13 @@ func RestoreWithOptions(ctx context.Context, cfg config.Config, snapshotPath str
 	}
 
 	manifest, err := readManifest(filepath.Join(snapDir, manifestName))
+	if err != nil {
+		return err
+	}
+
+	// Refuse missing or mismatched client tools before staging or touching the
+	// live database.
+	restoreTool, psqlTool, err := restoreTools(ctx, cfg)
 	if err != nil {
 		return err
 	}
@@ -94,6 +117,18 @@ func RestoreWithOptions(ctx context.Context, cfg config.Config, snapshotPath str
 	}
 	defer oldLock.Close()
 
+	// A restore may have crashed between the caller's pending check and this
+	// lock being taken. Re-check under the lock: proceeding here would pair a
+	// fresh restore with a half-restored tree and journal. The caller releases
+	// the lock (via this return) and recovers before retrying.
+	pending, err := PendingRestore(dataDir)
+	if err != nil {
+		return fmt.Errorf("restore: %w", err)
+	}
+	if pending {
+		return fmt.Errorf("%w: %s", ErrPendingRestore, restoreLogPath(dataDir))
+	}
+
 	// Stage verified copies next to the data directory. The current tree stays
 	// untouched until the stage is complete and verified.
 	if err := os.MkdirAll(filepath.Dir(dataDir), 0o755); err != nil {
@@ -103,7 +138,21 @@ func RestoreWithOptions(ctx context.Context, cfg config.Config, snapshotPath str
 	if err != nil {
 		return fmt.Errorf("restore: create staging dir: %w", err)
 	}
-	defer os.RemoveAll(stage)
+	// Hold the stage lock from the moment the stage exists. Recovery locks the
+	// stage when the data directory is missing, so this lock is what stops it
+	// from swapping the stage out from under an in-flight restore.
+	stageLock, err := datalock.Acquire(stage)
+	if err != nil {
+		_ = os.RemoveAll(stage)
+		return fmt.Errorf("restore: lock staged data: %w", err)
+	}
+	defer stageLock.Close()
+	cleanupStage := true
+	defer func() {
+		if cleanupStage {
+			os.RemoveAll(stage)
+		}
+	}()
 
 	for _, name := range []string{dbMemberName, notesMemberName} {
 		member, ok := manifest.Members[name]
@@ -115,75 +164,85 @@ func RestoreWithOptions(ctx context.Context, cfg config.Config, snapshotPath str
 		}
 	}
 
-	// Build the replacement inside the stage: note tree first, then the index
-	// rebuilt from it, exactly as a real data directory would look after
-	// reindex. Any failure here leaves the target untouched and retryable
-	// without -force.
+	// The note tree is extracted into the stage before the database is touched,
+	// so a corrupt archive fails while the live database is still intact.
 	if err := extractNotesArchive(ctx, stage, filepath.Join(stage, notesMemberName)); err != nil {
 		return err
 	}
-	// The archive was staged only to be extracted. A live data directory keeps no
-	// snapshot members, so the installed tree must not gain one.
 	if err := os.Remove(filepath.Join(stage, notesMemberName)); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("restore: remove staged archive: %w", err)
 	}
-	stageDB := filepath.Join(stage, dbMemberName)
-	db, err := store.Open(stageDB)
-	if err != nil {
-		return fmt.Errorf("restore: open staged database: %w", err)
-	}
-	if err := db.Migrate(); err != nil {
-		_ = db.Close()
-		return fmt.Errorf("restore: migrate staged database: %w", err)
-	}
-	if _, err := reindex.Run(ctx, stage, db); err != nil {
-		_ = db.Close()
-		return fmt.Errorf("restore: reindex staged notes: %w", err)
-	}
-	// Collection links are capabilities bound to the pre-restore data. Revoke
-	// every one of them in the staged database before the stage is activated;
-	// a failure here leaves the target untouched. Single-note shares keep their
-	// existing behavior.
-	if err := db.RevokeAllTagShares(ctx, time.Now().UTC()); err != nil {
-		_ = db.Close()
-		return fmt.Errorf("restore: revoke staged collection links: %w", err)
-	}
-	if err := db.Close(); err != nil {
-		return fmt.Errorf("restore: close staged database: %w", err)
-	}
-	// Closing checkpoints the WAL; drop any file the checkpoint left behind so
-	// the installed directory has the same shape a fresh one would.
-	for _, suffix := range []string{"-wal", "-shm"} {
-		if err := os.Remove(stageDB + suffix); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return fmt.Errorf("restore: remove staged journal: %w", err)
-		}
-	}
 
-	// Lock the stage before the swap so the data directory is already locked at
-	// the instant it appears under its final name.
-	stageLock, err := datalock.Acquire(stage)
-	if err != nil {
-		return fmt.Errorf("restore: lock staged data: %w", err)
-	}
-	defer stageLock.Close()
-
-	var backupPath string
+	// The journal is written after the note tree is staged and verified and
+	// before the database is touched. A crash before db_ready rolls the
+	// database back inside psql and lets the next start clean up; a crash
+	// after db_ready lets the next start finish the directory swap.
+	backupPath := ""
 	if exists && !empty {
 		backupPath = uniqueSibling(dataDir)
-		if err := os.Rename(dataDir, backupPath); err != nil {
-			return fmt.Errorf("restore: move current data aside: %w", err)
-		}
-	} else if exists {
-		// An existing empty directory, plus the lock file AcquireExisting created
-		// in it, has to go so the stage can take its place with one rename.
-		if err := os.RemoveAll(dataDir); err != nil {
-			return fmt.Errorf("restore: clear empty data directory: %w", err)
-		}
 	}
-	if err := os.Rename(stage, dataDir); err != nil {
-		return restoreFailed(fmt.Errorf("restore: install data directory: %w", err), backupPath)
+	logEntry := RestoreLog{
+		Phase:     RestorePhaseDBRestoring,
+		DataDir:   dataDir,
+		Snapshot:  snapDir,
+		StageDir:  stage,
+		BackupDir: backupPath,
 	}
-	// The stage now lives at dataDir; the deferred RemoveAll(stage) is a no-op.
+	if err := writeRestoreLog(dataDir, logEntry); err != nil {
+		// The journal may already be installed when its directory sync fails.
+		// Remove it (and the stage) so a journal never outlives its stage
+		// before the database was touched.
+		return abortRestore(dataDir, err, &cleanupStage)
+	}
+	if err := callRestoreHook(RestorePhaseDBRestoring); err != nil {
+		return abortRestore(dataDir, err, &cleanupStage)
+	}
+	if err := restoreCommit(ctx, cfg, filepath.Join(stage, dbMemberName), stage, restoreTool, psqlTool); err != nil {
+		return abortRestore(dataDir, err, &cleanupStage)
+	}
+	// The database is committed from here on. Any failure keeps the journal
+	// and the stage so the next start can finish the restore; the old tree is
+	// still in place until the swap.
+	cleanupStage = false
+	if err := callRestoreHook(restorePhaseDBCommitted); err != nil {
+		return err
+	}
+	if err := finishRestoreDB(cfg, stage); err != nil {
+		return err
+	}
+	if err := os.Remove(filepath.Join(stage, dbMemberName)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("restore: remove staged dump: %w", err)
+	}
+	logEntry.Phase = RestorePhaseDBReady
+	if err := writeRestoreLog(dataDir, logEntry); err != nil {
+		return err
+	}
+	if err := callRestoreHook(RestorePhaseDBReady); err != nil {
+		return err
+	}
+
+	if err := installStagedDir(dataDir, stage, backupPath); err != nil {
+		return err
+	}
+	if err := callRestoreHook(restorePhaseDirSwapped); err != nil {
+		return err
+	}
+	return removeRestoreLog(dataDir)
+}
+
+// appendSQL appends text to a restore SQL file.
+func appendSQL(path, text string) error {
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0)
+	if err != nil {
+		return fmt.Errorf("restore: open staged SQL: %w", err)
+	}
+	if _, err := f.WriteString(text); err != nil {
+		_ = f.Close()
+		return fmt.Errorf("restore: write staged SQL: %w", err)
+	}
+	if err := f.Close(); err != nil {
+		return fmt.Errorf("restore: close staged SQL: %w", err)
+	}
 	return nil
 }
 
@@ -202,6 +261,15 @@ func readManifest(path string) (Manifest, error) {
 	var m Manifest
 	if err := json.Unmarshal(b, &m); err != nil {
 		return Manifest{}, fmt.Errorf("restore: decode manifest: %w", err)
+	}
+	if m.FormatVersion != manifestFormatVersion {
+		if m.FormatVersion < manifestFormatVersion {
+			return Manifest{}, errors.New("restore: old snapshot format; restore with the previous notebook binary")
+		}
+		return Manifest{}, fmt.Errorf("restore: unsupported snapshot format %d", m.FormatVersion)
+	}
+	if m.SchemaVersion > store.SchemaVersion {
+		return Manifest{}, fmt.Errorf("restore: snapshot schema version %d is newer than this binary supports (%d)", m.SchemaVersion, store.SchemaVersion)
 	}
 	if len(m.Members) == 0 {
 		return Manifest{}, errors.New("restore: manifest lists no members")

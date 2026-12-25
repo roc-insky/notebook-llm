@@ -2,12 +2,15 @@ package httpapi_test
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"regexp"
 	"strings"
 	"testing"
+	"time"
 
 	"notebook/internal/note"
 	"notebook/internal/render"
@@ -217,14 +220,13 @@ func TestPublicTagCollection(t *testing.T) {
 		t.Fatalf("collection did not use current file title:\n%s", body)
 	}
 
-	// A stale index row does not grant membership after the file loses the tag.
+	// Membership comes from note_tags: removing the link revokes listing,
+	// detail, and asset access even while the live note file still exists.
 	stale := e.createNoteWithTags(alice, "Stale membership", "stale body", []string{work.ID})
 	writeMarkedPage(e, alice, stale.ID, `<html><body>stale</body></html>`)
 	writeAssetFile(e, alice, stale.ID, "pic.png", pngMagic)
-	doc = readNoteDoc(e, alice, stale.ID)
-	doc.Front.TagIDs = nil
-	if _, err := note.WriteAtomic(notePathOf(e, alice, stale.ID), doc); err != nil {
-		t.Fatalf("rewrite stale membership: %v", err)
+	if err := e.DB.ReplaceNoteTags(context.Background(), alice.ID, stale.ID, nil); err != nil {
+		t.Fatalf("remove stale membership: %v", err)
 	}
 	rec = serve(e, newRequest(e, http.MethodGet, collectionPath(token)))
 	if strings.Contains(rec.Body.String(), "Stale membership") {
@@ -440,13 +442,12 @@ func TestPublicTagCollectionPagination(t *testing.T) {
 			writeMarkedPage(e, alice, n.ID, "<html><body>"+title+"</body></html>")
 			titles = append(titles, title)
 		}
-		// Stale newest index row: the file is no longer tagged, but the index is untouched.
+		// Stale newest index row: the note is still linked, but its live file
+		// vanished, so the collection page must skip it and keep paging.
 		stale := e.createNoteWithTags(alice, "Stale newest", "body", []string{tag.ID})
 		writeMarkedPage(e, alice, stale.ID, `<html><body>stale newest</body></html>`)
-		doc := readNoteDoc(e, alice, stale.ID)
-		doc.Front.TagIDs = nil
-		if _, err := note.WriteAtomic(notePathOf(e, alice, stale.ID), doc); err != nil {
-			t.Fatalf("rewrite stale membership: %v", err)
+		if err := os.RemoveAll(noteDirOf(e, alice, stale.ID)); err != nil {
+			t.Fatalf("remove stale note dir: %v", err)
 		}
 
 		rec := serve(e, newRequest(e, http.MethodGet, collectionPath(token)))
@@ -528,7 +529,7 @@ func TestPublicTagArtifact(t *testing.T) {
 	// failure must not leak its internal error.
 	updated := e.updateNoteWithTags(alice, note.ID, note.Revision, "body v2", []string{tag.ID})
 	if _, err := e.DB.DB.Exec(
-		"UPDATE notes SET render_status = 'failed', render_error = ? WHERE id = ?",
+		"UPDATE notes SET render_status = 'failed', render_error = $1 WHERE id = $2",
 		"SECRET_RENDER_ERROR", note.ID,
 	); err != nil {
 		t.Fatalf("set render failure: %v", err)
@@ -592,7 +593,7 @@ func TestPublicTagArtifact(t *testing.T) {
 	}
 	otherTag := e.createTagAPI(alice, "Tag only")
 	if _, err := e.DB.DB.Exec(
-		"UPDATE notes SET render_status = 'ready', render_error = NULL, rendered_revision = revision WHERE id = ?",
+		"UPDATE notes SET render_status = 'ready', render_error = NULL, rendered_revision = revision WHERE id = $1",
 		note.ID,
 	); err != nil {
 		t.Fatalf("mark render ready: %v", err)
@@ -637,8 +638,8 @@ func TestPublicTagArtifact(t *testing.T) {
 		t.Fatalf("short asset before expiry: %d %s", rec.Code, rec.Body.String())
 	}
 	if _, err := e.DB.DB.Exec(
-		"UPDATE tag_share_links SET expires_at = ? WHERE id = ?",
-		"2000-01-01T00:00:00Z", short.ID,
+		"UPDATE tag_share_links SET expires_at = $1 WHERE id = $2",
+		time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC), short.ID,
 	); err != nil {
 		t.Fatalf("expire link: %v", err)
 	}

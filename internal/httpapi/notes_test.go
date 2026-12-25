@@ -154,24 +154,20 @@ type indexRow struct {
 	BodyText   string
 	SizeBytes  int64
 	HasMermaid bool
-	DeletedAt  sql.NullString
-	UpdatedAt  string
+	DeletedAt  sql.NullTime
+	UpdatedAt  time.Time
 }
 
 func readIndexRow(t *testing.T, db *store.DB, id string) indexRow {
 	t.Helper()
-	var (
-		r   indexRow
-		mer int
-	)
+	var r indexRow
 	err := db.QueryRowContext(context.Background(),
 		"SELECT user_id, title, revision, body_text, size_bytes, has_mermaid, deleted_at, updated_at "+
-			"FROM notes WHERE id = ?", id).
-		Scan(&r.UserID, &r.Title, &r.Revision, &r.BodyText, &r.SizeBytes, &mer, &r.DeletedAt, &r.UpdatedAt)
+			"FROM notes WHERE id = $1", id).
+		Scan(&r.UserID, &r.Title, &r.Revision, &r.BodyText, &r.SizeBytes, &r.HasMermaid, &r.DeletedAt, &r.UpdatedAt)
 	if err != nil {
 		t.Fatalf("read index row %s: %v", id, err)
 	}
-	r.HasMermaid = mer != 0
 	return r
 }
 
@@ -789,7 +785,7 @@ func TestListOrderingSearchAndLimit(t *testing.T) {
 
 	// Pin every updated_at to the same instant: the tie-break must be
 	// deterministic (id DESC), not insertion order by luck.
-	if _, err := e.DB.Exec(context.Background(), "UPDATE notes SET updated_at = ?", "2026-01-01T00:00:00Z"); err != nil {
+	if _, err := e.DB.Exec(context.Background(), "UPDATE notes SET updated_at = $1", time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)); err != nil {
 		t.Fatalf("pin updated_at: %v", err)
 	}
 
@@ -834,6 +830,7 @@ func TestListOrderingSearchAndLimit(t *testing.T) {
 		{"a_b", plain.ID},    // _ must be literal: a_b does not match axb
 		{"%", percent.ID},    // a bare % matches only the literal percent
 		{"diagram", diagram.ID},
+		{"DIAGRAM", diagram.ID}, // search is case-insensitive
 	} {
 		rec := serveAs(e, u, http.MethodGet, "/api/notes?q="+url.QueryEscape(tc.q))
 		got := decodeJSON[noteListJSON](t, rec)
@@ -845,6 +842,10 @@ func TestListOrderingSearchAndLimit(t *testing.T) {
 	// "body" appears in every note body: the OR must cover body_text too.
 	if got := decodeJSON[noteListJSON](t, serveAs(e, u, http.MethodGet, "/api/notes?q=body")); len(got.Items) != 4 {
 		t.Fatalf("q=body returned %d notes, want 4", len(got.Items))
+	}
+	// Case-insensitive search must match across both title and body.
+	if got := decodeJSON[noteListJSON](t, serveAs(e, u, http.MethodGet, "/api/notes?q=BODY")); len(got.Items) != 4 {
+		t.Fatalf("q=BODY returned %d notes, want 4", len(got.Items))
 	}
 	// An empty q is no filter at all.
 	if got := decodeJSON[noteListJSON](t, serveAs(e, u, http.MethodGet, "/api/notes?q=")); len(got.Items) != 4 {

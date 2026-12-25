@@ -58,8 +58,8 @@ func (db *DB) CreateAPIToken(ctx context.Context, userID, name string) (string, 
 
 	if _, err := db.Exec(ctx,
 		`INSERT INTO api_tokens (id, user_id, name, token_hash, prefix, created_at)
-		 VALUES (?, ?, ?, ?, ?, ?)`,
-		id, userID, name, hash, prefix, formatTime(now)); err != nil {
+		 VALUES ($1, $2, $3, $4, $5, $6)`,
+		id, userID, name, hash, prefix, timeValue(now)); err != nil {
 		return "", APIToken{}, fmt.Errorf("store: CreateAPIToken: %w", err)
 	}
 	return token, APIToken{ID: id, Name: name, Prefix: prefix, CreatedAt: now}, nil
@@ -71,7 +71,7 @@ func (db *DB) ListAPITokens(ctx context.Context, userID string) ([]APIToken, err
 	rows, err := db.QueryContext(ctx,
 		`SELECT id, name, prefix, created_at, last_used_at
 		   FROM api_tokens
-		  WHERE user_id = ? AND revoked_at IS NULL
+		  WHERE user_id = $1 AND revoked_at IS NULL
 		  ORDER BY created_at DESC`, userID)
 	if err != nil {
 		return nil, fmt.Errorf("store: ListAPITokens: %w", err)
@@ -82,20 +82,15 @@ func (db *DB) ListAPITokens(ctx context.Context, userID string) ([]APIToken, err
 	for rows.Next() {
 		var (
 			tok      APIToken
-			created  string
-			lastUsed sql.NullString
+			created  time.Time
+			lastUsed sql.NullTime
 		)
 		if err := rows.Scan(&tok.ID, &tok.Name, &tok.Prefix, &created, &lastUsed); err != nil {
 			return nil, fmt.Errorf("store: ListAPITokens: %w", err)
 		}
-		if tok.CreatedAt, err = parseTime(created); err != nil {
-			return nil, fmt.Errorf("store: ListAPITokens: %w", err)
-		}
+		tok.CreatedAt = created.UTC()
 		if lastUsed.Valid {
-			t, err := parseTime(lastUsed.String)
-			if err != nil {
-				return nil, fmt.Errorf("store: ListAPITokens: %w", err)
-			}
+			t := lastUsed.Time.UTC()
 			tok.LastUsedAt = &t
 		}
 		tokens = append(tokens, tok)
@@ -110,9 +105,9 @@ func (db *DB) ListAPITokens(ctx context.Context, userID string) ([]APIToken, err
 // owned by another user, reports ErrNotFound so the caller cannot probe ids.
 func (db *DB) RevokeAPIToken(ctx context.Context, userID, id string) error {
 	res, err := db.Exec(ctx,
-		`UPDATE api_tokens SET revoked_at = ?
-		  WHERE id = ? AND user_id = ? AND revoked_at IS NULL`,
-		formatTime(time.Now().UTC()), id, userID)
+		`UPDATE api_tokens SET revoked_at = $1
+		  WHERE id = $2 AND user_id = $3 AND revoked_at IS NULL`,
+		time.Now().UTC(), id, userID)
 	if err != nil {
 		return fmt.Errorf("store: RevokeAPIToken: %w", err)
 	}
@@ -139,13 +134,13 @@ func (db *DB) UserByAPIToken(ctx context.Context, raw string) (User, error) {
 	var (
 		tokenID  string
 		u        User
-		disabled int
-		lastUsed sql.NullString
+		disabled bool
+		lastUsed sql.NullTime
 	)
 	err := db.QueryRowContext(ctx,
 		`SELECT t.id, u.id, u.username, u.role, u.disabled, t.last_used_at
 		   FROM api_tokens t JOIN users u ON u.id = t.user_id
-		  WHERE t.token_hash = ? AND t.revoked_at IS NULL`, hashAPIToken(raw)).
+		  WHERE t.token_hash = $1 AND t.revoked_at IS NULL`, hashAPIToken(raw)).
 		Scan(&tokenID, &u.ID, &u.Username, &u.Role, &disabled, &lastUsed)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
@@ -153,19 +148,19 @@ func (db *DB) UserByAPIToken(ctx context.Context, raw string) (User, error) {
 		}
 		return User{}, fmt.Errorf("store: UserByAPIToken: %w", err)
 	}
-	if disabled != 0 {
+	if disabled {
 		return User{}, ErrNotFound
 	}
 
 	now := time.Now().UTC()
 	touch := !lastUsed.Valid
 	if lastUsed.Valid {
-		if t, err := parseTime(lastUsed.String); err == nil && now.Sub(t) >= apiTokenTouchInterval {
+		if now.Sub(lastUsed.Time) >= apiTokenTouchInterval {
 			touch = true
 		}
 	}
 	if touch {
-		_, _ = db.Exec(ctx, "UPDATE api_tokens SET last_used_at = ? WHERE id = ?", formatTime(now), tokenID)
+		_, _ = db.Exec(ctx, "UPDATE api_tokens SET last_used_at = $1 WHERE id = $2", timeValue(now), tokenID)
 	}
 	return u, nil
 }

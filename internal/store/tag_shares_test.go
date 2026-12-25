@@ -54,7 +54,7 @@ func TestTagShareLifecycle(t *testing.T) {
 
 	// The raw token never lands in the table: only its sha256 hex does.
 	var stored string
-	if err := db.QueryRowContext(ctx, "SELECT token_hash FROM tag_share_links WHERE id = ?", short.ID).Scan(&stored); err != nil {
+	if err := db.QueryRowContext(ctx, "SELECT token_hash FROM tag_share_links WHERE id = $1", short.ID).Scan(&stored); err != nil {
 		t.Fatalf("select token_hash: %v", err)
 	}
 	if stored != shortHash {
@@ -203,7 +203,7 @@ func TestTagShareLifecycle(t *testing.T) {
 		t.Fatalf("list after tag delete: err = %v, want ErrNotFound", err)
 	}
 	var remaining int
-	if err := db.QueryRowContext(ctx, "SELECT COUNT(*) FROM tag_share_links WHERE tag_id = ?", work.ID).Scan(&remaining); err != nil {
+	if err := db.QueryRowContext(ctx, "SELECT COUNT(*) FROM tag_share_links WHERE tag_id = $1", work.ID).Scan(&remaining); err != nil {
 		t.Fatalf("count tag_share_links: %v", err)
 	}
 	if remaining != 0 {

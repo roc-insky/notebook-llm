@@ -120,34 +120,3 @@ func TestRevokeAPITokenIsScopedToOwner(t *testing.T) {
 		t.Fatalf("token was revoked by a non-owner: %v", err)
 	}
 }
-
-func TestMigrateAddsAPITokensToV1Database(t *testing.T) {
-	db := openTestDB(t)
-	ctx := context.Background()
-
-	// Rewind to the v1 shape: drop the v2 table and lower the version, then
-	// prove Migrate recreates it and lands on the current version.
-	if _, err := db.Exec(ctx, "DROP TABLE api_tokens"); err != nil {
-		t.Fatalf("drop api_tokens: %v", err)
-	}
-	if _, err := db.Exec(ctx, "PRAGMA user_version = 1"); err != nil {
-		t.Fatalf("set user_version: %v", err)
-	}
-	if err := db.Migrate(); err != nil {
-		t.Fatalf("Migrate from v1: %v", err)
-	}
-	var version int
-	if err := db.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
-		t.Fatal(err)
-	}
-	if version != 7 {
-		t.Fatalf("user_version = %d after migrating a v1 database, want 7", version)
-	}
-	u := store.User{ID: "u-carol", Username: "carol", Hash: "x", Role: store.RoleUser}
-	if err := db.CreateUser(ctx, u); err != nil {
-		t.Fatalf("CreateUser: %v", err)
-	}
-	if _, _, err := db.CreateAPIToken(ctx, u.ID, "after-migrate"); err != nil {
-		t.Fatalf("CreateAPIToken after migration: %v", err)
-	}
-}
