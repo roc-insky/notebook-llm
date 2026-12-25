@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"net/http"
 	"net/http/cookiejar"
@@ -418,6 +419,7 @@ func TestSecondProcessLockIsRefused(t *testing.T) {
 		{"user", "list", "-data", dir, "-db", dsn},
 		{"backup", "-data", dir, "-db", dsn},
 		{"purge", "-data", dir, "-db", dsn},
+		{"migrate-sqlite", "-data", dir, "-db", dsn},
 	} {
 		stdout.Reset()
 		stderr.Reset()
@@ -586,5 +588,202 @@ func TestRestoreAcceptsForceBeforeAndAfterSnapshot(t *testing.T) {
 				t.Fatalf("stdout = %q, want the restored line", stdout.String())
 			}
 		})
+	}
+}
+
+// TestMigrateSQLiteCommand covers the CLI wiring: usage text, the required
+// database URL, the end-to-end run, and the lock is released afterwards.
+func TestMigrateSQLiteCommand(t *testing.T) {
+	t.Setenv("NOTEBOOK_DATABASE_URL", "")
+
+	var stdout, stderr bytes.Buffer
+	if code := run([]string{"help"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("help exit %d: %s", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "notebook migrate-sqlite [-data DIR] -db DSN") {
+		t.Fatalf("usage is missing migrate-sqlite: %s", stdout.String())
+	}
+	if strings.Contains(stdout.String(), "migrate-sqlite -old") {
+		t.Fatalf("usage still advertises the retired -old flag: %s", stdout.String())
+	}
+
+	dir := t.TempDir()
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"migrate-sqlite", "-data", dir}, &stdout, &stderr); code != 1 {
+		t.Fatalf("migrate-sqlite without -db exit = %d, want 1", code)
+	}
+	if !strings.Contains(stderr.String(), "database URL required") {
+		t.Fatalf("migrate-sqlite without -db stderr = %q, want the database URL error", stderr.String())
+	}
+	if stdout.Len() != 0 {
+		t.Fatalf("migrate-sqlite without -db wrote to stdout: %q", stdout.String())
+	}
+
+	dsn := testpg.DSN(t)
+	userID := "u-cmd"
+	noteID := note.NewID()
+	tagID := note.NewID()
+	now := time.Now().UTC().Truncate(time.Second)
+	body := "cmd body\n"
+
+	db, err := sql.Open("sqlite", filepath.Join(dir, "notebook.db"))
+	if err != nil {
+		t.Fatalf("open fixture sqlite: %v", err)
+	}
+	schema, err := os.ReadFile(filepath.Join("..", "..", "internal", "migrate", "testdata", "schema_v7.sql"))
+	if err != nil {
+		db.Close()
+		t.Fatalf("read schema fixture: %v", err)
+	}
+	if _, err := db.Exec(string(schema)); err != nil {
+		db.Close()
+		t.Fatalf("create fixture schema: %v", err)
+	}
+	createdAt := now.Format(time.RFC3339Nano)
+	if _, err := db.Exec(`INSERT INTO users (id, username, pass_hash, role, disabled, created_at, last_login_at) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+		userID, "cmd", "hash", "user", 0, createdAt, nil); err != nil {
+		db.Close()
+		t.Fatalf("seed user: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO notes (id, user_id, title, created_at, updated_at, revision, body_text, rendered_revision, render_status, render_error, render_started_at, deleted_at, size_bytes, has_mermaid) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		noteID, userID, "Cmd", createdAt, createdAt, 2, body, nil, "queued", nil, nil, nil, len(body), 0); err != nil {
+		db.Close()
+		t.Fatalf("seed note: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO tags (id, user_id, name, name_key) VALUES (?, ?, ?, ?)`,
+		tagID, userID, "CmdTag", "cmdtag"); err != nil {
+		db.Close()
+		t.Fatalf("seed tag: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO note_tags (user_id, note_id, tag_id) VALUES (?, ?, ?)`,
+		userID, noteID, tagID); err != nil {
+		db.Close()
+		t.Fatalf("seed note_tags: %v", err)
+	}
+	if _, err := db.Exec("PRAGMA user_version = 7"); err != nil {
+		db.Close()
+		t.Fatalf("set fixture user_version: %v", err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatalf("close fixture sqlite: %v", err)
+	}
+
+	doc := note.Doc{
+		Front: note.Front{
+			ID: noteID, Title: "Cmd", Owner: userID,
+			CreatedAt: now, UpdatedAt: now, Revision: 2,
+		},
+		Body: body,
+	}
+	content, err := note.Encode(doc)
+	if err != nil {
+		t.Fatalf("encode note: %v", err)
+	}
+	s := string(content)
+	closing := strings.Index(s, "\n---\n")
+	if closing < 0 {
+		t.Fatalf("encoded note lacks closing delimiter: %q", s)
+	}
+	content = []byte(s[:closing] + "\ntagIds:\n  - " + tagID + "\n" + s[closing+1:])
+	noteDir, err := note.NoteDir(dir, userID, noteID)
+	if err != nil {
+		t.Fatalf("note dir: %v", err)
+	}
+	if err := os.MkdirAll(noteDir, 0o700); err != nil {
+		t.Fatalf("mkdir note dir: %v", err)
+	}
+	notePath := filepath.Join(noteDir, "note.md")
+	if err := os.WriteFile(notePath, content, 0o600); err != nil {
+		t.Fatalf("write note: %v", err)
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"migrate-sqlite", "-data", dir, "-db", dsn}, &stdout, &stderr); code != 0 {
+		t.Fatalf("migrate-sqlite exit %d: %s", code, stderr.String())
+	}
+	if stderr.Len() != 0 {
+		t.Fatalf("migrate-sqlite stderr = %q, want empty", stderr.String())
+	}
+	out := stdout.String()
+	for _, want := range []string{
+		"users=1", "notes=1", "tags=1", "note_tags=1",
+		"associations=1", "ignored_unknown=0", "ignored_foreign=0",
+		"file_only=0", "dropped_db_only=0", "missing_note_files=0",
+		"stripped_files=1", "archive: ",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("migrate-sqlite stdout missing %q:\n%s", want, out)
+		}
+	}
+	if !strings.Contains(out, "notebook.db.migrated-") {
+		t.Errorf("migrate-sqlite stdout missing archive name:\n%s", out)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "notebook.db")); !os.IsNotExist(err) {
+		t.Fatalf("old database still at notebook.db (stat error %v)", err)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("read data dir: %v", err)
+	}
+	archiveFound := false
+	for _, entry := range entries {
+		if strings.HasPrefix(entry.Name(), "notebook.db.migrated-") {
+			archiveFound = true
+		}
+	}
+	if !archiveFound {
+		t.Fatalf("no archived old database in %s", dir)
+	}
+
+	raw, err := os.ReadFile(notePath)
+	if err != nil {
+		t.Fatalf("read migrated note: %v", err)
+	}
+	if _, present, err := note.LegacyTagIDs(raw); err != nil || present {
+		t.Fatalf("note still has legacy tagIds (present=%t err=%v)", present, err)
+	}
+	migratedDoc, err := note.Read(notePath)
+	if err != nil {
+		t.Fatalf("parse migrated note: %v", err)
+	}
+	if migratedDoc.Front.Title != "Cmd" || migratedDoc.Front.Revision != 2 || migratedDoc.Body != body {
+		t.Fatalf("migrated note changed: %+v body %q", migratedDoc.Front, migratedDoc.Body)
+	}
+
+	pgDB, err := store.Open(dsn)
+	if err != nil {
+		t.Fatalf("open postgres: %v", err)
+	}
+	defer pgDB.Close()
+	ctx := context.Background()
+	for table, want := range map[string]int{
+		"users": 1, "notes": 1, "tags": 1, "note_tags": 1, "sessions": 0,
+		"audit_log": 0, "api_tokens": 0, "share_links": 0,
+		"tag_share_links": 0, "settings": 0,
+	} {
+		var got int
+		if err := pgDB.QueryRowContext(ctx, "SELECT count(*) FROM "+table).Scan(&got); err != nil {
+			t.Fatalf("count pg %s: %v", table, err)
+		}
+		if got != want {
+			t.Errorf("pg %s has %d rows, want %d", table, got, want)
+		}
+	}
+	var gotTagID string
+	if err := pgDB.QueryRowContext(ctx, `SELECT tag_id FROM note_tags WHERE user_id = $1 AND note_id = $2`, userID, noteID).Scan(&gotTagID); err != nil {
+		t.Fatalf("read migrated note_tags: %v", err)
+	}
+	if gotTagID != tagID {
+		t.Errorf("migrated note_tags tag_id = %q, want %q", gotTagID, tagID)
+	}
+
+	lock, err := datalock.Acquire(dir)
+	if err != nil {
+		t.Fatalf("migrate-sqlite did not release the data lock: %v", err)
+	}
+	if err := lock.Close(); err != nil {
+		t.Fatalf("release lock: %v", err)
 	}
 }

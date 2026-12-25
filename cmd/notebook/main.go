@@ -16,6 +16,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"runtime"
+	"sort"
 	"strings"
 	"syscall"
 	"text/tabwriter"
@@ -27,6 +28,7 @@ import (
 	"notebook/internal/config"
 	"notebook/internal/datalock"
 	"notebook/internal/httpapi"
+	"notebook/internal/migrate"
 	"notebook/internal/reindex"
 	"notebook/internal/render"
 	"notebook/internal/store"
@@ -60,6 +62,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return purgeCmd(args[1:], stdout, stderr)
 	case "render":
 		return renderCmd(args[1:], stdout, stderr)
+	case "migrate-sqlite":
+		return migrateSQLiteCmd(args[1:], stdout, stderr)
 	case "help", "-h", "--help":
 		usage(stdout)
 		return 0
@@ -85,7 +89,7 @@ Usage:
                       flags may come before or after <snapshot>
   notebook purge [-older-than DAYS] [-data DIR] [-db URL]
   notebook render -stale|-all [-data DIR] [-db URL]
-  notebook migrate-sqlite -old PATH [-data DIR] [-db URL]
+  notebook migrate-sqlite [-data DIR] -db DSN
 
 Run 'notebook help' for this table. -data defaults to ./data; -db defaults to
 NOTEBOOK_DATABASE_URL. Every command that reads or writes the index needs a
@@ -675,6 +679,58 @@ func renderCmd(args []string, stdout, stderr io.Writer) int {
 	}
 	fmt.Fprintf(stdout, "queued=%d\n", n)
 	return 0
+}
+
+func migrateSQLiteCmd(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("notebook migrate-sqlite", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	data := dataFlag(fs)
+	dsn := config.AddDBFlag(fs)
+	if err := fs.Parse(args); err != nil {
+		return parseExit(err)
+	}
+	if strings.TrimSpace(*dsn) == "" {
+		return failf(stderr, "database URL required: pass -db or set NOTEBOOK_DATABASE_URL")
+	}
+	lock, err := datalock.Acquire(*data)
+	if err != nil {
+		return failf(stderr, "%v", err)
+	}
+	defer lock.Close()
+	summary, err := migrate.Run(context.Background(), config.Config{DataDir: *data, DatabaseURL: *dsn})
+	if summary.Tables != nil {
+		printMigrateSummary(stdout, summary)
+	}
+	if err != nil {
+		return failf(stderr, "migrate-sqlite: %v", err)
+	}
+	return 0
+}
+
+func printMigrateSummary(w io.Writer, s migrate.Summary) {
+	names := make([]string, 0, len(s.Tables))
+	for name := range s.Tables {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	parts := make([]string, 0, len(names))
+	for _, name := range names {
+		parts = append(parts, fmt.Sprintf("%s=%d", name, s.Tables[name]))
+	}
+	fmt.Fprintf(w, "tables: %s\n", strings.Join(parts, " "))
+	fmt.Fprintf(w, "associations=%d ignored_unknown=%d ignored_foreign=%d file_only=%d dropped_db_only=%d missing_note_files=%d stripped_files=%d\n",
+		s.Associations, s.IgnoredUnknown, s.IgnoredForeign, s.FileOnly, len(s.DroppedDBOnly), len(s.MissingNoteFiles), s.StrippedFiles)
+	for _, link := range s.DroppedDBOnly {
+		fmt.Fprintf(w, "dropped: user=%s note=%s tag=%s\n", link.UserID, link.NoteID, link.TagID)
+	}
+	for _, id := range s.MissingNoteFiles {
+		fmt.Fprintf(w, "missing_note: %s\n", id)
+	}
+	archive := s.ArchivedDB
+	if archive == "" {
+		archive = "-"
+	}
+	fmt.Fprintf(w, "archive: %s\n", archive)
 }
 
 // splitPositionals separates flag arguments from positional ones so a command
